@@ -1,0 +1,23 @@
+[package]
+name = "anvil-cli"
+description = "Unified Unix/Linux MCP server, LSP bridge, system doctor and agent setup CLI (anvil-unix)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "anvil-unix"
+path = "src/main.rs"
+
+[dependencies]
+anvil-agents.workspace = true
+anvil-core.workspace = true
+anvil-mcp.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

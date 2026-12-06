@@ -1,0 +1,1217 @@
+//! Stateful LSP client managing a single language server child process.
+
+use std::collections::HashMap;
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::edit::{apply_workspace_edit, project_roots, touched_files, EditPolicy};
+use crate::error::{LspError, Result};
+use crate::protocol::{read_message, write_message};
+use crate::types::{
+    severity_name, symbol_kind_name, DiagnosticItem, ExpandedMacro, HoverInfo, LanguageKind, LocationItem, SymbolItem,
+};
+use crate::uri::{normalize_uri, path_to_uri, uri_to_path};
+
+/// How long a rust-analyzer that never sends `experimental/serverStatus` is
+/// considered "starting up" before falling back to `$/progress` tracking.
+const STATUS_GRACE: Duration = Duration::from_secs(20);
+
+/// Specification for launching a language server process.
+#[derive(Debug, Clone)]
+pub struct ServerCommand {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, std::ffi::OsString)>,
+}
+
+struct OpenDoc {
+    version: i64,
+    content: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncState {
+    Unchanged,
+    Opened,
+    Changed,
+}
+
+/// Result of [`LspClient::diagnostics`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagnosticsResult {
+    pub items: Vec<DiagnosticItem>,
+    /// `false` when the wait ended before the server finished analysing (cold start,
+    /// slow `cargo check`): the list may be missing entries, so call again.
+    pub complete: bool,
+}
+
+#[derive(Default)]
+struct DiagStore {
+    by_uri: HashMap<String, (u64, Vec<DiagnosticItem>)>,
+    /// Raw LSP diagnostics per URI (sent back as `codeAction` context).
+    raw_by_uri: HashMap<String, Vec<Value>>,
+    seq: u64,
+    /// `experimental/serverStatus` (rust-analyzer) was received at least once.
+    status_seen: bool,
+    /// Last `quiescent` flag from `experimental/serverStatus`.
+    quiescent: bool,
+    status_message: Option<String>,
+    /// Non-flycheck `$/progress` tokens in flight → title (indexing, loading, ...).
+    active_progress: HashMap<String, String>,
+    /// Files changed by server-initiated `workspace/applyEdit` requests.
+    applied_files: Vec<PathBuf>,
+    /// Number of `rust-analyzer/flycheck/*` progress runs currently in flight.
+    flycheck_active: usize,
+    /// Incremented each time a `rust-analyzer/flycheck/*` progress run finishes.
+    flycheck_completed: u64,
+    /// `seq` at the time the latest flycheck began, used to detect whether a
+    /// `publishDiagnostics` for that run has already arrived or is still flushing.
+    flycheck_begin_seq: u64,
+    /// Non-flycheck `$/progress` runs that began so far (clangd: background index).
+    progress_begins: u64,
+    /// Set by `reader_loop` on EOF / broken pipe so waiters wake and fail fast.
+    disconnected: bool,
+}
+
+struct SharedState {
+    pending: Mutex<HashMap<i64, Sender<Result<Value>>>>,
+    diagnostics: Mutex<DiagStore>,
+    diag_cv: Condvar,
+    /// Where server-initiated `workspace/applyEdit` requests may write.
+    server_edits: EditPolicy,
+}
+
+/// Live connection to one language server (`rust-analyzer` or `clangd`).
+pub struct LspClient {
+    kind: LanguageKind,
+    workspace_root: PathBuf,
+    stdin: Arc<Mutex<ChildStdin>>,
+    child: Mutex<Child>,
+    next_id: AtomicI64,
+    shared: Arc<SharedState>,
+    open_docs: Mutex<HashMap<String, OpenDoc>>,
+    uses_flycheck: bool,
+    /// rust-analyzer: readiness comes from `experimental/serverStatus`.
+    expects_status: Arc<AtomicBool>,
+    started: Instant,
+    last_used: Mutex<Instant>,
+    /// When the first document was opened (clangd starts indexing after it).
+    first_open: Mutex<Option<Instant>>,
+    shut_down: AtomicBool,
+    _reader: Option<JoinHandle<()>>,
+    _stderr: Option<JoinHandle<()>>,
+}
+
+impl LspClient {
+    /// Start `server_cmd` for `workspace_root` and complete the LSP `initialize` handshake.
+    pub fn start(
+        kind: LanguageKind,
+        workspace_root: PathBuf,
+        server_cmd: &ServerCommand,
+        init_timeout: Duration,
+    ) -> Result<Self> {
+        let mut cmd = Command::new(&server_cmd.program);
+        cmd.args(&server_cmd.args)
+            .current_dir(&workspace_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in &server_cmd.env {
+            cmd.env(k, v);
+        }
+        anvil_core::process::isolate_process_group(&mut cmd);
+
+        let mut child = cmd.spawn().map_err(|source| LspError::Spawn {
+            server: server_cmd.program.display().to_string(),
+            source,
+        })?;
+
+        let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or(LspError::Disconnected)?));
+        let stdout = child.stdout.take().ok_or(LspError::Disconnected)?;
+        let stderr = child.stderr.take();
+
+        let shared = Arc::new(SharedState {
+            pending: Mutex::new(HashMap::new()),
+            diagnostics: Mutex::new(DiagStore::default()),
+            diag_cv: Condvar::new(),
+            server_edits: EditPolicy::server_initiated(project_roots(&workspace_root)),
+        });
+
+        let reader_shared = Arc::clone(&shared);
+        let reader_stdin = Arc::clone(&stdin);
+        let reader = thread::spawn(move || {
+            reader_loop(stdout, reader_shared, reader_stdin);
+        });
+        let expects_status = Arc::new(AtomicBool::new(false));
+
+        let stderr_handle = stderr.map(|mut err| {
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = err.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            })
+        });
+
+        let mut client = Self {
+            kind,
+            workspace_root: workspace_root.clone(),
+            stdin,
+            child: Mutex::new(child),
+            next_id: AtomicI64::new(1),
+            shared,
+            open_docs: Mutex::new(HashMap::new()),
+            uses_flycheck: false,
+            expects_status,
+            started: Instant::now(),
+            last_used: Mutex::new(Instant::now()),
+            first_open: Mutex::new(None),
+            shut_down: AtomicBool::new(false),
+            _reader: Some(reader),
+            _stderr: stderr_handle,
+        };
+
+        let root_uri = path_to_uri(&workspace_root)?;
+        let init_params = json!({
+            "processId": std::process::id(),
+            "rootUri": root_uri,
+            "workspaceFolders": [{
+                "uri": root_uri,
+                "name": workspace_root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "workspace".into()),
+            }],
+            "capabilities": {
+                "window": {
+                    "workDoneProgress": true
+                },
+                "textDocument": {
+                    "hover": { "contentFormat": ["markdown", "plaintext"] },
+                    "definition": { "linkSupport": true },
+                    "references": {},
+                    "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+                    // `codeActionsInline`: clangd attaches its quick fixes to each diagnostic.
+                    "publishDiagnostics": { "relatedInformation": true, "codeActionsInline": true },
+                    "synchronization": { "didSave": true },
+                    "rename": { "prepareSupport": false },
+                    "codeAction": {
+                        "isPreferredSupport": true,
+                        "codeActionLiteralSupport": {
+                            "codeActionKind": {
+                                "valueSet": ["", "quickfix", "refactor", "refactor.extract", "refactor.inline",
+                                             "refactor.rewrite", "source", "source.organizeImports"]
+                            }
+                        }
+                    }
+                },
+                "workspace": {
+                    "symbol": {},
+                    "workspaceFolders": true,
+                    "applyEdit": true,
+                    "workspaceEdit": {
+                        "documentChanges": true,
+                        "resourceOperations": ["create", "rename", "delete"]
+                    },
+                    "executeCommand": {}
+                },
+                // rust-analyzer: report readiness via `experimental/serverStatus`.
+                "experimental": { "serverStatusNotification": true }
+            },
+            "clientInfo": {
+                "name": "anvil",
+                "version": anvil_core::ANVIL_VERSION
+            }
+        });
+
+        let init_result = client.request("initialize", init_params, init_timeout)?;
+        let server_name = init_result
+            .pointer("/serverInfo/name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        client.uses_flycheck = kind == LanguageKind::Rust && server_name.eq_ignore_ascii_case("rust-analyzer");
+        client.expects_status.store(client.uses_flycheck, Ordering::Relaxed);
+
+        client.notify("initialized", json!({}))?;
+        Ok(client)
+    }
+
+    /// Why the server cannot give complete answers yet (`None` = ready).
+    ///
+    /// rust-analyzer reports readiness explicitly (`experimental/serverStatus`
+    /// `quiescent`); for other servers any in-flight `$/progress` (clangd background
+    /// indexing) counts as busy.
+    pub fn busy(&self) -> Option<String> {
+        let store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+        self.busy_locked(&store)
+    }
+
+    fn busy_locked(&self, store: &DiagStore) -> Option<String> {
+        if store.disconnected {
+            return None;
+        }
+        let server = self.kind.server_tool();
+        if self.expects_status.load(Ordering::Relaxed) {
+            if store.status_seen {
+                if !store.quiescent {
+                    let detail = store
+                        .status_message
+                        .as_deref()
+                        .filter(|m| !m.trim().is_empty())
+                        .map(|m| format!(": {}", m.trim()))
+                        .unwrap_or_default();
+                    return Some(format!("{server} is still loading/indexing the workspace{detail}"));
+                }
+                return None;
+            }
+            // Servers that never send a status fall back to progress tracking after a grace period.
+            if self.started.elapsed() < STATUS_GRACE {
+                return Some(format!("{server} is starting up"));
+            }
+        }
+        if store.active_progress.is_empty() {
+            return None;
+        }
+        let mut titles: Vec<&str> = store.active_progress.values().map(String::as_str).collect();
+        titles.sort_unstable();
+        titles.dedup();
+        Some(format!("{server} is still working ({})", titles.join(", ")))
+    }
+
+    /// clangd loads `compile_commands.json` and starts its background index only after
+    /// the first `didOpen`, and announces it a moment later: `true` while that start may
+    /// still be pending (no `$/progress` yet, nothing opened or opened less than `grace`
+    /// ago). Until then cross-file answers (rename, references) cover open files only,
+    /// although [`Self::busy`] reports nothing.
+    pub fn index_start_pending(&self, grace: Duration) -> bool {
+        if self.kind != LanguageKind::Cpp {
+            return false;
+        }
+        let began = self
+            .shared
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .progress_begins
+            > 0;
+        if began {
+            return false;
+        }
+        self.first_open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none_or(|t| t.elapsed() < grace)
+    }
+
+    /// Directories edits for this server may touch (see [`crate::edit::project_roots`]).
+    pub fn edit_roots(&self) -> Vec<PathBuf> {
+        project_roots(&self.workspace_root)
+    }
+
+    /// Wait up to `budget` for [`Self::busy`] to clear; returns `true` when ready.
+    pub fn wait_ready(&self, budget: Duration) -> bool {
+        let deadline = Instant::now() + budget;
+        let mut store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if store.disconnected {
+                return false;
+            }
+            if self.busy_locked(&store).is_none() {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            // Re-check at least every 250 ms (the status grace period elapses without a notification).
+            let wait = (deadline - now).min(Duration::from_millis(250));
+            let (guard, _) = self
+                .shared
+                .diag_cv
+                .wait_timeout(store, wait)
+                .unwrap_or_else(|e| e.into_inner());
+            store = guard;
+        }
+    }
+
+    pub fn kind(&self) -> LanguageKind {
+        self.kind
+    }
+
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    pub fn last_used(&self) -> Instant {
+        *self.last_used.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn is_alive(&self) -> bool {
+        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(child.try_wait(), Ok(None))
+    }
+
+    fn touch(&self) {
+        if let Ok(mut ts) = self.last_used.lock() {
+            *ts = Instant::now();
+        }
+    }
+
+    /// Number of documents currently open on the server.
+    pub fn open_document_count(&self) -> usize {
+        self.open_docs.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Ensure `file` is open and up to date with its on-disk content. Returns `(uri, changed)`.
+    pub fn sync_document(&self, file: &Path) -> Result<(String, bool)> {
+        let (uri, state) = self.sync_document_state(file)?;
+        Ok((uri, state != SyncState::Unchanged))
+    }
+
+    fn sync_document_state(&self, file: &Path) -> Result<(String, SyncState)> {
+        self.touch();
+        let uri = path_to_uri(file)?;
+        let content = without_bom(std::fs::read_to_string(file)?);
+        let mut docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(doc) = docs.get_mut(&uri) {
+            if doc.content == content {
+                return Ok((uri, SyncState::Unchanged));
+            }
+            doc.version += 1;
+            doc.content = content.clone();
+            let version = doc.version;
+            drop(docs);
+            self.notify(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": { "uri": uri, "version": version },
+                    "contentChanges": [{ "text": content }],
+                }),
+            )?;
+            if self.uses_flycheck {
+                self.notify("textDocument/didSave", json!({ "textDocument": { "uri": uri } }))?;
+            }
+            return Ok((uri, SyncState::Changed));
+        }
+
+        let language_id = self.kind.lsp_language_id(file);
+        {
+            let mut first = self.first_open.lock().unwrap_or_else(|e| e.into_inner());
+            first.get_or_insert_with(Instant::now);
+        }
+        docs.insert(
+            uri.clone(),
+            OpenDoc {
+                version: 1,
+                content: content.clone(),
+            },
+        );
+        drop(docs);
+        self.notify(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": language_id,
+                    "version": 1,
+                    "text": content,
+                }
+            }),
+        )?;
+        Ok((uri, SyncState::Opened))
+    }
+
+    /// Fetch diagnostics for `file`, waiting for `publishDiagnostics` (and `rust-analyzer` flycheck when active).
+    pub fn diagnostics(&self, file: &Path, wait: Duration) -> Result<DiagnosticsResult> {
+        let items_of = |store: &DiagStore, key: &str| -> Vec<DiagnosticItem> {
+            store
+                .by_uri
+                .get(key)
+                .map(|(_, items)| items.clone())
+                .unwrap_or_default()
+        };
+        let key = normalize_uri(&path_to_uri(file)?);
+        let (prev_seq, prev_flycheck) = {
+            let store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                store.by_uri.get(&key).map(|(s, _)| *s).unwrap_or(0),
+                store.flycheck_completed,
+            )
+        };
+        let (uri, state) = self.sync_document_state(file)?;
+
+        // When rust-analyzer has already finished its initial workspace flycheck and we open
+        // a newly-touched file, emit `didSave` so checkOnSave triggers a fresh cargo check.
+        if self.uses_flycheck && state == SyncState::Opened && prev_flycheck > 0 {
+            self.notify("textDocument/didSave", json!({ "textDocument": { "uri": uri } }))?;
+        }
+
+        let target_flycheck = if state != SyncState::Unchanged {
+            prev_flycheck + 1
+        } else {
+            prev_flycheck.max(1)
+        };
+
+        // Wait up to `wait` for fresh diagnostics (and flycheck completion on rust-analyzer).
+        let deadline = Instant::now() + wait;
+        let mut flycheck_settle_deadline: Option<Instant> = None;
+        let mut store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if store.disconnected {
+                return Err(LspError::Disconnected);
+            }
+            if self.uses_flycheck {
+                if store.flycheck_completed >= target_flycheck && store.flycheck_active == 0 {
+                    let cur_seq = store.by_uri.get(&key).map(|(s, _)| *s).unwrap_or(0);
+                    // rust-analyzer may flush the final `publishDiagnostics` (especially when
+                    // clearing diagnostics to `[]`) right after sending `$/progress` `end`.
+                    // If a publish for this flycheck run has already arrived (or the doc was
+                    // unchanged), return immediately; otherwise give it a brief settle window.
+                    let already_flushed = state == SyncState::Unchanged || cur_seq > store.flycheck_begin_seq;
+                    let settle_until = *flycheck_settle_deadline
+                        .get_or_insert_with(|| (Instant::now() + Duration::from_millis(250)).min(deadline));
+                    if already_flushed || Instant::now() >= settle_until {
+                        return Ok(DiagnosticsResult {
+                            items: items_of(&store, &key),
+                            complete: true,
+                        });
+                    }
+                    let wait_for = settle_until.saturating_duration_since(Instant::now());
+                    let (guard, _) = self
+                        .shared
+                        .diag_cv
+                        .wait_timeout(store, wait_for)
+                        .unwrap_or_else(|e| e.into_inner());
+                    store = guard;
+                    continue;
+                }
+            } else if let Some((seq, items)) = store.by_uri.get(&key) {
+                if state == SyncState::Unchanged || *seq > prev_seq {
+                    return Ok(DiagnosticsResult {
+                        items: items.clone(),
+                        complete: true,
+                    });
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                // Timed out before the server finished: whatever we have may be partial.
+                return Ok(DiagnosticsResult {
+                    items: items_of(&store, &key),
+                    complete: false,
+                });
+            }
+            let (guard, _) = self
+                .shared
+                .diag_cv
+                .wait_timeout(store, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            store = guard;
+        }
+    }
+
+    /// Hover information at 1-based `(line, col)`.
+    pub fn hover(&self, file: &Path, line: u32, col: u32, timeout: Duration) -> Result<Option<HoverInfo>> {
+        let (uri, _) = self.sync_document(file)?;
+        let val = self.request(
+            "textDocument/hover",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line.saturating_sub(1), "character": col.saturating_sub(1) }
+            }),
+            timeout,
+        )?;
+        if val.is_null() {
+            return Ok(None);
+        }
+        let contents = extract_hover_contents(val.get("contents"));
+        if contents.is_empty() {
+            return Ok(None);
+        }
+        let range = val.get("range");
+        let start_line = range
+            .and_then(|r| r.pointer("/start/line"))
+            .and_then(Value::as_u64)
+            .map(lsp_u32_to_1based);
+        let start_col = range
+            .and_then(|r| r.pointer("/start/character"))
+            .and_then(Value::as_u64)
+            .map(lsp_u32_to_1based);
+        Ok(Some(HoverInfo {
+            contents,
+            line: start_line,
+            col: start_col,
+        }))
+    }
+
+    /// Expand the Rust macro at 1-based `(line, col)` via `rust-analyzer/expandMacro`.
+    pub fn expand_macro(&self, file: &Path, line: u32, col: u32, timeout: Duration) -> Result<Option<ExpandedMacro>> {
+        if self.kind != LanguageKind::Rust {
+            return Err(LspError::Invalid(
+                "macro expansion (`rust-analyzer/expandMacro`) is only supported for Rust files".into(),
+            ));
+        }
+        let (uri, _) = self.sync_document(file)?;
+        let val = self.request(
+            "rust-analyzer/expandMacro",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line.saturating_sub(1), "character": col.saturating_sub(1) }
+            }),
+            timeout,
+        )?;
+        if val.is_null() {
+            return Ok(None);
+        }
+        let name = val.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+        let expansion = val.get("expansion").and_then(Value::as_str).unwrap_or("").to_string();
+        if name.is_empty() && expansion.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(ExpandedMacro { name, expansion }))
+    }
+
+    /// Go-to-definition at 1-based `(line, col)`.
+    pub fn definition(&self, file: &Path, line: u32, col: u32, timeout: Duration) -> Result<Vec<LocationItem>> {
+        let (uri, _) = self.sync_document(file)?;
+        let val = self.request(
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line.saturating_sub(1), "character": col.saturating_sub(1) }
+            }),
+            timeout,
+        )?;
+        Ok(parse_locations(&val))
+    }
+
+    /// Find references at 1-based `(line, col)`.
+    pub fn references(
+        &self,
+        file: &Path,
+        line: u32,
+        col: u32,
+        include_declaration: bool,
+        timeout: Duration,
+    ) -> Result<Vec<LocationItem>> {
+        let (uri, _) = self.sync_document(file)?;
+        let val = self.request(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line.saturating_sub(1), "character": col.saturating_sub(1) },
+                "context": { "includeDeclaration": include_declaration }
+            }),
+            timeout,
+        )?;
+        Ok(parse_locations(&val))
+    }
+
+    /// List symbols in a single document.
+    pub fn document_symbols(&self, file: &Path, timeout: Duration) -> Result<Vec<SymbolItem>> {
+        let (uri, _) = self.sync_document(file)?;
+        let val = self.request(
+            "textDocument/documentSymbol",
+            json!({ "textDocument": { "uri": uri } }),
+            timeout,
+        )?;
+        let mut out = Vec::new();
+        if let Some(arr) = val.as_array() {
+            for item in arr {
+                collect_doc_symbol(item, file, None, &mut out);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Search symbols across the workspace.
+    pub fn workspace_symbols(&self, query: &str, timeout: Duration) -> Result<Vec<SymbolItem>> {
+        self.touch();
+        let val = self.request("workspace/symbol", json!({ "query": query }), timeout)?;
+        let mut out = Vec::new();
+        if let Some(arr) = val.as_array() {
+            for item in arr {
+                if let Some(sym) = parse_symbol_information(item) {
+                    out.push(sym);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `textDocument/rename` at 1-based `(line, col)`; returns the raw `WorkspaceEdit` (or `null`).
+    pub fn rename(&self, file: &Path, line: u32, col: u32, new_name: &str, timeout: Duration) -> Result<Value> {
+        let (uri, _) = self.sync_document(file)?;
+        self.request(
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line.saturating_sub(1), "character": col.saturating_sub(1) },
+                "newName": new_name
+            }),
+            timeout,
+        )
+    }
+
+    /// `textDocument/codeAction` for a 1-based range (inclusive start, exclusive end),
+    /// with the server's own diagnostics on those lines as context.
+    pub fn code_actions(
+        &self,
+        file: &Path,
+        (line, col): (u32, u32),
+        (end_line, end_col): (u32, u32),
+        timeout: Duration,
+    ) -> Result<Vec<Value>> {
+        let (uri, _) = self.sync_document(file)?;
+        let (l0, l1) = (line.saturating_sub(1), end_line.saturating_sub(1));
+        let context_diags: Vec<Value> = {
+            let store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+            store
+                .raw_by_uri
+                .get(&normalize_uri(&uri))
+                .map(|all| {
+                    all.iter()
+                        .filter(|d| {
+                            let s = d.pointer("/range/start/line").and_then(Value::as_u64).unwrap_or(0) as u32;
+                            let e = d.pointer("/range/end/line").and_then(Value::as_u64).unwrap_or(0) as u32;
+                            s <= l1 && e >= l0
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let val = self.request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": uri },
+                "range": {
+                    "start": { "line": l0, "character": col.saturating_sub(1) },
+                    "end": { "line": l1, "character": end_col.saturating_sub(1) }
+                },
+                "context": { "diagnostics": context_diags }
+            }),
+            timeout,
+        )?;
+        Ok(val.as_array().cloned().unwrap_or_default())
+    }
+
+    /// `codeAction/resolve` (fills in a lazily computed `edit`).
+    pub fn resolve_code_action(&self, action: &Value, timeout: Duration) -> Result<Value> {
+        self.request("codeAction/resolve", action.clone(), timeout)
+    }
+
+    /// `workspace/executeCommand`; edits the server sends back via `workspace/applyEdit`
+    /// are applied by the reader thread (see [`Self::take_applied_files`]).
+    pub fn execute_command(&self, command: &Value, timeout: Duration) -> Result<Value> {
+        let mut params = json!({ "command": command.get("command").cloned().unwrap_or(Value::Null) });
+        if let Some(args) = command.get("arguments") {
+            params["arguments"] = args.clone();
+        }
+        self.request("workspace/executeCommand", params, timeout)
+    }
+
+    /// Files written by server-initiated `workspace/applyEdit` since the last call.
+    pub fn take_applied_files(&self) -> Vec<PathBuf> {
+        let mut store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut store.applied_files)
+    }
+
+    /// Send the on-disk content of edited `files` to the server (`didOpen`/`didChange`),
+    /// so later queries see the edit.
+    pub fn resync(&self, files: &[&Path]) {
+        for f in files {
+            if f.is_file() && LanguageKind::from_path(f) == Some(self.kind) {
+                let _ = self.sync_document(f);
+            }
+        }
+    }
+
+    fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx): (Sender<Result<Value>>, Receiver<Result<Value>>) = mpsc::channel();
+        {
+            let mut pending = self.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.insert(id, tx);
+        }
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Err(err) = self.send_raw(&msg) {
+            let mut pending = self.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.remove(&id);
+            return Err(err);
+        }
+
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(LspError::Rpc { code, message, .. })) => Err(LspError::Rpc {
+                method: method.to_string(),
+                code,
+                message,
+            }),
+            Ok(Err(e)) => Err(e),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let mut pending = self.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+                pending.remove(&id);
+                Err(LspError::Timeout {
+                    method: method.to_string(),
+                    timeout_ms: timeout.as_millis() as u64,
+                })
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(LspError::Disconnected),
+        }
+    }
+
+    fn notify(&self, method: &str, params: Value) -> Result<()> {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        self.send_raw(&msg)
+    }
+
+    fn send_raw(&self, msg: &Value) -> Result<()> {
+        let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        write_message(&mut *stdin, msg)
+    }
+
+    /// Gracefully shut down the language server (idempotent).
+    pub fn shutdown(&self) {
+        if self.shut_down.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = self.request("shutdown", Value::Null, Duration::from_millis(800));
+        let _ = self.notify("exit", Value::Null);
+        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = anvil_core::process::kill_tree(&mut child);
+        let _ = child.wait();
+    }
+}
+
+impl Drop for LspClient {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn reader_loop<R: Read>(stdout: R, shared: Arc<SharedState>, stdin: Arc<Mutex<ChildStdin>>) {
+    let mut reader = BufReader::new(stdout);
+    loop {
+        let msg = match read_message(&mut reader) {
+            Ok(Some(msg)) => msg,
+            // The body was consumed, so framing is intact: drop the bad message only.
+            Err(LspError::Json(_) | LspError::Oversized(_)) => continue,
+            Ok(None) | Err(_) => break,
+        };
+        let has_id = msg.get("id").is_some();
+        let method = msg.get("method").and_then(Value::as_str);
+
+        match (has_id, method) {
+            // Response to a client request.
+            (true, None) => {
+                if let Some(id) = msg.get("id").and_then(Value::as_i64) {
+                    let tx = {
+                        let mut pending = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        pending.remove(&id)
+                    };
+                    if let Some(tx) = tx {
+                        let res = if let Some(err) = msg.get("error") {
+                            let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+                            let message = err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("LSP error")
+                                .to_string();
+                            Err(LspError::Rpc {
+                                method: String::new(),
+                                code,
+                                message,
+                            })
+                        } else {
+                            Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+                        };
+                        let _ = tx.send(res);
+                    }
+                }
+            }
+            // Server-to-client request: reply immediately so servers never deadlock.
+            (true, Some(req_method)) => {
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                let result = match req_method {
+                    "workspace/configuration" => {
+                        let count = msg
+                            .pointer("/params/items")
+                            .and_then(Value::as_array)
+                            .map_or(1, Vec::len);
+                        Value::Array(vec![json!({}); count])
+                    }
+                    // Edits from `workspace/executeCommand` (clangd tweaks, rust-analyzer commands).
+                    "workspace/applyEdit" => match msg
+                        .pointer("/params/edit")
+                        .map(|edit| apply_workspace_edit(edit, &shared.server_edits))
+                    {
+                        Some(Ok(changes)) => {
+                            let mut store = shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+                            store
+                                .applied_files
+                                .extend(touched_files(&changes).into_iter().map(Path::to_path_buf));
+                            json!({ "applied": true })
+                        }
+                        Some(Err(e)) => json!({ "applied": false, "failureReason": e.to_string() }),
+                        None => json!({ "applied": false, "failureReason": "missing edit" }),
+                    },
+                    _ => Value::Null,
+                };
+                let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                if let Ok(mut guard) = stdin.lock() {
+                    let _ = write_message(&mut *guard, &reply);
+                }
+            }
+            // Server notification.
+            (false, Some("textDocument/publishDiagnostics")) => {
+                if let Some(params) = msg.get("params") {
+                    if let Some(uri) = params.get("uri").and_then(Value::as_str) {
+                        let raw: Vec<Value> = params
+                            .get("diagnostics")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let items: Vec<DiagnosticItem> = raw.iter().filter_map(parse_diagnostic).collect();
+                        let key = normalize_uri(uri);
+                        let mut store = shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+                        store.seq += 1;
+                        let seq = store.seq;
+                        store.by_uri.insert(key.clone(), (seq, items));
+                        store.raw_by_uri.insert(key, raw);
+                        shared.diag_cv.notify_all();
+                    }
+                }
+            }
+            (false, Some("experimental/serverStatus")) => {
+                if let Some(params) = msg.get("params") {
+                    let mut store = shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+                    store.status_seen = true;
+                    store.quiescent = params.get("quiescent").and_then(Value::as_bool).unwrap_or(true);
+                    store.status_message = params.get("message").and_then(Value::as_str).map(str::to_string);
+                    shared.diag_cv.notify_all();
+                }
+            }
+            (false, Some("$/progress")) => {
+                if let Some(params) = msg.get("params") {
+                    let token = match params.get("token") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(other) => other.to_string(),
+                        None => String::new(),
+                    };
+                    let is_flycheck = token.starts_with("rust-analyzer/flycheck");
+                    if !is_flycheck {
+                        let kind = params.pointer("/value/kind").and_then(Value::as_str);
+                        let mut store = shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+                        match kind {
+                            Some("begin") => {
+                                let title = params
+                                    .pointer("/value/title")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("working")
+                                    .to_string();
+                                store.active_progress.insert(token.clone(), title);
+                                store.progress_begins += 1;
+                                shared.diag_cv.notify_all();
+                            }
+                            Some("end") => {
+                                store.active_progress.remove(&token);
+                                shared.diag_cv.notify_all();
+                            }
+                            _ => {}
+                        }
+                    }
+                    if is_flycheck {
+                        if let Some(kind) = params.pointer("/value/kind").and_then(Value::as_str) {
+                            let mut store = shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+                            match kind {
+                                "begin" => {
+                                    store.flycheck_active += 1;
+                                    store.flycheck_begin_seq = store.seq;
+                                }
+                                "end" => {
+                                    store.flycheck_active = store.flycheck_active.saturating_sub(1);
+                                    store.flycheck_completed += 1;
+                                    shared.diag_cv.notify_all();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Wake up any waiters on disconnect.
+    {
+        let mut store = shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+        store.disconnected = true;
+    }
+    let waiters: Vec<_> = {
+        let mut pending = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.drain().map(|(_, tx)| tx).collect()
+    };
+    for tx in waiters {
+        let _ = tx.send(Err(LspError::Disconnected));
+    }
+    shared.diag_cv.notify_all();
+}
+
+/// Convert a 0-based LSP coordinate to 1-based `u32`, saturating instead of overflowing
+/// on sentinel values such as `u32::MAX` ("end of line").
+fn lsp_u32_to_1based(n: u64) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX).saturating_add(1)
+}
+
+/// Document text as editors sync it: without a leading UTF-8 BOM (common in files
+/// saved by Notepad or PowerShell 5.1). rust-analyzer reports a BOM it receives as
+/// `Syntax Error: expected an item` at 1:1; positions are relative to the text after
+/// it, which is how [`crate::edit::apply_text_edits`] applies edits.
+fn without_bom(text: String) -> String {
+    match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => text,
+    }
+}
+
+fn parse_diagnostic(val: &Value) -> Option<DiagnosticItem> {
+    let message = val.get("message")?.as_str()?.to_string();
+    let range = val.get("range")?;
+    let line = lsp_u32_to_1based(range.pointer("/start/line").and_then(Value::as_u64).unwrap_or(0));
+    let col = lsp_u32_to_1based(range.pointer("/start/character").and_then(Value::as_u64).unwrap_or(0));
+    let end_line = range
+        .pointer("/end/line")
+        .and_then(Value::as_u64)
+        .map_or(line, lsp_u32_to_1based);
+    let end_col = range
+        .pointer("/end/character")
+        .and_then(Value::as_u64)
+        .map_or(col, lsp_u32_to_1based);
+    let severity = severity_name(val.get("severity").and_then(Value::as_u64));
+    let code = val.get("code").and_then(|c| match c {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    });
+    let source = val.get("source").and_then(Value::as_str).map(str::to_string);
+    let related = val
+        .get("relatedInformation")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| {
+                    let msg = r.get("message")?.as_str()?;
+                    let loc = parse_one_location(r.get("location")?)?;
+                    Some(format!("{}:{}:{}: {msg}", loc.file.display(), loc.line, loc.col))
+                })
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default();
+    let fixes = val
+        .get("codeActions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| a.get("title").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(DiagnosticItem {
+        line,
+        col,
+        end_line,
+        end_col,
+        severity,
+        code,
+        source,
+        message,
+        related,
+        fixes,
+    })
+}
+
+fn extract_hover_contents(val: Option<&Value>) -> String {
+    let Some(val) = val else {
+        return String::new();
+    };
+    match val {
+        Value::String(s) => s.trim().to_string(),
+        Value::Object(obj) => obj
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        Value::Array(arr) => arr
+            .iter()
+            .map(|item| extract_hover_contents(Some(item)))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        _ => String::new(),
+    }
+}
+
+fn parse_locations(val: &Value) -> Vec<LocationItem> {
+    match val {
+        Value::Null => Vec::new(),
+        Value::Object(_) => parse_one_location(val).into_iter().collect(),
+        Value::Array(arr) => arr.iter().filter_map(parse_one_location).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_one_location(val: &Value) -> Option<LocationItem> {
+    // Support both Location (`uri`, `range`) and LocationLink (`targetUri`, `targetSelectionRange`/`targetRange`).
+    let (uri, range) = if let Some(u) = val.get("uri").and_then(Value::as_str) {
+        (u, val.get("range")?)
+    } else {
+        let u = val.get("targetUri").and_then(Value::as_str)?;
+        (u, val.get("targetSelectionRange").or_else(|| val.get("targetRange"))?)
+    };
+    let file = uri_to_path(uri)?;
+    let line = lsp_u32_to_1based(range.pointer("/start/line").and_then(Value::as_u64)?);
+    let col = lsp_u32_to_1based(range.pointer("/start/character").and_then(Value::as_u64)?);
+    // A missing end collapses onto the start (never before it).
+    let end_line = range
+        .pointer("/end/line")
+        .and_then(Value::as_u64)
+        .map_or(line, lsp_u32_to_1based);
+    let end_col = range
+        .pointer("/end/character")
+        .and_then(Value::as_u64)
+        .map_or(col, lsp_u32_to_1based);
+    Some(LocationItem {
+        file,
+        line,
+        col,
+        end_line,
+        end_col,
+    })
+}
+
+fn collect_doc_symbol(val: &Value, file: &Path, container: Option<&str>, out: &mut Vec<SymbolItem>) {
+    // SymbolInformation has `location`; DocumentSymbol has `range`/`selectionRange` and optional `children`.
+    if val.get("location").is_some() {
+        if let Some(sym) = parse_symbol_information(val) {
+            out.push(sym);
+        }
+        return;
+    }
+    let Some(name) = val.get("name").and_then(Value::as_str) else {
+        return;
+    };
+    let kind = symbol_kind_name(val.get("kind").and_then(Value::as_u64).unwrap_or(0)).to_string();
+    let detail = val
+        .get("detail")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let range = val.get("selectionRange").or_else(|| val.get("range"));
+    let line = lsp_u32_to_1based(
+        range
+            .and_then(|r| r.pointer("/start/line"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+    );
+    let col = lsp_u32_to_1based(
+        range
+            .and_then(|r| r.pointer("/start/character"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+    );
+
+    out.push(SymbolItem {
+        name: name.to_string(),
+        kind,
+        detail,
+        container: container.map(str::to_string),
+        file: Some(file.to_path_buf()),
+        line,
+        col,
+    });
+
+    if let Some(children) = val.get("children").and_then(Value::as_array) {
+        for child in children {
+            collect_doc_symbol(child, file, Some(name), out);
+        }
+    }
+}
+
+fn parse_symbol_information(val: &Value) -> Option<SymbolItem> {
+    let name = val.get("name")?.as_str()?.to_string();
+    let kind = symbol_kind_name(val.get("kind").and_then(Value::as_u64).unwrap_or(0)).to_string();
+    let container = val
+        .get("containerName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let loc = val.get("location").and_then(parse_one_location);
+    Some(SymbolItem {
+        name,
+        kind,
+        detail: None,
+        container,
+        file: loc.as_ref().map(|l| l.file.clone()),
+        line: loc.as_ref().map_or(1, |l| l.line),
+        col: loc.as_ref().map_or(1, |l| l.col),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lsp_coordinates_saturate_on_u32_max_sentinel() {
+        let diag = parse_diagnostic(&json!({
+            "message": "eof",
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 1, "character": u32::MAX }
+            }
+        }))
+        .unwrap();
+        assert_eq!((diag.line, diag.col, diag.end_line, diag.end_col), (1, 1, 2, u32::MAX));
+
+        let loc = parse_one_location(&json!({
+            "uri": "file:///C:/a.rs",
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": u64::MAX }
+            }
+        }))
+        .unwrap();
+        assert_eq!(loc.end_col, u32::MAX);
+    }
+}
