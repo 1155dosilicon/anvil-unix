@@ -16,6 +16,8 @@ pub use edit::{EditItem, FileChange};
 pub use error::{LspError, Result};
 pub use pool::{CodeActionItem, CodeActionOutcome, LspPool, RenameOutcome};
 pub use types::{
-    discover_workspace_root, DiagnosticItem, ExpandedMacro, HoverInfo, LanguageKind, LocationItem, SymbolItem,
+    attach_location_snippets, discover_workspace_root, read_line_snippet, resolve_symbol_column, CallDirection,
+    CallHierarchyEntry, CallHierarchyItem, CallHierarchyResult, DiagnosticItem, ExpandedMacro, HoverInfo, LanguageKind,
+    LocationItem, SymbolItem,
 };
 pub use uri::{clean_posix_path, normalize_uri, path_to_uri, uri_to_path};

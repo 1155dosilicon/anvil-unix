@@ -11,12 +11,15 @@ use anvil_core::tools::{find_tool, tool_env_vars};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::client::{DiagnosticsResult, LspClient, ServerCommand};
+use crate::client::{parse_call_hierarchy_item, DiagnosticsResult, LspClient, ServerCommand};
 use crate::edit::{
     apply_changes, describe_changes, edit_items, plan_workspace_edit, touched_files, EditItem, EditPolicy, FileChange,
 };
 use crate::error::{LspError, Result};
-use crate::types::{discover_workspace_root, ExpandedMacro, HoverInfo, LanguageKind, LocationItem, SymbolItem};
+use crate::types::{
+    attach_location_snippets, discover_workspace_root, read_line_snippet, CallDirection, CallHierarchyEntry,
+    CallHierarchyResult, ExpandedMacro, HoverInfo, LanguageKind, LocationItem, SymbolItem,
+};
 use crate::uri::clean_posix_path;
 
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -28,8 +31,15 @@ const DEFAULT_RUST_DIAG_WAIT: Duration = Duration::from_millis(15_000);
 /// Longest wait for a cold server to finish loading before a position query.
 const DEFAULT_READY_WAIT: Duration = Duration::from_secs(15);
 const MAX_LISTED_EDITS: usize = 100;
+const MAX_CALL_HIERARCHY_ENTRIES: usize = 50;
 /// How long to wait for clangd's background index to start after opening a first file.
 const INDEX_START_GRACE: Duration = Duration::from_secs(3);
+
+struct PoolEntry {
+    client: Arc<LspClient>,
+    /// For `clangd`, the `compile_commands.json` directory passed at spawn time.
+    compile_commands_dir: Option<PathBuf>,
+}
 
 /// Result of [`LspPool::rename`].
 #[derive(Debug, Clone, Serialize)]
@@ -97,7 +107,7 @@ fn describe_action(index: usize, a: &Value) -> CodeActionItem {
 pub struct LspPool {
     default_workspace: Option<PathBuf>,
     overrides: HashMap<LanguageKind, ServerCommand>,
-    clients: Mutex<HashMap<(LanguageKind, String), Arc<LspClient>>>,
+    clients: Mutex<HashMap<(LanguageKind, String), PoolEntry>>,
     idle_timeout: Duration,
     init_timeout: Duration,
     req_timeout: Duration,
@@ -137,10 +147,10 @@ impl LspPool {
             let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
             let keys: Vec<_> = map
                 .iter()
-                .filter(|(_, c)| !c.is_alive() || now.saturating_duration_since(c.last_used()) >= self.idle_timeout)
+                .filter(|(_, e)| !e.client.is_alive() || now.saturating_duration_since(e.client.last_used()) >= self.idle_timeout)
                 .map(|(k, _)| k.clone())
                 .collect();
-            keys.iter().filter_map(|k| map.remove(k)).collect()
+            keys.iter().filter_map(|k| map.remove(k).map(|e| e.client)).collect()
         };
         // Shutting a server down can take a while: never do it while holding the map lock.
         for client in stale {
@@ -148,11 +158,38 @@ impl LspPool {
         }
     }
 
+    /// Shut down and remove any cached server of `kind` overlapping `workspace`
+    /// (e.g. restarting `clangd` after `cc_build` generates or reconfigures `compile_commands.json`).
+    pub fn invalidate(&self, kind: LanguageKind, workspace: &Path) -> usize {
+        let target = pool_root_key(workspace);
+        let target_slash = format!("{}/", target.trim_end_matches('/'));
+        let removed: Vec<Arc<LspClient>> = {
+            let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<_> = map
+                .keys()
+                .filter(|(k, root)| {
+                    if *k != kind {
+                        return false;
+                    }
+                    let root_slash = format!("{}/", root.trim_end_matches('/'));
+                    *root == target || root.starts_with(&target_slash) || target.starts_with(&root_slash)
+                })
+                .cloned()
+                .collect();
+            keys.iter().filter_map(|k| map.remove(k).map(|e| e.client)).collect()
+        };
+        let count = removed.len();
+        for client in removed {
+            client.shutdown();
+        }
+        count
+    }
+
     /// Shut down every active language server cleanly.
     pub fn shutdown_all(&self) {
         let clients: Vec<Arc<LspClient>> = {
             let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            map.drain().map(|(_, c)| c).collect()
+            map.drain().map(|(_, e)| e.client).collect()
         };
         for client in clients {
             client.shutdown();
@@ -319,6 +356,139 @@ impl LspPool {
         let (abs, client) = self.file_client(file)?;
         self.settle(&client, false, cancel)?;
         client.definition_with_cancel(&abs, line, col, self.req_timeout, cancel)
+    }
+
+    pub fn implementation(&self, file: &Path, line: u32, col: u32) -> Result<Vec<LocationItem>> {
+        self.implementation_with_cancel(file, line, col, None)
+    }
+
+    pub fn implementation_with_cancel(
+        &self,
+        file: &Path,
+        line: u32,
+        col: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<LocationItem>> {
+        check_cancel(cancel)?;
+        let (abs, client) = self.file_client(file)?;
+        self.settle_cross_file(&client, &abs, cancel)?;
+        client.implementation_with_cancel(&abs, line, col, self.req_timeout, cancel)
+    }
+
+    pub fn type_definition(&self, file: &Path, line: u32, col: u32) -> Result<Vec<LocationItem>> {
+        self.type_definition_with_cancel(file, line, col, None)
+    }
+
+    pub fn type_definition_with_cancel(
+        &self,
+        file: &Path,
+        line: u32,
+        col: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<LocationItem>> {
+        check_cancel(cancel)?;
+        let (abs, client) = self.file_client(file)?;
+        self.settle(&client, false, cancel)?;
+        client.type_definition_with_cancel(&abs, line, col, self.req_timeout, cancel)
+    }
+
+    pub fn call_hierarchy(
+        &self,
+        file: &Path,
+        line: u32,
+        col: u32,
+        direction: CallDirection,
+        include_external: bool,
+    ) -> Result<Option<CallHierarchyResult>> {
+        self.call_hierarchy_with_cancel(file, line, col, direction, include_external, None)
+    }
+
+    pub fn call_hierarchy_with_cancel(
+        &self,
+        file: &Path,
+        line: u32,
+        col: u32,
+        direction: CallDirection,
+        include_external: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<CallHierarchyResult>> {
+        check_cancel(cancel)?;
+        let (abs, client) = self.file_client(file)?;
+        self.settle_cross_file(&client, &abs, cancel)?;
+        let prepared = client.prepare_call_hierarchy_with_cancel(&abs, line, col, self.req_timeout, cancel)?;
+        let Some(raw_item) = prepared.first() else {
+            return Ok(None);
+        };
+        let Some(mut target) = parse_call_hierarchy_item(raw_item) else {
+            return Ok(None);
+        };
+        target.snippet = read_line_snippet(&target.file, target.line);
+
+        let mut roots: Vec<String> = Vec::new();
+        let mut push_root = |p: &Path| {
+            let mut s = pool_root_key(p);
+            if !s.ends_with('/') {
+                s.push('/');
+            }
+            if !roots.contains(&s) {
+                roots.push(s);
+            }
+        };
+        push_root(client.workspace_root());
+        if let Some(ws) = &self.default_workspace {
+            push_root(ws);
+        }
+        let in_project = |p: &Path| {
+            let k = pool_root_key(p);
+            roots.iter().any(|r| k.starts_with(r))
+        };
+
+        let mut external_omitted = 0usize;
+        let mut filter_external = |entries: &mut Vec<CallHierarchyEntry>| {
+            if include_external {
+                return;
+            }
+            let before = entries.len();
+            entries.retain(|e| in_project(&e.item.file));
+            external_omitted += before - entries.len();
+        };
+
+        let mut truncated = false;
+        let mut incoming = if matches!(direction, CallDirection::Incoming | CallDirection::Both) {
+            client.incoming_calls_with_cancel(raw_item, self.req_timeout, cancel)?
+        } else {
+            Vec::new()
+        };
+        let mut outgoing = if matches!(direction, CallDirection::Outgoing | CallDirection::Both) {
+            client.outgoing_calls_with_cancel(raw_item, self.req_timeout, cancel)?
+        } else {
+            Vec::new()
+        };
+        filter_external(&mut incoming);
+        filter_external(&mut outgoing);
+        if incoming.len() > MAX_CALL_HIERARCHY_ENTRIES {
+            incoming.truncate(MAX_CALL_HIERARCHY_ENTRIES);
+            truncated = true;
+        }
+        if outgoing.len() > MAX_CALL_HIERARCHY_ENTRIES {
+            outgoing.truncate(MAX_CALL_HIERARCHY_ENTRIES);
+            truncated = true;
+        }
+        let enrich = |entries: &mut [CallHierarchyEntry]| {
+            for e in entries {
+                e.item.snippet = read_line_snippet(&e.item.file, e.item.line);
+                attach_location_snippets(&mut e.call_sites);
+            }
+        };
+        enrich(&mut incoming);
+        enrich(&mut outgoing);
+        Ok(Some(CallHierarchyResult {
+            target,
+            incoming,
+            outgoing,
+            external_omitted,
+            truncated,
+        }))
     }
 
     pub fn references(&self, file: &Path, line: u32, col: u32, include_declaration: bool) -> Result<Vec<LocationItem>> {
@@ -589,30 +759,51 @@ impl LspPool {
 
     fn existing_client(&self, kind: LanguageKind, root: &Path) -> Option<Arc<LspClient>> {
         let map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&(kind, pool_root_key(root))).filter(|c| c.is_alive()).cloned()
+        map.get(&(kind, pool_root_key(root)))
+            .filter(|e| e.client.is_alive())
+            .map(|e| Arc::clone(&e.client))
     }
 
     fn client_for(&self, kind: LanguageKind, root: &Path) -> Result<Arc<LspClient>> {
         self.evict_stale();
         let key = (kind, pool_root_key(root));
+        let current_cc_dir = (kind == LanguageKind::Cpp).then(|| find_compile_commands_dir(root)).flatten();
+        let mut stale_to_shutdown: Option<Arc<LspClient>> = None;
         {
-            let map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(client) = map.get(&key) {
-                if client.is_alive() {
-                    return Ok(Arc::clone(client));
+            let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get(&key) {
+                let cc_appeared = kind == LanguageKind::Cpp
+                    && entry.compile_commands_dir.is_none()
+                    && current_cc_dir.is_some();
+                if entry.client.is_alive() && !cc_appeared {
+                    return Ok(Arc::clone(&entry.client));
+                }
+                if cc_appeared {
+                    stale_to_shutdown = map.remove(&key).map(|e| e.client);
                 }
             }
         }
-        let cmd = self.resolve_server_command(kind, root)?;
+        if let Some(old) = stale_to_shutdown {
+            old.shutdown();
+        }
+        let cmd = self.resolve_server_command(kind, root, current_cc_dir.as_deref())?;
         let client = Arc::new(LspClient::start(kind, root.to_path_buf(), &cmd, self.init_timeout)?);
         let (active, to_shutdown) = {
             let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = map.get(&key).filter(|c| c.is_alive()).cloned() {
+            if let Some(existing) = map.get(&key).filter(|e| e.client.is_alive()) {
                 // Another caller started a live server for the same workspace concurrently:
                 // keep it and shut down our duplicate outside the lock.
-                (existing, Some(client))
+                (Arc::clone(&existing.client), Some(client))
             } else {
-                let dead = map.insert(key, Arc::clone(&client));
+                let dead = map
+                    .insert(
+                        key,
+                        PoolEntry {
+                            client: Arc::clone(&client),
+                            compile_commands_dir: current_cc_dir,
+                        },
+                    )
+                    .map(|e| e.client);
                 (client, dead)
             }
         };
@@ -622,7 +813,12 @@ impl LspPool {
         Ok(active)
     }
 
-    fn resolve_server_command(&self, kind: LanguageKind, root: &Path) -> Result<ServerCommand> {
+    fn resolve_server_command(
+        &self,
+        kind: LanguageKind,
+        _root: &Path,
+        cc_dir: Option<&Path>,
+    ) -> Result<ServerCommand> {
         if let Some(over) = self.overrides.get(&kind) {
             return Ok(over.clone());
         }
@@ -634,7 +830,7 @@ impl LspPool {
         let mut args = Vec::new();
         if kind == LanguageKind::Cpp {
             args.push("--background-index".to_string());
-            if let Some(cc_dir) = find_compile_commands_dir(root) {
+            if let Some(cc_dir) = cc_dir {
                 args.push(format!("--compile-commands-dir={}", cc_dir.display()));
             }
         }
@@ -712,6 +908,8 @@ fn find_compile_commands_dir(root: &Path) -> Option<PathBuf> {
     for rel in [
         "",
         "build",
+        "build-san",
+        "builddir",
         "out/build",
         "build-debug",
         "build-release",

@@ -4,13 +4,13 @@ Native Linux/Unix MCP server, LSP bridge, system toolchain doctor, and AI agent 
 
 ## What It Provides for AI Agents
 
-- **Unified MCP stdio server (`anvil-unix mcp`)** with 16 structured tools (JSON-RPC 2.0, cancellation, progress notifications, prompts & resources):
-  - `anvil_doctor`: inspects system compilers/tools (`clang`, `clang++`, `gcc`, `g++`, `rustc`, `cargo`, `cmake`, `ctest`, `ninja`, `make`, `nasm`, `as`, `ld.lld`, `mold`, `lldb`, `gdb`, `valgrind`, `strace`, `clangd`, `rust-analyzer`) and runs optional compile+execute smoke tests (C, C++, Rust, Rust+C interop, x86_64 NASM).
-  - `rust_cargo`: `check`, `build`, `test`, `clippy`, `doc`, `fmt_check`, `fmt` with structured 1-based diagnostics, prioritized errors, fix suggestions, and built executable paths.
-  - `cc_build` / `cc_test` / `cc_lint_format`: single-file Clang/GCC builds, CMake + Ninja builds (emitting `compile_commands.json` and skipping redundant configures), CTest runs, `clang-format`, and `clang-tidy`.
-  - `run_program`: runs binaries with stdin/args/timeout, POSIX process-group cleanup (`setpgid`/`killpg`), ASan/UBSan summary extraction, and POSIX crash signal decoding (`SIGSEGV`, `SIGABRT`, `SIGBUS`, `SIGFPE`, `SIGILL`, etc.).
-  - `debug_run`: batch LLDB debugging returning structured `stop_reason`, `backtrace`, and frame variables.
-  - **LSP bridge (`anvil-lsp`)**: `lsp_diagnostics`, `lsp_hover` (including Rust `expand_macro`), `lsp_definition`, `lsp_references`, `lsp_symbols`, `lsp_rename`, and `lsp_code_actions` via system `rust-analyzer` and `clangd`.
+- **Unified MCP stdio server (`anvil-unix mcp`)** with 19 structured tools (JSON-RPC 2.0, concurrent read-only calls, cancellation, progress notifications, prompts & resources):
+  - `anvil_doctor`: inspects system compilers/tools (`clang`, `clang++`, `gcc`, `g++`, `rustc`, `cargo`, `cmake`, `ctest`, `ninja`, `make`, `meson`, `nasm`, `as`, `ld.lld`, `mold`, `lldb`, `rust-lldb`, `gdb`, `rust-gdb`, `valgrind`, `strace`, `clangd`, `rust-analyzer`) and runs optional compile+execute smoke tests (C, C++, Rust, Rust+C interop, x86_64 NASM).
+  - `rust_cargo`: `check`, `build`, `test`, `clippy`, `doc`, `fmt_check`, `fmt` with `env`, structured 1-based diagnostics, prioritized errors, fix suggestions, and built executable paths.
+  - `cc_build` / `cc_test` / `cc_lint_format`: single-file Clang/GCC/NASM builds, auto-detected CMake+Ninja / Meson / Makefile builds, first-class `compiler`, `sanitizers` (auto-routing to `build-san/`), `env`, automatic `clangd` refresh when `compile_commands.json` updates, CTest/Meson/Make tests, `clang-format`, and `clang-tidy`.
+  - `run_program`: runs binaries directly or under `valgrind` / `strace` with args/stdin/env/timeout, POSIX process-group cleanup (`setpgid`/`killpg`), ASan/UBSan/Valgrind structured error extraction, filtered failed syscalls, and POSIX crash signal decoding (`SIGSEGV`, `SIGABRT`, `SIGBUS`, `SIGFPE`, `SIGILL`, etc.).
+  - `debug_run`: batch LLDB/GDB debugging (auto-selecting `rust-lldb` for Rust binaries) with `stdin`/`env`/`breakpoints`, returning structured `stop_reason`, `backtrace`, frame variables, and `unresolved_breakpoints`.
+  - **LSP bridge (`anvil-lsp`)**: `lsp_diagnostics`, `lsp_hover` (including Rust `expand_macro`), `lsp_definition`, `lsp_implementation`, `lsp_type_definition`, `lsp_references`, `lsp_call_hierarchy`, `lsp_symbols`, `lsp_rename`, and `lsp_code_actions` via system `rust-analyzer` and `clangd` — accepting `symbol` on `line` as an alternative to `col` and returning source line `snippet`s.
   - **Skills**: `skill_list`, `skill_read` (5 Unix/Linux engineering guides embedded in the binary).
 - **Safe Agent Auto-Configuration (`anvil-unix agents`)**: detects and configures MCP + managed skills for **Antigravity**, **Claude Code / Desktop**, **Codex**, and **SiliconFlower** on Linux/Unix, with automatic backups before editing.
 

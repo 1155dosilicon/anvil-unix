@@ -1,8 +1,11 @@
 //! Agent-friendly (1-based line/column) LSP result types and language helpers.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+
+const MAX_SNIPPET_CHARS: usize = 120;
 
 /// Supported LSP server families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -218,6 +221,240 @@ pub struct LocationItem {
     pub end_line: u32,
     /// 1-based end column.
     pub end_col: u32,
+    /// Trimmed source line at `line`, capped for compact agent responses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+}
+
+/// Direction for `lsp_call_hierarchy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallDirection {
+    Incoming,
+    Outgoing,
+    Both,
+}
+
+impl CallDirection {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "incoming" | "in" | "callers" => Some(Self::Incoming),
+            "outgoing" | "out" | "callees" => Some(Self::Outgoing),
+            "both" | "all" => Some(Self::Both),
+            _ => None,
+        }
+    }
+}
+
+/// A function/method node returned by LSP `callHierarchy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CallHierarchyItem {
+    pub name: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub file: PathBuf,
+    /// 1-based start line.
+    pub line: u32,
+    /// 1-based start column.
+    pub col: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+}
+
+/// One incoming caller or outgoing callee with its 1-based call sites.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CallHierarchyEntry {
+    pub item: CallHierarchyItem,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub call_sites: Vec<LocationItem>,
+}
+
+/// Result of an LSP call hierarchy query.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CallHierarchyResult {
+    pub target: CallHierarchyItem,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub incoming: Vec<CallHierarchyEntry>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outgoing: Vec<CallHierarchyEntry>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub external_omitted: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+fn read_text_lossy(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let raw = String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    Some(raw.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(raw))
+}
+
+fn clip_snippet(raw_line: &str) -> Option<String> {
+    let trimmed = raw_line.trim_end_matches('\r').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= MAX_SNIPPET_CHARS {
+        Some(trimmed.to_string())
+    } else {
+        let head: String = trimmed.chars().take(MAX_SNIPPET_CHARS.saturating_sub(1)).collect();
+        Some(format!("{head}…"))
+    }
+}
+
+/// Populate `snippet` for each location using cached per-file reads.
+pub fn attach_location_snippets(locations: &mut [LocationItem]) {
+    let mut cache: HashMap<PathBuf, Option<Vec<String>>> = HashMap::new();
+    for loc in locations {
+        if loc.snippet.is_some() || loc.line == 0 {
+            continue;
+        }
+        let lines = cache.entry(loc.file.clone()).or_insert_with(|| {
+            read_text_lossy(&loc.file).map(|t| t.lines().map(str::to_string).collect())
+        });
+        if let Some(lines) = lines {
+            if let Some(raw) = lines.get((loc.line - 1) as usize) {
+                loc.snippet = clip_snippet(raw);
+            }
+        }
+    }
+}
+
+/// Read a single trimmed 1-based line snippet from `file`.
+pub fn read_line_snippet(file: &Path, line: u32) -> Option<String> {
+    if line == 0 {
+        return None;
+    }
+    let text = read_text_lossy(file)?;
+    let raw = text.lines().nth((line - 1) as usize)?;
+    clip_snippet(raw)
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn find_symbol_byte_offsets(line_text: &str, symbol: &str) -> Vec<usize> {
+    if symbol.is_empty() {
+        return Vec::new();
+    }
+    let bytes = line_text.as_bytes();
+    let sym_bytes = symbol.as_bytes();
+    let check_left = is_ident_byte(sym_bytes[0]);
+    let check_right = is_ident_byte(sym_bytes[sym_bytes.len() - 1]);
+
+    let mut whole = Vec::new();
+    let mut any = Vec::new();
+    let mut start = 0;
+    while let Some(rel) = line_text[start..].find(symbol) {
+        let idx = start + rel;
+        let end = idx + symbol.len();
+        any.push(idx);
+        let left_ok = !check_left || idx == 0 || !is_ident_byte(bytes[idx - 1]);
+        let right_ok = !check_right || end >= bytes.len() || !is_ident_byte(bytes[end]);
+        if left_ok && right_ok {
+            whole.push(idx);
+        }
+        // Advance by one char to avoid infinite loop and allow overlapping checks.
+        let step = line_text[idx..].chars().next().map_or(1, char::len_utf8);
+        start = idx + step;
+    }
+    if !whole.is_empty() {
+        whole
+    } else {
+        any
+    }
+}
+
+/// Resolve a 1-based UTF-16 column for `symbol` on 1-based `line` of `file`.
+///
+/// Prefers identifier-boundary matches before falling back to substring matches.
+/// When `occurrence` is given (1-based), selects that match; otherwise, if `hint_col`
+/// is given, picks the match closest to `hint_col`; otherwise selects the first match.
+pub fn resolve_symbol_column(
+    file: &Path,
+    line: u32,
+    symbol: &str,
+    occurrence: Option<u32>,
+    hint_col: Option<u32>,
+) -> std::result::Result<u32, String> {
+    if line == 0 {
+        return Err("invalid 1-based parameter `line`: must be >= 1".into());
+    }
+    if symbol.is_empty() {
+        return Err("parameter `symbol` cannot be empty".into());
+    }
+    let text = read_text_lossy(file).ok_or_else(|| format!("cannot read file: {}", file.display()))?;
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(raw_line) = lines.get((line - 1) as usize) else {
+        return Err(format!(
+            "line {line} is out of range for {} ({} line(s))",
+            file.display(),
+            lines.len()
+        ));
+    };
+    let line_text = raw_line.trim_end_matches('\r');
+    let offsets = find_symbol_byte_offsets(line_text, symbol);
+    if offsets.is_empty() {
+        let preview = clip_snippet(line_text).unwrap_or_else(|| "<empty line>".into());
+        let mut nearby: Vec<u32> = Vec::new();
+        for delta in 1..=5u32 {
+            for cand in [line.checked_sub(delta), line.checked_add(delta)]
+                .into_iter()
+                .flatten()
+            {
+                if cand >= 1 {
+                    if let Some(cand_line) = lines.get((cand - 1) as usize) {
+                        if !find_symbol_byte_offsets(cand_line.trim_end_matches('\r'), symbol).is_empty() {
+                            nearby.push(cand);
+                        }
+                    }
+                }
+            }
+        }
+        nearby.sort_unstable();
+        nearby.dedup();
+        let hint = if nearby.is_empty() {
+            String::new()
+        } else {
+            let list = nearby
+                .iter()
+                .take(3)
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("; found on nearby line(s): {list}")
+        };
+        return Err(format!(
+            "symbol `{symbol}` not found on {}:{line} (`{preview}`){hint}",
+            file.display()
+        ));
+    }
+    let cols: Vec<u32> = offsets
+        .iter()
+        .map(|&b| line_text[..b].encode_utf16().count() as u32 + 1)
+        .collect();
+    if let Some(occ) = occurrence {
+        let idx = occ.saturating_sub(1) as usize;
+        cols.get(idx).copied().ok_or_else(|| {
+            format!(
+                "occurrence {occ} of `{symbol}` out of range on {}:{line} (found {} match(es))",
+                file.display(),
+                cols.len()
+            )
+        })
+    } else if let Some(hint) = hint_col {
+        Ok(*cols
+            .iter()
+            .min_by_key(|&&c| c.abs_diff(hint))
+            .expect("non-empty cols"))
+    } else {
+        Ok(cols[0])
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -348,5 +585,64 @@ mod tests {
         let cpp = sub_cpp.join("src/main.cpp");
         std::fs::write(&cpp, "int main() {}\n").unwrap();
         assert_eq!(discover_workspace_root(&cpp, None), sub_cpp);
+    }
+
+    #[test]
+    fn resolve_symbol_column_handles_boundaries_occurrences_hint_and_utf16() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.rs");
+        std::fs::write(
+            &file,
+            "let foo_bar = foo(1) + foo(2);\n// 😀 emoji\nlet x = \"😀\"; let target = 42;\n",
+        )
+        .unwrap();
+
+        // Prefers whole identifier `foo` over prefix of `foo_bar`.
+        assert_eq!(resolve_symbol_column(&file, 1, "foo", None, None).unwrap(), 15);
+        assert_eq!(resolve_symbol_column(&file, 1, "foo", Some(2), None).unwrap(), 24);
+        // Hint column chooses closest occurrence.
+        assert_eq!(resolve_symbol_column(&file, 1, "foo", None, Some(26)).unwrap(), 24);
+        // Astral emoji occupies 2 UTF-16 code units before `target`.
+        // `let x = "` (9) + `😀` (2 UTF-16) + `"; let ` (7) = 18 => 1-based col 19.
+        assert_eq!(resolve_symbol_column(&file, 3, "target", None, None).unwrap(), 19);
+
+        // Missing symbol and out-of-range line produce helpful errors (plus nearby-line hint).
+        let err = resolve_symbol_column(&file, 1, "missing", None, None).unwrap_err();
+        assert!(err.contains("not found") && err.contains("foo_bar"), "{err}");
+        let near = resolve_symbol_column(&file, 1, "target", None, None).unwrap_err();
+        assert!(near.contains("nearby line(s): 3"), "{near}");
+        let oob = resolve_symbol_column(&file, 99, "foo", None, None).unwrap_err();
+        assert!(oob.contains("out of range"), "{oob}");
+    }
+
+    #[test]
+    fn attach_location_snippets_populates_and_clips_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.rs");
+        let long = format!("    let v = \"{}\";\n", "x".repeat(200));
+        std::fs::write(&file, format!("fn main() {{\n{long}}}\n")).unwrap();
+
+        let mut locs = vec![
+            LocationItem {
+                file: file.clone(),
+                line: 1,
+                col: 4,
+                end_line: 1,
+                end_col: 8,
+                snippet: None,
+            },
+            LocationItem {
+                file: file.clone(),
+                line: 2,
+                col: 5,
+                end_line: 2,
+                end_col: 6,
+                snippet: None,
+            },
+        ];
+        attach_location_snippets(&mut locs);
+        assert_eq!(locs[0].snippet.as_deref(), Some("fn main() {"));
+        let s = locs[1].snippet.as_deref().unwrap();
+        assert!(s.ends_with('…') && s.chars().count() == MAX_SNIPPET_CHARS, "{s}");
     }
 }

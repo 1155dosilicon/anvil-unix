@@ -75,6 +75,7 @@ const TRACKED_TOOLS: &[(&str, &str, &[&str])] = &[
     ("ctest", "build", &["--version"]),
     ("ninja", "build", &["--version"]),
     ("make", "build", &["--version"]),
+    ("meson", "build", &["--version"]),
     ("pkg-config", "build", &["--version"]),
     ("as", "asm", &["--version"]),
     ("nasm", "asm", &["--version"]),
@@ -86,7 +87,9 @@ const TRACKED_TOOLS: &[(&str, &str, &[&str])] = &[
     ("rustfmt", "rust", &["--version"]),
     ("clippy-driver", "rust", &["--version"]),
     ("lldb", "debug", &["--version"]),
+    ("rust-lldb", "debug", &["--version"]),
     ("gdb", "debug", &["--version"]),
+    ("rust-gdb", "debug", &["--version"]),
     ("valgrind", "debug", &["--version"]),
     ("strace", "debug", &["--version"]),
 ];

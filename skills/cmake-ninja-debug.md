@@ -6,15 +6,18 @@ description: CMakeLists.txt setup for Linux/Unix with `anvil-unix` (Ninja, compi
 
 ## MCP workflow (prefer over shell)
 
-1. **Build**: `cc_build(workspace: ".")` configures with Ninja +
-   `CMAKE_EXPORT_COMPILE_COMMANDS=ON` + `-Wall -Wextra` + fix-its, builds, and
-   returns `compile_commands` + built `output`/`executables`.
-   Already-configured build dirs skip `cmake configure` automatically unless
-   flags changed or `reconfigure: true` is passed (Ninja re-runs CMake when
-   `CMakeLists.txt` changes).
-2. **Test**: `cc_test(workspace: ".")` builds then runs `ctest --output-on-failure`.
-3. **Debug**: `debug_run(program: "...", breakpoints: ["file.cpp:42"], commands: ["frame select 1", "p expr"])`
-   returns structured `stop_reason`, `backtrace` and frame `variables`.
+1. **Build**: `cc_build(workspace: ".")` auto-detects **CMake+Ninja**, **Meson**,
+   or **Makefile** (override via `build_system`). Supports `compiler: "clang" | "gcc"`,
+   `sanitizers: ["address", "undefined"]` (auto-routes CMake/Meson to `build-san/`),
+   and `env`. Emits `compile_commands.json`, refreshes `clangd` automatically on
+   configure, skips unchanged configures, and returns `output`/`executables`.
+2. **Test**: `cc_test(workspace: ".")` builds then runs `ctest --output-on-failure`,
+   `meson test --print-errorlogs`, or `make test`/`check`.
+3. **Debug & analyze**:
+   - `debug_run(program: "...", stdin: "...", env: {...}, breakpoints: ["file.cpp:42"], commands: ["frame select 1", "p expr"])`
+     returns structured `stop_reason`, `backtrace`, `variables`, and `unresolved_breakpoints`.
+   - `run_program(program: "...", runner: "valgrind" | "strace")` summarizes memory
+     errors/leaks or failed syscalls without flooding context.
 
 ## Minimal CMakeLists.txt template
 

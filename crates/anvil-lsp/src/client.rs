@@ -17,7 +17,8 @@ use crate::edit::{apply_workspace_edit, project_roots, EditPolicy, FileChange};
 use crate::error::{LspError, Result};
 use crate::protocol::{read_message, write_message};
 use crate::types::{
-    severity_name, symbol_kind_name, DiagnosticItem, ExpandedMacro, HoverInfo, LanguageKind, LocationItem, SymbolItem,
+    severity_name, symbol_kind_name, CallHierarchyEntry, CallHierarchyItem, DiagnosticItem, ExpandedMacro, HoverInfo,
+    LanguageKind, LocationItem, SymbolItem,
 };
 use crate::uri::{normalize_uri, path_to_uri, uri_to_path};
 
@@ -240,6 +241,9 @@ impl LspClient {
                 "textDocument": {
                     "hover": { "contentFormat": ["markdown", "plaintext"] },
                     "definition": { "linkSupport": true },
+                    "typeDefinition": { "linkSupport": true },
+                    "implementation": { "linkSupport": true },
+                    "callHierarchy": {},
                     "references": {},
                     "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
                     // `codeActionsInline`: clangd attaches its quick fixes to each diagnostic.
@@ -702,6 +706,116 @@ impl LspClient {
             cancel,
         )?;
         Ok(parse_locations(&val))
+    }
+
+    /// Go-to-implementation at 1-based `(line, col)`.
+    pub fn implementation(&self, file: &Path, line: u32, col: u32, timeout: Duration) -> Result<Vec<LocationItem>> {
+        self.implementation_with_cancel(file, line, col, timeout, None)
+    }
+
+    pub fn implementation_with_cancel(
+        &self,
+        file: &Path,
+        line: u32,
+        col: u32,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<LocationItem>> {
+        let (uri, _) = self.sync_document(file)?;
+        let val = self.request_with_cancel(
+            "textDocument/implementation",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line.saturating_sub(1), "character": col.saturating_sub(1) }
+            }),
+            timeout,
+            cancel,
+        )?;
+        Ok(parse_locations(&val))
+    }
+
+    /// Go-to-type-definition at 1-based `(line, col)`.
+    pub fn type_definition(&self, file: &Path, line: u32, col: u32, timeout: Duration) -> Result<Vec<LocationItem>> {
+        self.type_definition_with_cancel(file, line, col, timeout, None)
+    }
+
+    pub fn type_definition_with_cancel(
+        &self,
+        file: &Path,
+        line: u32,
+        col: u32,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<LocationItem>> {
+        let (uri, _) = self.sync_document(file)?;
+        let val = self.request_with_cancel(
+            "textDocument/typeDefinition",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line.saturating_sub(1), "character": col.saturating_sub(1) }
+            }),
+            timeout,
+            cancel,
+        )?;
+        Ok(parse_locations(&val))
+    }
+
+    /// Prepare call hierarchy items at 1-based `(line, col)`.
+    pub fn prepare_call_hierarchy_with_cancel(
+        &self,
+        file: &Path,
+        line: u32,
+        col: u32,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<Value>> {
+        let (uri, _) = self.sync_document(file)?;
+        let val = self.request_with_cancel(
+            "textDocument/prepareCallHierarchy",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line.saturating_sub(1), "character": col.saturating_sub(1) }
+            }),
+            timeout,
+            cancel,
+        )?;
+        Ok(val.as_array().cloned().unwrap_or_default())
+    }
+
+    /// Incoming calls for a prepared LSP `CallHierarchyItem`.
+    pub fn incoming_calls_with_cancel(
+        &self,
+        raw_item: &Value,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<CallHierarchyEntry>> {
+        let val = self.request_with_cancel(
+            "callHierarchy/incomingCalls",
+            json!({ "item": raw_item }),
+            timeout,
+            cancel,
+        )?;
+        Ok(parse_call_hierarchy_entries(&val, "from", None))
+    }
+
+    /// Outgoing calls for a prepared LSP `CallHierarchyItem`.
+    pub fn outgoing_calls_with_cancel(
+        &self,
+        raw_item: &Value,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<CallHierarchyEntry>> {
+        let caller_file = raw_item
+            .get("uri")
+            .and_then(Value::as_str)
+            .and_then(uri_to_path);
+        let val = self.request_with_cancel(
+            "callHierarchy/outgoingCalls",
+            json!({ "item": raw_item }),
+            timeout,
+            cancel,
+        )?;
+        Ok(parse_call_hierarchy_entries(&val, "to", caller_file.as_deref()))
     }
 
     /// Find references at 1-based `(line, col)`.
@@ -1359,7 +1473,82 @@ fn parse_one_location(val: &Value) -> Option<LocationItem> {
         col,
         end_line,
         end_col,
+        snippet: None,
     })
+}
+
+/// Parse an LSP `CallHierarchyItem` JSON object into a 1-based [`CallHierarchyItem`].
+pub(crate) fn parse_call_hierarchy_item(val: &Value) -> Option<CallHierarchyItem> {
+    let name = val.get("name")?.as_str()?.to_string();
+    let kind = symbol_kind_name(val.get("kind").and_then(Value::as_u64).unwrap_or(0)).to_string();
+    let detail = val
+        .get("detail")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let file = uri_to_path(val.get("uri")?.as_str()?)?;
+    let range = val.get("selectionRange").or_else(|| val.get("range"))?;
+    let line = lsp_u32_to_1based(range.pointer("/start/line").and_then(Value::as_u64).unwrap_or(0));
+    let col = lsp_u32_to_1based(range.pointer("/start/character").and_then(Value::as_u64).unwrap_or(0));
+    Some(CallHierarchyItem {
+        name,
+        kind,
+        detail,
+        file,
+        line,
+        col,
+        snippet: None,
+    })
+}
+
+fn parse_range_location(file: &Path, range: &Value) -> Option<LocationItem> {
+    let line = lsp_u32_to_1based(range.pointer("/start/line").and_then(Value::as_u64)?);
+    let col = lsp_u32_to_1based(range.pointer("/start/character").and_then(Value::as_u64)?);
+    let end_line = range
+        .pointer("/end/line")
+        .and_then(Value::as_u64)
+        .map_or(line, lsp_u32_to_1based);
+    let end_col = range
+        .pointer("/end/character")
+        .and_then(Value::as_u64)
+        .map_or(col, lsp_u32_to_1based);
+    Some(LocationItem {
+        file: file.to_path_buf(),
+        line,
+        col,
+        end_line,
+        end_col,
+        snippet: None,
+    })
+}
+
+fn parse_call_hierarchy_entries(
+    val: &Value,
+    item_key: &str,
+    range_file_override: Option<&Path>,
+) -> Vec<CallHierarchyEntry> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(item) = entry.get(item_key).and_then(parse_call_hierarchy_item) else {
+            continue;
+        };
+        let site_file = range_file_override.unwrap_or(&item.file);
+        let call_sites = entry
+            .get("fromRanges")
+            .and_then(Value::as_array)
+            .map(|ranges| {
+                ranges
+                    .iter()
+                    .filter_map(|r| parse_range_location(site_file, r))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(CallHierarchyEntry { item, call_sites });
+    }
+    out
 }
 
 fn collect_doc_symbol(val: &Value, file: &Path, container: Option<&str>, out: &mut Vec<SymbolItem>) {
@@ -1473,5 +1662,45 @@ mod tests {
         assert_eq!(sym.name, "MyStruct");
         assert_eq!(sym.file, Some(PathBuf::from("/home/user/src/lib.rs")));
         assert_eq!((sym.line, sym.col), (1, 1));
+    }
+
+    #[test]
+    fn parses_call_hierarchy_incoming_and_outgoing() {
+        let incoming = json!([{
+            "from": {
+                "name": "caller_fn",
+                "kind": 12,
+                "uri": "file:///work/src/a.rs",
+                "range": { "start": { "line": 4, "character": 0 }, "end": { "line": 8, "character": 1 } },
+                "selectionRange": { "start": { "line": 4, "character": 3 }, "end": { "line": 4, "character": 12 } }
+            },
+            "fromRanges": [
+                { "start": { "line": 6, "character": 4 }, "end": { "line": 6, "character": 10 } }
+            ]
+        }]);
+        let inc = parse_call_hierarchy_entries(&incoming, "from", None);
+        assert_eq!(inc.len(), 1);
+        assert_eq!(inc[0].item.name, "caller_fn");
+        assert_eq!((inc[0].item.line, inc[0].item.col), (5, 4));
+        assert_eq!(inc[0].call_sites.len(), 1);
+        assert_eq!(inc[0].call_sites[0].file, PathBuf::from("/work/src/a.rs"));
+        assert_eq!((inc[0].call_sites[0].line, inc[0].call_sites[0].col), (7, 5));
+
+        let outgoing = json!([{
+            "to": {
+                "name": "callee_fn",
+                "kind": 12,
+                "uri": "file:///work/src/b.rs",
+                "selectionRange": { "start": { "line": 1, "character": 3 }, "end": { "line": 1, "character": 12 } }
+            },
+            "fromRanges": [
+                { "start": { "line": 9, "character": 8 }, "end": { "line": 9, "character": 17 } }
+            ]
+        }]);
+        let out = parse_call_hierarchy_entries(&outgoing, "to", Some(Path::new("/work/src/a.rs")));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].item.file, PathBuf::from("/work/src/b.rs"));
+        assert_eq!(out[0].call_sites[0].file, PathBuf::from("/work/src/a.rs"));
+        assert_eq!((out[0].call_sites[0].line, out[0].call_sites[0].col), (10, 9));
     }
 }

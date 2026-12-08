@@ -1,12 +1,15 @@
 //! MCP tool catalogue and execution dispatcher.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anvil_agents::{detect_all, skills as agent_skills, AgentContext};
 use anvil_core::doctor::run_system_doctor;
 use anvil_core::{AnvilLayout, EnvMode};
-use anvil_lsp::{clean_posix_path, LanguageKind, LspPool};
+use anvil_lsp::{
+    attach_location_snippets, clean_posix_path, resolve_symbol_column, CallDirection, LanguageKind, LspPool,
+};
 use serde_json::{json, Value};
 
 use crate::toolchain::{
@@ -146,11 +149,21 @@ fn annotations(title: &str, read_only: bool, destructive: bool, idempotent: bool
 
 const VERBOSE_PROP: &str = "Full raw stdout/stderr.";
 
+fn env_prop() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": { "type": "string" },
+        "description": "Extra env vars (e.g. RUST_BACKTRACE, ASAN_OPTIONS, LD_LIBRARY_PATH)."
+    })
+}
+
 fn position_props() -> Value {
     json!({
         "file": { "type": "string", "description": "Source file path." },
         "line": { "type": "integer", "minimum": 1, "description": "1-based line." },
-        "col": { "type": "integer", "minimum": 1, "description": "1-based column." }
+        "col": { "type": "integer", "minimum": 1, "description": "1-based col (omit if `symbol` set)." },
+        "symbol": { "type": "string", "description": "Identifier on `line` (alternative to `col`)." },
+        "occurrence": { "type": "integer", "minimum": 1, "description": "1-based match index for `symbol` (1)." }
     })
 }
 
@@ -179,12 +192,33 @@ impl ToolRegistry {
         self.lsp.shutdown_all();
     }
 
+    /// True when this tool call is pure read-only and safe to execute concurrently
+    /// with other read-only calls on the MCP transport.
+    pub fn is_concurrent_read_only(&self, name: &str, args: &Value) -> bool {
+        match name {
+            "anvil_doctor"
+            | "lsp_diagnostics"
+            | "lsp_hover"
+            | "lsp_definition"
+            | "lsp_implementation"
+            | "lsp_type_definition"
+            | "lsp_references"
+            | "lsp_symbols"
+            | "lsp_call_hierarchy"
+            | "skill_list"
+            | "skill_read" => true,
+            "lsp_rename" => bool_arg(args, "apply") == Some(false),
+            "lsp_code_actions" => args.get("apply").is_none_or(Value::is_null) && str_arg(args, "title").is_none(),
+            _ => false,
+        }
+    }
+
     /// MCP `tools/list` schema definitions — concise and explicit so even small models pick accurately.
     pub fn list_tools(&self) -> Vec<Value> {
         vec![
             json!({
                 "name": "anvil_doctor",
-                "description": "Check Linux/Unix system toolchains (Clang, GCC, Rust, CMake, Ninja, NASM, LLDB, LSPs) and agents; optional compile+run smoke tests.",
+                "description": "Check Linux/Unix system toolchains (Clang, GCC, Rust, CMake, Ninja, Make, Meson, NASM, LLDB/GDB, Valgrind, strace, LSPs) and agents; optional smoke tests.",
                 "annotations": annotations("Anvil Unix doctor", true, false, true),
                 "inputSchema": {
                     "type": "object",
@@ -211,6 +245,7 @@ impl ToolRegistry {
                         "package": { "type": "string", "description": "-p <package>." },
                         "test_filter": { "type": "string", "description": "Test filter." },
                         "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra args." },
+                        "env": env_prop(),
                         "timeout_secs": { "type": "integer", "description": "Timeout s (180)." },
                         "verbose": { "type": "boolean", "description": VERBOSE_PROP }
                     },
@@ -219,21 +254,25 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "cc_build",
-                "description": "Build C/C++: `files`/`file` for direct Clang/GCC build (output alongside source), or omit for CMake+Ninja (emits compile_commands.json, skips configure when unchanged). Adds -Wall -Wextra -g; returns output/executables.",
-                "annotations": annotations("Build C/C++", false, false, true),
+                "description": "Build C/C++/NASM: `files`/`file` for direct Clang/GCC/NASM build, or omit for CMake+Ninja, Meson, or Make (auto-detected; refreshes clangd when compile_commands.json updates).",
+                "annotations": annotations("Build C/C++/NASM", false, false, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "workspace": { "type": "string", "description": "Project root." },
-                        "files": { "type": "array", "items": { "type": "string" }, "description": "Sources for direct Clang/GCC build." },
+                        "files": { "type": "array", "items": { "type": "string" }, "description": "Sources for direct Clang/GCC/NASM build." },
                         "file": { "type": "string", "description": "Single source (alias)." },
-                        "output": { "type": "string", "description": "Output path (default `<stem>` alongside the source file)." },
-                        "build_dir": { "type": "string", "description": "CMake build dir ('build')." },
-                        "build_type": { "type": "string", "description": "CMAKE_BUILD_TYPE ('Debug')." },
-                        "target": { "type": "string", "description": "CMake target." },
-                        "static_link": { "type": "boolean", "description": "Pass -static (false by default; ignored with sanitizers)." },
-                        "reconfigure": { "type": "boolean", "description": "Force CMake reconfigure (false)." },
+                        "output": { "type": "string", "description": "Output path (default `<stem>` alongside source)." },
+                        "build_system": { "type": "string", "enum": ["auto", "cmake", "meson", "make"], "description": "Build system ('auto')." },
+                        "compiler": { "type": "string", "enum": ["clang", "gcc"], "description": "Compiler preference (auto: clang)." },
+                        "sanitizers": { "type": "array", "items": { "type": "string" }, "description": "Sanitizers (address, undefined, leak, thread, memory); defaults to build-san/." },
+                        "build_dir": { "type": "string", "description": "Build dir ('build', or 'build-san' with sanitizers)." },
+                        "build_type": { "type": "string", "description": "Build type ('Debug')." },
+                        "target": { "type": "string", "description": "Build target." },
+                        "static_link": { "type": "boolean", "description": "Pass -static (ignored with sanitizers)." },
+                        "reconfigure": { "type": "boolean", "description": "Force CMake/Meson reconfigure (false)." },
                         "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra flags." },
+                        "env": env_prop(),
                         "timeout_secs": { "type": "integer", "description": "Timeout s (180)." },
                         "verbose": { "type": "boolean", "description": VERBOSE_PROP }
                     }
@@ -241,19 +280,23 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "cc_test",
-                "description": "Build CMake project and run CTest (--output-on-failure). Returns tests and diagnostics.",
-                "annotations": annotations("Test C/C++ (CTest)", false, false, false),
+                "description": "Build and test C/C++ project (CMake/CTest, Meson test, or Make test/check). Returns tests and diagnostics.",
+                "annotations": annotations("Test C/C++", false, false, false),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "workspace": { "type": "string", "description": "Project root." },
-                        "build_dir": { "type": "string", "description": "CMake build dir ('build')." },
-                        "build_type": { "type": "string", "description": "CMAKE_BUILD_TYPE ('Debug')." },
-                        "filter": { "type": "string", "description": "Regex (ctest -R)." },
+                        "build_system": { "type": "string", "enum": ["auto", "cmake", "meson", "make"], "description": "Build system ('auto')." },
+                        "compiler": { "type": "string", "enum": ["clang", "gcc"], "description": "Compiler preference." },
+                        "sanitizers": { "type": "array", "items": { "type": "string" }, "description": "Sanitizers (address, undefined, leak, thread, memory)." },
+                        "build_dir": { "type": "string", "description": "Build dir ('build', or 'build-san' with sanitizers)." },
+                        "build_type": { "type": "string", "description": "Build type ('Debug')." },
+                        "filter": { "type": "string", "description": "Test filter regex/name." },
                         "build": { "type": "boolean", "description": "Build first (true)." },
                         "static_link": { "type": "boolean", "description": "Same as cc_build." },
-                        "reconfigure": { "type": "boolean", "description": "Force CMake reconfigure (false)." },
-                        "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra CMake flags." },
+                        "reconfigure": { "type": "boolean", "description": "Force reconfigure (false)." },
+                        "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra flags." },
+                        "env": env_prop(),
                         "timeout_secs": { "type": "integer", "description": "Timeout s/step (180)." },
                         "verbose": { "type": "boolean", "description": VERBOSE_PROP }
                     }
@@ -280,7 +323,7 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "run_program",
-                "description": "Run a compiled binary with args/stdin/timeout. Returns exit_code, signal, stdout/stderr, ASan/UBSan summary, and POSIX crash signal decode.",
+                "description": "Run a binary directly or under `valgrind` / `strace` with args/stdin/env/timeout. Decodes POSIX crash signals, ASan/UBSan, Valgrind leaks/errors, and failed syscalls.",
                 "annotations": annotations("Run program", false, true, false),
                 "inputSchema": {
                     "type": "object",
@@ -289,6 +332,8 @@ impl ToolRegistry {
                         "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments." },
                         "workspace": { "type": "string", "description": "Working dir." },
                         "stdin": { "type": "string", "description": "Stdin text." },
+                        "env": env_prop(),
+                        "runner": { "type": "string", "enum": ["direct", "valgrind", "strace"], "description": "Runner ('direct')." },
                         "timeout_secs": { "type": "integer", "description": "Timeout s (30)." },
                         "verbose": { "type": "boolean", "description": VERBOSE_PROP }
                     },
@@ -297,7 +342,7 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "debug_run",
-                "description": "Batch debug under LLDB (or GDB fallback). Stops at breakpoints/crash; returns stop_reason, backtrace, variables.",
+                "description": "Batch debug under LLDB/GDB (auto-prefers rust-lldb for Rust binaries). Supports stdin/env/breakpoints; returns stop_reason, backtrace, variables, and unresolved_breakpoints.",
                 "annotations": annotations("Debug (LLDB/GDB)", false, true, false),
                 "inputSchema": {
                     "type": "object",
@@ -305,9 +350,11 @@ impl ToolRegistry {
                         "program": { "type": "string", "description": "Executable path." },
                         "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments." },
                         "workspace": { "type": "string", "description": "Working dir." },
+                        "stdin": { "type": "string", "description": "Stdin text redirected to target." },
+                        "env": env_prop(),
                         "breakpoints": { "type": "array", "items": { "type": "string" }, "description": "`file:line` or function names." },
                         "commands": { "type": "array", "items": { "type": "string" }, "description": "Extra commands at stop." },
-                        "debugger": { "type": "string", "enum": ["lldb", "gdb"], "description": "Auto: lldb, fallback gdb." },
+                        "debugger": { "type": "string", "enum": ["lldb", "gdb", "rust-lldb", "rust-gdb"], "description": "Auto: rust-lldb for Rust, else lldb/gdb." },
                         "timeout_secs": { "type": "integer", "description": "Timeout s (60)." },
                         "verbose": { "type": "boolean", "description": "Full transcript." }
                     },
@@ -329,33 +376,58 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "lsp_hover",
-                "description": "Type signature and docs at 1-based (line, col); set `expand_macro: true` on a Rust macro/derive to expand it via rust-analyzer.",
+                "description": "Type signature/docs at 1-based (line, col or symbol); set `expand_macro: true` on a Rust macro/derive to expand via rust-analyzer.",
                 "annotations": annotations("LSP hover", true, false, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": with_props(position_props(), json!({
-                        "expand_macro": { "type": "boolean", "description": "Expand the Rust macro at (line, col) instead of hover (false)." },
-                        "verbose": { "type": "boolean", "description": "Full macro expansion when expand_macro is true." }
+                        "expand_macro": { "type": "boolean", "description": "Expand Rust macro instead of hover (false)." },
+                        "verbose": { "type": "boolean", "description": "Full macro expansion." }
                     })),
-                    "required": ["file", "line", "col"]
+                    "required": ["file", "line"]
                 }
             }),
             json!({
                 "name": "lsp_definition",
-                "description": "Go to definition at 1-based (line, col).",
+                "description": "Go to definition at 1-based (line, col or symbol) with source snippets.",
                 "annotations": annotations("LSP go to definition", true, false, true),
-                "inputSchema": { "type": "object", "properties": position_props(), "required": ["file", "line", "col"] }
+                "inputSchema": { "type": "object", "properties": position_props(), "required": ["file", "line"] }
+            }),
+            json!({
+                "name": "lsp_implementation",
+                "description": "Find concrete trait/virtual implementations at 1-based (line, col or symbol) with snippets.",
+                "annotations": annotations("LSP implementations", true, false, true),
+                "inputSchema": { "type": "object", "properties": position_props(), "required": ["file", "line"] }
+            }),
+            json!({
+                "name": "lsp_type_definition",
+                "description": "Go to the type definition of a variable/expression at 1-based (line, col or symbol) with snippets.",
+                "annotations": annotations("LSP type definition", true, false, true),
+                "inputSchema": { "type": "object", "properties": position_props(), "required": ["file", "line"] }
             }),
             json!({
                 "name": "lsp_references",
-                "description": "Find all references at 1-based (line, col).",
+                "description": "Find all references at 1-based (line, col or symbol) with source snippets.",
                 "annotations": annotations("LSP references", true, false, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": with_props(position_props(), json!({
                         "include_declaration": { "type": "boolean", "description": "Include declaration (true)." }
                     })),
-                    "required": ["file", "line", "col"]
+                    "required": ["file", "line"]
+                }
+            }),
+            json!({
+                "name": "lsp_call_hierarchy",
+                "description": "Incoming callers and/or outgoing callees at 1-based (line, col or symbol) with snippets (externals omitted unless `include_external: true`).",
+                "annotations": annotations("LSP call hierarchy", true, false, true),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": with_props(position_props(), json!({
+                        "direction": { "type": "string", "enum": ["incoming", "outgoing", "both"], "description": "Direction ('incoming')." },
+                        "include_external": { "type": "boolean", "description": "Include stdlib/dep calls (false)." }
+                    })),
+                    "required": ["file", "line"]
                 }
             }),
             json!({
@@ -375,7 +447,7 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "lsp_rename",
-                "description": "Semantic rename at 1-based (line, col) across the project (apply=false previews). Refuses edits outside project; returns `complete: false` without writing while indexing.",
+                "description": "Semantic rename at 1-based (line, col or symbol) across project (apply=false previews). Refuses edits outside project or while indexing.",
                 "annotations": annotations("LSP rename", false, false, false),
                 "inputSchema": {
                     "type": "object",
@@ -384,12 +456,12 @@ impl ToolRegistry {
                         "apply": { "type": "boolean", "description": "Write edits (true); false previews." },
                         "verbose": { "type": "boolean", "description": "Include individual edits after apply (false)." }
                     })),
-                    "required": ["file", "line", "col", "new_name"]
+                    "required": ["file", "line", "new_name"]
                 }
             }),
             json!({
                 "name": "lsp_code_actions",
-                "description": "List quick fixes/refactorings at 1-based position/range; pass `apply` (index) or `title` to apply.",
+                "description": "List quick fixes/refactorings at 1-based (line, col or symbol) / range; pass `apply` (index) or `title` to apply.",
                 "annotations": annotations("LSP code actions", false, false, false),
                 "inputSchema": {
                     "type": "object",
@@ -399,7 +471,7 @@ impl ToolRegistry {
                         "apply": { "type": "integer", "minimum": 0, "description": "Action index." },
                         "title": { "type": "string", "description": "Action title (exact or substring)." }
                     })),
-                    "required": ["file", "line", "col"]
+                    "required": ["file", "line"]
                 }
             }),
             json!({
@@ -444,7 +516,10 @@ impl ToolRegistry {
             "lsp_diagnostics" => self.call_lsp_diagnostics(args, ctx),
             "lsp_hover" => self.call_lsp_hover(args, ctx),
             "lsp_definition" => self.call_lsp_definition(args, ctx),
+            "lsp_implementation" => self.call_lsp_implementation(args, ctx),
+            "lsp_type_definition" => self.call_lsp_type_definition(args, ctx),
             "lsp_references" => self.call_lsp_references(args, ctx),
+            "lsp_call_hierarchy" => self.call_lsp_call_hierarchy(args, ctx),
             "lsp_symbols" => self.call_lsp_symbols(args, ctx),
             "lsp_rename" => self.call_lsp_rename(args, ctx),
             "lsp_code_actions" => self.call_lsp_code_actions(args, ctx),
@@ -525,6 +600,10 @@ impl ToolRegistry {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
+        let env = match env_map_checked(args, "env") {
+            Ok(v) => v,
+            Err(e) => return ToolCallOutcome::err(e),
+        };
         let req = CargoRequest {
             action: action.to_string(),
             workspace: self.resolve_workspace(args),
@@ -532,6 +611,7 @@ impl ToolRegistry {
             package: str_arg(args, "package").map(str::to_string),
             test_filter: str_arg(args, "test_filter").map(str::to_string),
             extra_args,
+            env,
             timeout: timeout_arg(args, 180),
         };
         match run_cargo(&req, ctx) {
@@ -541,16 +621,22 @@ impl ToolRegistry {
     }
 
     fn cc_build_request(&self, args: &Value, files: Vec<PathBuf>) -> Result<CcBuildRequest, String> {
+        let explicit_dir = str_arg(args, "build_dir");
         Ok(CcBuildRequest {
             workspace: self.workspace_near(args, files.first().map(PathBuf::as_path)),
             files,
             output: str_arg(args, "output").map(PathBuf::from),
-            build_dir: str_arg(args, "build_dir").unwrap_or("build").to_string(),
+            build_dir: explicit_dir.unwrap_or("build").to_string(),
+            build_dir_explicit: explicit_dir.is_some(),
             build_type: str_arg(args, "build_type").unwrap_or("Debug").to_string(),
             target: str_arg(args, "target").map(str::to_string),
+            compiler: str_arg(args, "compiler").map(str::to_string),
+            sanitizers: string_vec_checked(args, "sanitizers")?,
+            build_system: str_arg(args, "build_system").map(str::to_string),
             static_link: bool_arg(args, "static_link"),
             reconfigure: bool_arg(args, "reconfigure").unwrap_or(false),
             extra_args: string_vec_checked(args, "extra_args")?,
+            env: env_map_checked(args, "env")?,
             timeout: timeout_arg(args, 180),
         })
     }
@@ -572,7 +658,12 @@ impl ToolRegistry {
             Err(e) => return ToolCallOutcome::err(e),
         };
         match run_cc_build(&req, ctx) {
-            Ok(report) => ToolCallOutcome::report(report.ok, &report),
+            Ok(report) => {
+                if report.refresh_clangd {
+                    self.lsp.invalidate(LanguageKind::Cpp, &req.workspace);
+                }
+                ToolCallOutcome::report(report.ok, &report)
+            }
             Err(e) => ToolCallOutcome::err(e),
         }
     }
@@ -593,13 +684,19 @@ impl ToolRegistry {
             Ok(b) => b,
             Err(e) => return ToolCallOutcome::err(e),
         };
+        let ws = build.workspace.clone();
         let req = CcTestRequest {
             build,
             build_first: bool_arg(args, "build").unwrap_or(true),
             filter: str_arg(args, "filter").map(str::to_string),
         };
         match run_cc_test(&req, ctx) {
-            Ok(report) => ToolCallOutcome::report(report.ok, &report),
+            Ok(report) => {
+                if report.refresh_clangd {
+                    self.lsp.invalidate(LanguageKind::Cpp, &ws);
+                }
+                ToolCallOutcome::report(report.ok, &report)
+            }
             Err(e) => ToolCallOutcome::err(e),
         }
     }
@@ -652,11 +749,18 @@ impl ToolRegistry {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
+        let env = match env_map_checked(args, "env") {
+            Ok(v) => v,
+            Err(e) => return ToolCallOutcome::err(e),
+        };
+        let runner = str_arg(args, "runner").unwrap_or("direct").to_string();
         let req = ProgramRequest {
             program,
             args: prog_args,
             cwd,
             stdin: args.get("stdin").and_then(Value::as_str).map(str::to_string),
+            env,
+            runner,
             timeout: timeout_arg(args, 30),
         };
         match run_program(&req, ctx) {
@@ -682,10 +786,16 @@ impl ToolRegistry {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
+        let env = match env_map_checked(args, "env") {
+            Ok(v) => v,
+            Err(e) => return ToolCallOutcome::err(e),
+        };
         let req = DebugRequest {
             program,
             args: prog_args,
             cwd,
+            stdin: args.get("stdin").and_then(Value::as_str).map(str::to_string),
+            env,
             breakpoints,
             commands,
             debugger: str_arg(args, "debugger").map(str::to_string),
@@ -709,8 +819,30 @@ impl ToolRegistry {
     }
 
     fn resolve_position(&self, args: &Value) -> Result<(PathBuf, u32, u32), String> {
-        let (file, line, col) = extract_position(args)?;
-        Ok((self.absolute(file), line, col))
+        let file = str_arg(args, "file").ok_or_else(|| "missing required parameter `file`".to_string())?;
+        let line = u32_arg(args, "line").ok_or_else(|| "missing or invalid 1-based parameter `line`".to_string())?;
+        let path = self.absolute(file);
+        let col_opt = match args.get("col") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(
+                u32_arg(args, "col").ok_or_else(|| "invalid 1-based parameter `col` (expected integer >= 1)".to_string())?,
+            ),
+        };
+        let occ_opt = match args.get("occurrence") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(
+                u32_arg(args, "occurrence")
+                    .ok_or_else(|| "invalid 1-based parameter `occurrence` (expected integer >= 1)".to_string())?,
+            ),
+        };
+        let col = if let Some(sym) = str_arg(args, "symbol") {
+            resolve_symbol_column(&path, line, sym, occ_opt, col_opt)?
+        } else if let Some(c) = col_opt {
+            c
+        } else {
+            return Err("missing position: pass 1-based `col` or `symbol` on `line`".into());
+        };
+        Ok((path, line, col))
     }
 
     fn call_lsp_diagnostics(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
@@ -791,9 +923,51 @@ impl ToolRegistry {
             Err(e) => return ToolCallOutcome::err(e),
         };
         match self.lsp.definition_with_cancel(&path, line, col, Some(&ctx.cancel)) {
-            Ok(locations) => {
+            Ok(mut locations) => {
+                attach_location_snippets(&mut locations);
                 let empty = locations.is_empty();
-                let payload = json!({ "ok": true, "count": locations.len(), "locations": locations });
+                let payload = json!({ "ok": true, "line": line, "col": col, "count": locations.len(), "locations": locations });
+                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
+            }
+            Err(e) => ToolCallOutcome::err(e.to_string()),
+        }
+    }
+
+    fn call_lsp_implementation(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
+        let (path, line, col) = match self.resolve_position(args) {
+            Ok(v) => v,
+            Err(e) => return ToolCallOutcome::err(e),
+        };
+        match self.lsp.implementation_with_cancel(&path, line, col, Some(&ctx.cancel)) {
+            Ok(mut locations) => {
+                let total = locations.len();
+                let truncated = total > MAX_REFS;
+                locations.truncate(MAX_REFS);
+                attach_location_snippets(&mut locations);
+                let payload = json!({
+                    "ok": true,
+                    "line": line,
+                    "col": col,
+                    "total": total,
+                    "truncated": truncated,
+                    "locations": locations
+                });
+                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), total == 0))
+            }
+            Err(e) => ToolCallOutcome::err(e.to_string()),
+        }
+    }
+
+    fn call_lsp_type_definition(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
+        let (path, line, col) = match self.resolve_position(args) {
+            Ok(v) => v,
+            Err(e) => return ToolCallOutcome::err(e),
+        };
+        match self.lsp.type_definition_with_cancel(&path, line, col, Some(&ctx.cancel)) {
+            Ok(mut locations) => {
+                attach_location_snippets(&mut locations);
+                let empty = locations.is_empty();
+                let payload = json!({ "ok": true, "line": line, "col": col, "count": locations.len(), "locations": locations });
                 ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
@@ -814,8 +988,62 @@ impl ToolRegistry {
                 let total = locations.len();
                 let truncated = total > MAX_REFS;
                 locations.truncate(MAX_REFS);
-                let payload = json!({ "ok": true, "total": total, "truncated": truncated, "locations": locations });
+                attach_location_snippets(&mut locations);
+                let payload = json!({
+                    "ok": true,
+                    "line": line,
+                    "col": col,
+                    "total": total,
+                    "truncated": truncated,
+                    "locations": locations
+                });
                 ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), total == 0))
+            }
+            Err(e) => ToolCallOutcome::err(e.to_string()),
+        }
+    }
+
+    fn call_lsp_call_hierarchy(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
+        let (path, line, col) = match self.resolve_position(args) {
+            Ok(v) => v,
+            Err(e) => return ToolCallOutcome::err(e),
+        };
+        let dir_str = str_arg(args, "direction").unwrap_or("incoming");
+        let Some(direction) = CallDirection::parse(dir_str) else {
+            return ToolCallOutcome::err(format!(
+                "invalid parameter `direction`: `{dir_str}` (use `incoming`, `outgoing`, or `both`)"
+            ));
+        };
+        let include_external = bool_arg(args, "include_external").unwrap_or(false);
+        match self
+            .lsp
+            .call_hierarchy_with_cancel(&path, line, col, direction, include_external, Some(&ctx.cancel))
+        {
+            Ok(Some(res)) => {
+                let empty = res.incoming.is_empty() && res.outgoing.is_empty() && res.external_omitted == 0;
+                let external_omitted = res.external_omitted;
+                let mut payload = serde_json::to_value(&res).expect("call hierarchy serializes");
+                payload["ok"] = json!(true);
+                payload["line"] = json!(line);
+                payload["col"] = json!(col);
+                if external_omitted > 0 {
+                    payload["note"] = json!(format!(
+                        "{external_omitted} external call(s) (stdlib/deps) omitted; pass include_external: true to list them"
+                    ));
+                }
+                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
+            }
+            Ok(None) => {
+                let payload = json!({
+                    "ok": true,
+                    "file": path,
+                    "line": line,
+                    "col": col,
+                    "target": Value::Null,
+                    "incoming": [],
+                    "outgoing": []
+                });
+                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), true))
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
         }
@@ -920,7 +1148,14 @@ impl ToolRegistry {
             Err(e) => return ToolCallOutcome::err(e),
         };
         let end_line = u32_arg(args, "end_line").unwrap_or(line).max(line);
-        let raw_end_col = u32_arg(args, "end_col").unwrap_or(col);
+        let default_end_col = if end_line == line {
+            str_arg(args, "symbol")
+                .map(|s| col.saturating_add(s.encode_utf16().count() as u32))
+                .unwrap_or(col)
+        } else {
+            col
+        };
+        let raw_end_col = u32_arg(args, "end_col").unwrap_or(default_end_col);
         let end_col = if end_line == line {
             raw_end_col.max(col)
         } else {
@@ -1091,11 +1326,30 @@ fn timeout_arg(args: &Value, default_secs: u64) -> Duration {
     )
 }
 
-fn extract_position(args: &Value) -> Result<(&str, u32, u32), String> {
-    let file = str_arg(args, "file").ok_or_else(|| "missing required parameter `file`".to_string())?;
-    let line = u32_arg(args, "line").ok_or_else(|| "missing or invalid 1-based parameter `line`".to_string())?;
-    let col = u32_arg(args, "col").ok_or_else(|| "missing or invalid 1-based parameter `col`".to_string())?;
-    Ok((file, line, col))
+fn env_map_checked(args: &Value, key: &str) -> Result<BTreeMap<String, String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(Value::Object(map)) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                if k.trim().is_empty() || k.contains('=') || k.contains('\0') {
+                    return Err(format!("invalid environment variable name in `{key}`: `{k}`"));
+                }
+                match v.as_str() {
+                    Some(s) => {
+                        out.insert(k.clone(), s.to_string());
+                    }
+                    None => {
+                        return Err(format!(
+                            "invalid parameter `{key}`: every value must be a string (key `{k}`)"
+                        ))
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!("invalid parameter `{key}`: expected an object mapping strings to strings")),
+    }
 }
 
 fn string_vec_checked(args: &Value, key: &str) -> Result<Vec<String>, String> {
@@ -1258,15 +1512,37 @@ mod tests {
         assert_eq!(u32_arg(&json!({ "line": 0 }), "line"), None);
         assert_eq!(u32_arg(&json!({ "line": 1 }), "line"), Some(1));
 
-        // Schemas expose new parameters (`verbose` on run_program/lsp_rename, `doc`, `reconfigure`).
+        // Schemas expose all new tools and parameters.
         let tools = registry.list_tools();
         let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
+        for name in [
+            "lsp_implementation",
+            "lsp_type_definition",
+            "lsp_call_hierarchy",
+        ] {
+            assert!(tools.iter().any(|t| t["name"] == name), "missing tool {name}");
+            assert!(
+                tool(name)["inputSchema"]["properties"]["symbol"].is_object(),
+                "{name} must declare symbol"
+            );
+        }
         for name in ["lsp_hover", "run_program", "lsp_rename"] {
             assert!(
                 tool(name)["inputSchema"]["properties"]["verbose"].is_object(),
                 "{name} must declare verbose in schema"
             );
         }
+        for name in ["rust_cargo", "cc_build", "cc_test", "run_program", "debug_run"] {
+            assert!(
+                tool(name)["inputSchema"]["properties"]["env"].is_object(),
+                "{name} must declare env"
+            );
+        }
+        assert!(tool("debug_run")["inputSchema"]["properties"]["stdin"].is_object());
+        assert!(tool("run_program")["inputSchema"]["properties"]["runner"].is_object());
+        assert!(tool("cc_build")["inputSchema"]["properties"]["sanitizers"].is_object());
+        assert!(tool("cc_build")["inputSchema"]["properties"]["compiler"].is_object());
+        assert!(tool("cc_build")["inputSchema"]["properties"]["build_system"].is_object());
         assert!(
             tool("rust_cargo")["inputSchema"]["properties"]["action"]["enum"]
                 .as_array()
@@ -1282,12 +1558,141 @@ mod tests {
             );
         }
 
+        // `resolve_position` resolves `symbol` without needing `col`, and rejects bad `env`.
+        let rs_file = ws.join("sym.rs");
+        std::fs::write(&rs_file, "fn alpha() { let x = beta() + beta(); }\n").unwrap();
+        let (_, l, c1) = registry
+            .resolve_position(&json!({ "file": "sym.rs", "line": 1, "symbol": "beta" }))
+            .unwrap();
+        assert_eq!((l, c1), (1, 22));
+        let (_, _, c2) = registry
+            .resolve_position(&json!({ "file": "sym.rs", "line": 1, "symbol": "beta", "occurrence": 2 }))
+            .unwrap();
+        assert_eq!(c2, 31);
+        let bad_env = registry.call_tool("run_program", &json!({ "program": "sh", "env": { "A": 123 } }));
+        assert!(bad_env.is_error);
+        assert!(bad_env.payload["error"].as_str().unwrap().contains("string"));
+
+        // Concurrency classification separates read-only tools from mutating tools.
+        assert!(registry.is_concurrent_read_only("lsp_hover", &json!({})));
+        assert!(registry.is_concurrent_read_only("lsp_implementation", &json!({})));
+        assert!(registry.is_concurrent_read_only("lsp_call_hierarchy", &json!({})));
+        assert!(registry.is_concurrent_read_only("lsp_rename", &json!({ "apply": false })));
+        assert!(!registry.is_concurrent_read_only("lsp_rename", &json!({ "apply": true })));
+        assert!(registry.is_concurrent_read_only("lsp_code_actions", &json!({})));
+        assert!(!registry.is_concurrent_read_only("lsp_code_actions", &json!({ "apply": 0 })));
+        assert!(!registry.is_concurrent_read_only("cc_build", &json!({})));
+
         // Keep `tools/list` lean so every agent turn spends fewer prompt tokens.
         let list_json = serde_json::to_string(&tools).unwrap();
         assert!(
-            list_json.len() < 12_000,
+            list_json.len() < 18_000,
             "tools/list grew too large: {} bytes",
             list_json.len()
         );
+    }
+
+    #[test]
+    fn live_clangd_symbol_lookup_snippets_and_cc_build_refresh() {
+        if anvil_core::tools::find_tool("clangd").is_none()
+            || anvil_core::tools::find_tool("cmake").is_none()
+            || anvil_core::tools::find_tool("clang++").is_none()
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("cpp_proj");
+        std::fs::create_dir_all(ws.join("inc")).unwrap();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(
+            ws.join("CMakeLists.txt"),
+            "cmake_minimum_required(VERSION 3.16)\nproject(demo LANGUAGES CXX)\nset(CMAKE_CXX_STANDARD 17)\nadd_executable(demo src/main.cpp)\ntarget_include_directories(demo PRIVATE inc)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("inc/greeter.hpp"),
+            "struct Greeter { virtual int greet() const = 0; virtual ~Greeter() = default; };\nstruct FormalGreeter : Greeter { int greet() const override { return 42; } };\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("src/main.cpp"),
+            "#include \"greeter.hpp\"\nint call_it(const Greeter &g) { return g.greet(); }\nint main() { FormalGreeter fg; return call_it(fg) - 42; }\n",
+        )
+        .unwrap();
+
+        let registry = ToolRegistry::new(
+            AnvilLayout::new(tmp.path().join("anvil")),
+            tmp.path().join("anvil-unix"),
+            ws.clone(),
+            EnvMode::Sandbox(tmp.path().join("sandbox")),
+        );
+
+        // 1. Trigger clangd BEFORE cc_build (no compile_commands.json yet -> missing header).
+        let before = registry.call_tool("lsp_diagnostics", &json!({ "file": "src/main.cpp" }));
+        assert!(!before.is_error, "{:?}", before.payload);
+
+        // 2. Run cc_build -> creates build/compile_commands.json and refreshes clangd.
+        let built = registry.call_tool("cc_build", &json!({}));
+        assert!(!built.is_error, "{:?}", built.payload);
+
+        // 3. Re-query diagnostics: clangd now sees inc/greeter.hpp with zero errors!
+        let after = registry.call_tool("lsp_diagnostics", &json!({ "file": "src/main.cpp" }));
+        assert!(!after.is_error, "{:?}", after.payload);
+        assert_eq!(after.payload["error_count"], 0, "clangd must reload compile_commands after cc_build: {}", after.payload);
+
+        // 4. `lsp_definition` using `symbol` (no `col`!) returns a `snippet`.
+        let def = registry.call_tool(
+            "lsp_definition",
+            &json!({ "file": "src/main.cpp", "line": 3, "symbol": "call_it" }),
+        );
+        assert!(!def.is_error, "{}", def.payload);
+        let locs = def.payload["locations"].as_array().unwrap();
+        assert!(!locs.is_empty(), "{}", def.payload);
+        assert!(
+            locs[0]["snippet"].as_str().unwrap_or("").contains("int call_it"),
+            "{}",
+            def.payload
+        );
+
+        // 5. `lsp_type_definition` on `fg` jumps to `FormalGreeter` with snippet.
+        let tdef = registry.call_tool(
+            "lsp_type_definition",
+            &json!({ "file": "src/main.cpp", "line": 3, "symbol": "fg" }),
+        );
+        assert!(!tdef.is_error, "{}", tdef.payload);
+        let tlocs = tdef.payload["locations"].as_array().unwrap();
+        assert!(
+            tlocs.iter().any(|l| l["snippet"].as_str().unwrap_or("").contains("FormalGreeter")),
+            "{}",
+            tdef.payload
+        );
+
+        // 6. `lsp_implementation` on virtual method `greet` finds `FormalGreeter::greet`.
+        let imp = registry.call_tool(
+            "lsp_implementation",
+            &json!({ "file": "src/main.cpp", "line": 2, "symbol": "greet" }),
+        );
+        assert!(!imp.is_error, "{}", imp.payload);
+        let ilocs = imp.payload["locations"].as_array().unwrap();
+        assert!(
+            ilocs.iter().any(|l| l["snippet"].as_str().unwrap_or("").contains("FormalGreeter")),
+            "{}",
+            imp.payload
+        );
+
+        // 7. `lsp_call_hierarchy` incoming on `call_it` finds `main`.
+        let ch = registry.call_tool(
+            "lsp_call_hierarchy",
+            &json!({ "file": "src/main.cpp", "line": 2, "symbol": "call_it", "direction": "incoming" }),
+        );
+        assert!(!ch.is_error, "{}", ch.payload);
+        let inc = ch.payload["incoming"].as_array().unwrap();
+        assert!(
+            inc.iter().any(|e| e["item"]["name"] == "main"),
+            "{}",
+            ch.payload
+        );
+
+        registry.shutdown();
     }
 }

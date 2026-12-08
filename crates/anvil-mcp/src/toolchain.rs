@@ -1,6 +1,8 @@
 //! Toolchain execution for `anvil-unix` MCP tools (`rust_cargo`, `cc_build`,
 //! `cc_test`, `cc_lint_format`, `run_program`, `debug_run`) over host Unix tools.
 
+use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -14,8 +16,9 @@ use serde_json::Value;
 
 use crate::diag::{
     absolutize_diagnostics, first_error_line, parse_cargo_json_diagnostics, parse_clang_diagnostics, parse_ctest,
-    parse_gdb, parse_libtest, parse_lldb, parse_rustfmt_check, sanitizer_summary, strip_ansi, CompilerDiagnostic,
-    Frame, LldbOutcome, TestSummary, GDB_VARS_BEGIN, GDB_VARS_END,
+    parse_gdb, parse_libtest, parse_lldb, parse_meson_test, parse_rustfmt_check, parse_strace, parse_valgrind,
+    sanitizer_summary, strip_ansi, CompilerDiagnostic, Frame, LldbOutcome, StraceReport, TestSummary, GDB_VARS_BEGIN,
+    GDB_VARS_END,
 };
 
 const MAX_STDOUT_CHARS: usize = 16_000;
@@ -56,8 +59,18 @@ impl CallContext {
     }
 }
 
-fn run_cmd(cmd: &mut Command, timeout: Duration, label: &str, stdin: Option<&[u8]>, ctx: &CallContext) -> Result<Captured, String> {
+fn run_cmd(
+    cmd: &mut Command,
+    timeout: Duration,
+    label: &str,
+    stdin: Option<&[u8]>,
+    extra_env: &BTreeMap<String, String>,
+    ctx: &CallContext,
+) -> Result<Captured, String> {
     for (k, v) in tool_env_vars() {
+        cmd.env(k, v);
+    }
+    for (k, v) in extra_env {
         cmd.env(k, v);
     }
     let tick_cb = |elapsed: Duration, line: &str| {
@@ -122,6 +135,8 @@ pub struct ToolchainRunReport {
     pub warnings_omitted: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tests: Option<TestSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strace: Option<StraceReport>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub stdout: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -132,6 +147,9 @@ pub struct ToolchainRunReport {
     pub output_omitted: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Internal hint telling `ToolRegistry` to refresh `clangd` when `compile_commands.json` changed.
+    #[serde(skip)]
+    pub refresh_clangd: bool,
 }
 
 struct RunParts {
@@ -144,12 +162,15 @@ struct RunParts {
     stderr: String,
     diagnostics: Vec<CompilerDiagnostic>,
     tests: Option<TestSummary>,
+    strace: Option<StraceReport>,
     output: Option<PathBuf>,
     executables: Vec<PathBuf>,
     compile_commands: Option<PathBuf>,
     warnings: Vec<String>,
     keep_program_output: bool,
     ok_override: Option<bool>,
+    issue_override: Option<String>,
+    refresh_clangd: bool,
 }
 
 fn clean_text(text: &str) -> String {
@@ -172,7 +193,11 @@ fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunReport {
     let timed_out = p.cap.timed_out();
     let cancelled = p.cap.cancelled;
     let crash = p.cap.status.and_then(describe_crash_status);
-    let san = sanitizer_summary(&p.stderr).or_else(|| sanitizer_summary(&p.stdout));
+    let san = p
+        .issue_override
+        .clone()
+        .or_else(|| sanitizer_summary(&p.stderr))
+        .or_else(|| sanitizer_summary(&p.stdout));
 
     let ok = p.ok_override.unwrap_or_else(|| {
         p.cap.success() && crash.is_none() && san.is_none()
@@ -265,11 +290,13 @@ fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunReport {
         diagnostics: p.diagnostics,
         warnings_omitted,
         tests: p.tests,
+        strace: p.strace,
         stdout,
         stderr,
         truncated,
         output_omitted,
         warnings: p.warnings,
+        refresh_clangd: p.refresh_clangd,
     }
 }
 
@@ -291,6 +318,9 @@ fn build_summary(
         return format!("{} crashed: {c}.", p.action);
     }
     if let Some(s) = san {
+        if s.starts_with("Valgrind:") {
+            return format!("{} reported {s}.", p.action);
+        }
         return format!("{} reported sanitizer issue: {s}.", p.action);
     }
     if let Some(t) = &p.tests {
@@ -327,6 +357,12 @@ fn build_summary(
     }
     if ok {
         let mut msg = format!("{} succeeded", p.action);
+        if let Some(st) = &p.strace {
+            msg.push_str(&format!(
+                " ({} syscall(s), {} failed)",
+                st.total_syscalls, st.failed_count
+            ));
+        }
         if warnings > 0 {
             msg.push_str(&format!(" with {warnings} warning(s)"));
         }
@@ -379,6 +415,7 @@ pub struct CargoRequest {
     pub package: Option<String>,
     pub test_filter: Option<String>,
     pub extra_args: Vec<String>,
+    pub env: BTreeMap<String, String>,
     pub timeout: Duration,
 }
 
@@ -441,7 +478,7 @@ pub fn run_cargo(req: &CargoRequest, ctx: &CallContext) -> Result<ToolchainRunRe
     let mut cmd = Command::new(&cargo);
     cmd.args(&args).current_dir(&req.workspace);
     let label = format!("cargo {}", req.action);
-    let mut cap = run_cmd(&mut cmd, req.timeout, &label, None, ctx)?;
+    let mut cap = run_cmd(&mut cmd, req.timeout, &label, None, &req.env, ctx)?;
 
     let mut warnings = Vec::new();
     if !cap.success() && !args.iter().any(|a| a == "--offline") && is_network_failure(&cap.stderr) {
@@ -449,7 +486,7 @@ pub fn run_cargo(req: &CargoRequest, ctx: &CallContext) -> Result<ToolchainRunRe
         offline_args.insert(0, "--offline".into());
         let mut offline_cmd = Command::new(&cargo);
         offline_cmd.args(&offline_args).current_dir(&req.workspace);
-        if let Ok(cap2) = run_cmd(&mut offline_cmd, req.timeout, &label, None, ctx) {
+        if let Ok(cap2) = run_cmd(&mut offline_cmd, req.timeout, &label, None, &req.env, ctx) {
             cap = cap2;
             args = offline_args;
             warnings.push("crates.io unreachable; retried with --offline".into());
@@ -490,12 +527,15 @@ pub fn run_cargo(req: &CargoRequest, ctx: &CallContext) -> Result<ToolchainRunRe
             stderr: raw_stderr,
             diagnostics,
             tests,
+            strace: None,
             output: None,
             executables,
             compile_commands: None,
             warnings,
             keep_program_output: false,
             ok_override: None,
+            issue_override: None,
+            refresh_clangd: false,
         },
     ))
 }
@@ -510,11 +550,16 @@ pub struct CcBuildRequest {
     pub files: Vec<PathBuf>,
     pub output: Option<PathBuf>,
     pub build_dir: String,
+    pub build_dir_explicit: bool,
     pub build_type: String,
     pub target: Option<String>,
+    pub compiler: Option<String>,
+    pub sanitizers: Vec<String>,
+    pub build_system: Option<String>,
     pub static_link: Option<bool>,
     pub reconfigure: bool,
     pub extra_args: Vec<String>,
+    pub env: BTreeMap<String, String>,
     pub timeout: Duration,
 }
 
@@ -525,8 +570,130 @@ fn is_cpp_source(path: &Path) -> bool {
     )
 }
 
+fn is_nasm_source(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("asm" | "nasm")
+    )
+}
+
 fn has_sanitizer_flag(extra_args: &[String]) -> bool {
     extra_args.iter().any(|a| a.contains("-fsanitize"))
+}
+
+fn normalize_sanitizers(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for item in raw {
+        for part in item.split(',') {
+            let norm = match part.trim().to_ascii_lowercase().as_str() {
+                "" => continue,
+                "address" | "asan" => "address",
+                "undefined" | "ubsan" => "undefined",
+                "leak" | "lsan" => "leak",
+                "thread" | "tsan" => "thread",
+                "memory" | "msan" => "memory",
+                other => {
+                    return Err(format!(
+                        "unsupported sanitizer `{other}` (use address, undefined, leak, thread, or memory)"
+                    ))
+                }
+            };
+            let s = norm.to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    let has = |k: &str| out.iter().any(|s| s == k);
+    if has("thread") && (has("address") || has("leak") || has("memory")) {
+        return Err("`thread` sanitizer cannot be combined with `address`, `leak`, or `memory` on Linux".into());
+    }
+    if has("address") && has("memory") {
+        return Err("`address` and `memory` sanitizers cannot be combined".into());
+    }
+    Ok(out)
+}
+
+fn resolve_cc_compiler(requested: Option<&str>, is_cpp: bool) -> Result<(PathBuf, bool), String> {
+    match requested.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("clang") | Some("clang++") => {
+            let name = if is_cpp { "clang++" } else { "clang" };
+            Ok((require_tool(name)?, true))
+        }
+        Some("gcc") | Some("g++") => {
+            let name = if is_cpp { "g++" } else { "gcc" };
+            Ok((require_tool(name)?, false))
+        }
+        Some(other) => Err(format!("unsupported compiler `{other}` (use `clang` or `gcc`)")),
+        None => {
+            if is_cpp {
+                if let Some(p) = find_tool("clang++") {
+                    Ok((p, true))
+                } else if let Some(p) = find_tool("g++") {
+                    Ok((p, false))
+                } else {
+                    Err("neither `clang++` nor `g++` found on PATH".into())
+                }
+            } else if let Some(p) = find_tool("clang") {
+                Ok((p, true))
+            } else if let Some(p) = find_tool("gcc") {
+                Ok((p, false))
+            } else {
+                Err("neither `clang` nor `gcc` found on PATH".into())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildSystem {
+    CMake,
+    Meson,
+    Make,
+}
+
+fn detect_build_system(workspace: &Path, requested: Option<&str>) -> Result<BuildSystem, String> {
+    match requested.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("auto") => {
+            if workspace.join("CMakeLists.txt").is_file() {
+                Ok(BuildSystem::CMake)
+            } else if workspace.join("meson.build").is_file() {
+                Ok(BuildSystem::Meson)
+            } else if has_makefile(workspace) {
+                Ok(BuildSystem::Make)
+            } else {
+                Err(format!(
+                    "no CMakeLists.txt, meson.build, or Makefile in {} (pass `files: [...]` to compile source files directly)",
+                    workspace.display()
+                ))
+            }
+        }
+        Some("cmake") => Ok(BuildSystem::CMake),
+        Some("meson") => Ok(BuildSystem::Meson),
+        Some("make") => Ok(BuildSystem::Make),
+        Some(other) => Err(format!(
+            "unsupported build_system `{other}` (use `auto`, `cmake`, `meson`, or `make`)"
+        )),
+    }
+}
+
+fn has_makefile(workspace: &Path) -> bool {
+    ["GNUmakefile", "Makefile", "makefile"]
+        .iter()
+        .any(|name| workspace.join(name).is_file())
+}
+
+fn effective_build_dir(req: &CcBuildRequest, sanitizers: &[String]) -> PathBuf {
+    let dir_name = if !req.build_dir_explicit && !sanitizers.is_empty() && req.build_dir == "build" {
+        "build-san"
+    } else {
+        req.build_dir.as_str()
+    };
+    if Path::new(dir_name).is_absolute() {
+        PathBuf::from(dir_name)
+    } else {
+        req.workspace.join(dir_name)
+    }
 }
 
 fn is_non_linking_mode(extra_args: &[String]) -> bool {
@@ -558,7 +725,267 @@ pub fn run_cc_build(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolchain
     if !req.files.is_empty() {
         return compile_cc_files(req, ctx);
     }
-    build_cmake_project(req, ctx)
+    match detect_build_system(&req.workspace, req.build_system.as_deref())? {
+        BuildSystem::CMake => build_cmake_project(req, ctx),
+        BuildSystem::Meson => build_meson_project(req, ctx),
+        BuildSystem::Make => build_make_project(req, ctx),
+    }
+}
+
+fn nasm_defines_entry(path: &Path, symbol: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let label = format!("{symbol}:");
+    text.lines().any(|l| {
+        let code = l.split(';').next().unwrap_or("").trim();
+        code == label
+            || code.starts_with(&format!("{label} "))
+            || code.starts_with(&format!("{label}\t"))
+            || (code.starts_with("global ") && code.split_whitespace().any(|w| w == symbol))
+    })
+}
+
+fn compile_nasm_files(
+    req: &CcBuildRequest,
+    nasm_files: &[PathBuf],
+    cc_files: &[PathBuf],
+    sanitizers: &[String],
+    ctx: &CallContext,
+) -> Result<ToolchainRunReport, String> {
+    let nasm = require_tool("nasm")?;
+    let extra_out = extra_args_output(&req.extra_args);
+    if req.output.is_some() && extra_out.is_some() {
+        return Err("cannot specify both `output` and `-o` in `extra_args`".into());
+    }
+    let compile_only = is_non_linking_mode(&req.extra_args);
+    let _obj_tmp = if compile_only {
+        None
+    } else {
+        Some(tempfile::tempdir().map_err(|e| format!("failed to create temp dir for objects: {e}"))?)
+    };
+
+    let started = Instant::now();
+    let mut obj_paths = Vec::with_capacity(nasm_files.len());
+    let mut combined_stdout = String::new();
+    let mut combined_stderr = String::new();
+    let mut diagnostics = Vec::new();
+    let mut last_cmd = Vec::new();
+
+    for (idx, asm) in nasm_files.iter().enumerate() {
+        let obj = if let Some(tmp) = &_obj_tmp {
+            let stem = asm.file_stem().and_then(|s| s.to_str()).unwrap_or("asm");
+            tmp.path().join(format!("{stem}_{idx}.o"))
+        } else if nasm_files.len() == 1 && cc_files.is_empty() {
+            if let Some(p) = req.output.clone().or_else(|| extra_out.clone()) {
+                if p.is_absolute() { p } else { req.workspace.join(p) }
+            } else {
+                asm.with_extension("o")
+            }
+        } else {
+            asm.with_extension("o")
+        };
+
+        let mut nasm_args = vec![
+            "-f".into(),
+            "elf64".into(),
+            "-g".into(),
+            "-F".into(),
+            "dwarf".into(),
+        ];
+        // Forward preprocessor/include flags (`-I`, `-D`) to NASM so `%include` and macros work.
+        let mut extra_it = req.extra_args.iter();
+        while let Some(arg) = extra_it.next() {
+            if matches!(arg.as_str(), "-I" | "-i" | "-D" | "-d") {
+                nasm_args.push(arg.clone());
+                if let Some(val) = extra_it.next() {
+                    nasm_args.push(val.clone());
+                }
+            } else if arg.starts_with("-I") || arg.starts_with("-D") {
+                nasm_args.push(arg.clone());
+            }
+        }
+        nasm_args.extend([
+            asm.display().to_string(),
+            "-o".into(),
+            obj.display().to_string(),
+        ]);
+        last_cmd = full_command(&nasm, &nasm_args);
+        let mut cmd = Command::new(&nasm);
+        cmd.args(&nasm_args).current_dir(&req.workspace);
+        let cap = run_cmd(&mut cmd, req.timeout, "nasm", None, &req.env, ctx)?;
+        let out = clean_text(&cap.stdout);
+        let err = clean_text(&cap.stderr);
+        combined_stdout.push_str(&out);
+        combined_stderr.push_str(&err);
+        diagnostics.extend(parse_clang_diagnostics(&err));
+        if !cap.success() {
+            absolutize_diagnostics(&mut diagnostics, &[req.workspace.as_path()]);
+            return Ok(finish_report(
+                ctx,
+                RunParts {
+                    tool: "nasm".into(),
+                    action: "nasm assemble".into(),
+                    command: last_cmd,
+                    cwd: req.workspace.clone(),
+                    cap,
+                    stdout: combined_stdout,
+                    stderr: combined_stderr,
+                    diagnostics,
+                    tests: None,
+                    strace: None,
+                    output: None,
+                    executables: Vec::new(),
+                    compile_commands: None,
+                    warnings: Vec::new(),
+                    keep_program_output: false,
+                    ok_override: None,
+                    issue_override: None,
+                    refresh_clangd: false,
+                },
+            ));
+        }
+        obj_paths.push(obj);
+    }
+
+    if compile_only && cc_files.is_empty() {
+        let mut fake_cmd = Command::new("true");
+        let mut cap = run_cmd(&mut fake_cmd, Duration::from_secs(5), "nasm", None, &BTreeMap::new(), ctx)?;
+        cap.elapsed = started.elapsed();
+        absolutize_diagnostics(&mut diagnostics, &[req.workspace.as_path()]);
+        let output = (obj_paths.len() == 1).then(|| obj_paths[0].clone());
+        return Ok(finish_report(
+            ctx,
+            RunParts {
+                tool: "nasm".into(),
+                action: "nasm assemble".into(),
+                command: last_cmd,
+                cwd: req.workspace.clone(),
+                cap,
+                stdout: combined_stdout,
+                stderr: combined_stderr,
+                diagnostics,
+                tests: None,
+                strace: None,
+                output,
+                executables: if obj_paths.len() > 1 { obj_paths } else { Vec::new() },
+                compile_commands: None,
+                warnings: Vec::new(),
+                keep_program_output: false,
+                ok_override: None,
+                issue_override: None,
+                refresh_clangd: false,
+            },
+        ));
+    }
+
+    let first = &req.files[0];
+    let stem = first.file_stem().and_then(|s| s.to_str()).unwrap_or("a.out");
+    let out_path = if let Some(p) = req.output.clone().or_else(|| extra_out.clone()) {
+        if p.is_absolute() { p } else { req.workspace.join(p) }
+    } else {
+        first.parent().unwrap_or(&req.workspace).join(stem)
+    };
+
+    let standalone_start = cc_files.is_empty()
+        && nasm_files.iter().any(|f| nasm_defines_entry(f, "_start"))
+        && !nasm_files.iter().any(|f| nasm_defines_entry(f, "main"));
+
+    let (linker, mut link_args, tool_name) = if standalone_start {
+        let ld = find_tool("ld")
+            .or_else(|| find_tool("ld.lld"))
+            .ok_or_else(|| "neither `ld` nor `ld.lld` found on PATH for standalone NASM link".to_string())?;
+        let mut args: Vec<String> = obj_paths.iter().map(|p| p.display().to_string()).collect();
+        // Do not forward NASM preprocessor flags (`-I`, `-D`) to `ld` (`-I` means dynamic-linker in ld).
+        let mut extra_it = req.extra_args.iter();
+        while let Some(arg) = extra_it.next() {
+            if matches!(arg.as_str(), "-I" | "-i" | "-D" | "-d") {
+                let _ = extra_it.next();
+            } else if arg.starts_with("-I") || arg.starts_with("-D") {
+                continue;
+            } else {
+                args.push(arg.clone());
+            }
+        }
+        if extra_out.is_none() {
+            args.push("-o".into());
+            args.push(out_path.display().to_string());
+        }
+        let name = ld.file_name().and_then(|s| s.to_str()).unwrap_or("ld").to_string();
+        (ld, args, name)
+    } else {
+        let is_cpp = cc_files.iter().any(|f| is_cpp_source(f));
+        let (cc, is_clang) = resolve_cc_compiler(req.compiler.as_deref(), is_cpp)?;
+        let mut args: Vec<String> = Vec::new();
+        if is_clang {
+            args.push("-fdiagnostics-parseable-fixits".into());
+            args.push("-fno-color-diagnostics".into());
+        }
+        if wants_default_debug_info(&req.extra_args) {
+            args.push("-g".into());
+        }
+        if !sanitizers.is_empty() {
+            args.push(format!("-fsanitize={}", sanitizers.join(",")));
+            args.push("-fno-omit-frame-pointer".into());
+        }
+        if !req.extra_args.iter().any(|a| matches!(a.as_str(), "-pie" | "-no-pie" | "-shared")) {
+            args.push("-no-pie".into());
+        }
+        for f in cc_files {
+            args.push(f.display().to_string());
+        }
+        for obj in &obj_paths {
+            args.push(obj.display().to_string());
+        }
+        args.extend(req.extra_args.iter().cloned());
+        if extra_out.is_none() {
+            args.push("-o".into());
+            args.push(out_path.display().to_string());
+        }
+        let name = cc.file_name().and_then(|s| s.to_str()).unwrap_or("cc").to_string();
+        (cc, args, name)
+    };
+
+    let mut link_cmd = Command::new(&linker);
+    link_cmd.args(&link_args).current_dir(&req.workspace);
+    let mut cap = run_cmd(&mut link_cmd, req.timeout, &format!("nasm+{tool_name}"), None, &req.env, ctx)?;
+    cap.elapsed = started.elapsed();
+    let out = clean_text(&cap.stdout);
+    let err = clean_text(&cap.stderr);
+    combined_stdout.push_str(&out);
+    combined_stderr.push_str(&err);
+    diagnostics.extend(parse_clang_diagnostics(&err));
+    absolutize_diagnostics(&mut diagnostics, &[req.workspace.as_path()]);
+    let output = if cap.success() && out_path.is_file() {
+        Some(out_path)
+    } else {
+        None
+    };
+
+    link_args.insert(0, linker.display().to_string());
+    Ok(finish_report(
+        ctx,
+        RunParts {
+            tool: format!("nasm+{tool_name}"),
+            action: "nasm build".into(),
+            command: link_args,
+            cwd: req.workspace.clone(),
+            cap,
+            stdout: combined_stdout,
+            stderr: combined_stderr,
+            diagnostics,
+            tests: None,
+            strace: None,
+            output,
+            executables: Vec::new(),
+            compile_commands: None,
+            warnings: Vec::new(),
+            keep_program_output: false,
+            ok_override: None,
+            issue_override: None,
+            refresh_clangd: false,
+        },
+    ))
 }
 
 fn compile_cc_files(req: &CcBuildRequest, ctx: &CallContext) -> Result<ToolchainRunReport, String> {
@@ -567,22 +994,15 @@ fn compile_cc_files(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolchain
             return Err(format!("source file does not exist: {}", f.display()));
         }
     }
+    let sanitizers = normalize_sanitizers(&req.sanitizers)?;
+    let (nasm_files, cc_files): (Vec<PathBuf>, Vec<PathBuf>) =
+        req.files.iter().cloned().partition(|f| is_nasm_source(f));
+    if !nasm_files.is_empty() {
+        return compile_nasm_files(req, &nasm_files, &cc_files, &sanitizers, ctx);
+    }
+
     let is_cpp = req.files.iter().any(|f| is_cpp_source(f));
-    let (compiler, is_clang) = if is_cpp {
-        if let Some(p) = find_tool("clang++") {
-            (p, true)
-        } else if let Some(p) = find_tool("g++") {
-            (p, false)
-        } else {
-            return Err("neither `clang++` nor `g++` found on PATH".into());
-        }
-    } else if let Some(p) = find_tool("clang") {
-        (p, true)
-    } else if let Some(p) = find_tool("gcc") {
-        (p, false)
-    } else {
-        return Err("neither `clang` nor `gcc` found on PATH".into());
-    };
+    let (compiler, is_clang) = resolve_cc_compiler(req.compiler.as_deref(), is_cpp)?;
 
     let mut args: Vec<String> = Vec::new();
     if is_clang {
@@ -598,10 +1018,19 @@ fn compile_cc_files(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolchain
     if wants_default_debug_info(&req.extra_args) {
         args.push("-g".into());
     }
+    if !sanitizers.is_empty() {
+        if !has_sanitizer_flag(&req.extra_args) {
+            args.push(format!("-fsanitize={}", sanitizers.join(",")));
+        }
+        if !req.extra_args.iter().any(|a| a == "-fno-omit-frame-pointer") {
+            args.push("-fno-omit-frame-pointer".into());
+        }
+    }
 
+    let has_any_san = !sanitizers.is_empty() || has_sanitizer_flag(&req.extra_args);
     let mut warnings = Vec::new();
     if req.static_link == Some(true) {
-        if has_sanitizer_flag(&req.extra_args) {
+        if has_any_san {
             warnings.push("ignored `static_link: true` because sanitizers require dynamic linking on Linux".into());
         } else if !req.extra_args.iter().any(|a| a == "-static") {
             args.push("-static".into());
@@ -643,7 +1072,7 @@ fn compile_cc_files(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolchain
         .and_then(|s| s.to_str())
         .unwrap_or("cc")
         .to_string();
-    let cap = run_cmd(&mut cmd, req.timeout, &tool_name, None, ctx)?;
+    let cap = run_cmd(&mut cmd, req.timeout, &tool_name, None, &req.env, ctx)?;
     let stdout = clean_text(&cap.stdout);
     let stderr = clean_text(&cap.stderr);
     let mut diagnostics = parse_clang_diagnostics(&stderr);
@@ -667,12 +1096,15 @@ fn compile_cc_files(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolchain
             stderr,
             diagnostics,
             tests: None,
+            strace: None,
             output,
             executables: Vec::new(),
             compile_commands: None,
             warnings,
             keep_program_output: false,
             ok_override: None,
+            issue_override: None,
+            refresh_clangd: false,
         },
     ))
 }
@@ -694,7 +1126,20 @@ fn has_static_flag(flags: &str) -> bool {
     flags.split_whitespace().any(|t| t == "-static")
 }
 
-fn can_skip_cmake_configure(build_path: &Path, req: &CcBuildRequest) -> bool {
+fn compiler_matches_cache(cached: &str, requested: &str) -> bool {
+    let base = Path::new(cached)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(cached)
+        .to_ascii_lowercase();
+    match requested.trim().to_ascii_lowercase().as_str() {
+        "clang" | "clang++" => base.starts_with("clang"),
+        "gcc" | "g++" => base.starts_with("gcc") || base.starts_with("g++") || base.ends_with("-gcc") || base.ends_with("-g++"),
+        _ => true,
+    }
+}
+
+fn can_skip_cmake_configure(build_path: &Path, req: &CcBuildRequest, sanitizers: &[String]) -> bool {
     if req.reconfigure || !req.extra_args.is_empty() {
         return false;
     }
@@ -710,9 +1155,31 @@ fn can_skip_cmake_configure(build_path: &Path, req: &CcBuildRequest) -> bool {
     if !has_build_file {
         return false;
     }
+    if let Some(comp) = req.compiler.as_deref() {
+        let cached_c = read_cmake_cache_value(build_path, "CMAKE_C_COMPILER").unwrap_or_default();
+        let cached_cxx = read_cmake_cache_value(build_path, "CMAKE_CXX_COMPILER").unwrap_or_default();
+        if (!cached_c.is_empty() && !compiler_matches_cache(&cached_c, comp))
+            || (!cached_cxx.is_empty() && !compiler_matches_cache(&cached_cxx, comp))
+        {
+            return false;
+        }
+    }
+    let cached_linker_flags = read_cmake_cache_value(build_path, "CMAKE_EXE_LINKER_FLAGS").unwrap_or_default();
+    let expected_san = (!sanitizers.is_empty()).then(|| format!("-fsanitize={}", sanitizers.join(",")));
+    match &expected_san {
+        Some(flag) => {
+            if !cached_linker_flags.split_whitespace().any(|t| t == flag) {
+                return false;
+            }
+        }
+        None => {
+            if cached_linker_flags.contains("-fsanitize=") {
+                return false;
+            }
+        }
+    }
     if let Some(want_static) = req.static_link {
-        let cached_flags = read_cmake_cache_value(build_path, "CMAKE_EXE_LINKER_FLAGS").unwrap_or_default();
-        let is_static = has_static_flag(&cached_flags);
+        let is_static = has_static_flag(&cached_linker_flags);
         if want_static != is_static {
             return false;
         }
@@ -757,21 +1224,20 @@ fn build_cmake_project(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolch
             req.workspace.display()
         ));
     }
+    let sanitizers = normalize_sanitizers(&req.sanitizers)?;
     let cmake = require_tool("cmake")?;
     let ninja = find_tool("ninja");
-    let build_path = if Path::new(&req.build_dir).is_absolute() {
-        PathBuf::from(&req.build_dir)
-    } else {
-        req.workspace.join(&req.build_dir)
-    };
+    let build_path = effective_build_dir(req, &sanitizers);
 
     let mut warnings = Vec::new();
     let mut combined_stdout = String::new();
     let mut combined_stderr = String::new();
     let mut diagnostics = Vec::new();
     let started = Instant::now();
+    let mut did_configure = false;
 
-    if !can_skip_cmake_configure(&build_path, req) {
+    if !can_skip_cmake_configure(&build_path, req, &sanitizers) {
+        did_configure = true;
         let cached_generator = read_cmake_cache_value(&build_path, "CMAKE_GENERATOR");
         let cached_linker_flags = read_cmake_cache_value(&build_path, "CMAKE_EXE_LINKER_FLAGS").unwrap_or_default();
         let desired_generator = if ninja.is_some() {
@@ -780,11 +1246,20 @@ fn build_cmake_project(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolch
             warnings.push("ninja not found; using CMake default generator".into());
             None
         };
-        // Avoid CMake's generator-mismatch error when reconfiguring an existing build dir.
-        if let (Some(cached), Some(desired)) = (cached_generator.as_deref(), desired_generator) {
-            if cached != desired && req.reconfigure {
-                let _ = std::fs::remove_file(build_path.join("CMakeCache.txt"));
-            }
+        // Avoid CMake generator/compiler/sanitizer cache mismatch errors when reconfiguring.
+        let compiler_changed = req.compiler.as_deref().is_some_and(|comp| {
+            let cached_c = read_cmake_cache_value(&build_path, "CMAKE_C_COMPILER").unwrap_or_default();
+            !cached_c.is_empty() && !compiler_matches_cache(&cached_c, comp)
+        });
+        let clearing_sanitizers = sanitizers.is_empty() && cached_linker_flags.contains("-fsanitize=");
+        if compiler_changed
+            || clearing_sanitizers
+            || cached_generator
+                .as_deref()
+                .zip(desired_generator)
+                .is_some_and(|(cached, desired)| cached != desired && req.reconfigure)
+        {
+            let _ = std::fs::remove_file(build_path.join("CMakeCache.txt"));
         }
         let mut cfg_args: Vec<String> = vec![
             "-S".into(),
@@ -795,35 +1270,64 @@ fn build_cmake_project(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolch
             "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON".into(),
         ];
         if let Some(gen) = desired_generator {
-            let keep_cached = cached_generator.as_deref().is_some_and(|c| c != gen && !req.reconfigure);
+            let keep_cached = cached_generator.as_deref().is_some_and(|c| c != gen && !req.reconfigure && !compiler_changed);
             if !keep_cached {
                 cfg_args.extend(["-G".into(), gen.into()]);
             }
         }
-        if let Some(cc) = find_tool("clang") {
+        let (cc_tool, cxx_tool) = match req.compiler.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some("gcc") | Some("g++") => (Some(require_tool("gcc")?), find_tool("g++")),
+            Some("clang") | Some("clang++") => (Some(require_tool("clang")?), find_tool("clang++")),
+            Some(other) => return Err(format!("unsupported compiler `{other}` (use `clang` or `gcc`)")),
+            None => (find_tool("clang"), find_tool("clang++")),
+        };
+        if let Some(cc) = cc_tool {
             if !req.extra_args.iter().any(|a| a.starts_with("-DCMAKE_C_COMPILER=")) {
                 cfg_args.push(format!("-DCMAKE_C_COMPILER={}", cc.display()));
             }
         }
-        if let Some(cxx) = find_tool("clang++") {
+        if let Some(cxx) = cxx_tool {
             if !req.extra_args.iter().any(|a| a.starts_with("-DCMAKE_CXX_COMPILER=")) {
                 cfg_args.push(format!("-DCMAKE_CXX_COMPILER={}", cxx.display()));
             }
         }
+        let san_flag = (!sanitizers.is_empty()).then(|| format!("-fsanitize={}", sanitizers.join(",")));
+        let base_flags = match &san_flag {
+            Some(sf) => format!("-Wall -Wextra -fdiagnostics-parseable-fixits {sf} -fno-omit-frame-pointer"),
+            None => "-Wall -Wextra -fdiagnostics-parseable-fixits".into(),
+        };
         if !req.extra_args.iter().any(|a| a.starts_with("-DCMAKE_C_FLAGS_INIT=")) {
-            cfg_args.push("-DCMAKE_C_FLAGS_INIT=-Wall -Wextra -fdiagnostics-parseable-fixits".into());
+            cfg_args.push(format!("-DCMAKE_C_FLAGS_INIT={base_flags}"));
         }
         if !req.extra_args.iter().any(|a| a.starts_with("-DCMAKE_CXX_FLAGS_INIT=")) {
-            cfg_args.push("-DCMAKE_CXX_FLAGS_INIT=-Wall -Wextra -fdiagnostics-parseable-fixits".into());
+            cfg_args.push(format!("-DCMAKE_CXX_FLAGS_INIT={base_flags}"));
         }
+        // When sanitizers are requested on an existing build dir, `*_INIT` is ignored by CMake cache,
+        // so also set `CMAKE_C_FLAGS` / `CMAKE_CXX_FLAGS` explicitly unless caller overrode them.
+        if let Some(sf) = &san_flag {
+            if !req.extra_args.iter().any(|a| a.starts_with("-DCMAKE_C_FLAGS=")) {
+                cfg_args.push(format!("-DCMAKE_C_FLAGS={base_flags}"));
+            }
+            if !req.extra_args.iter().any(|a| a.starts_with("-DCMAKE_CXX_FLAGS=")) {
+                cfg_args.push(format!("-DCMAKE_CXX_FLAGS={base_flags}"));
+            }
+            if !req.extra_args.iter().any(|a| a.starts_with("-DCMAKE_EXE_LINKER_FLAGS")) {
+                cfg_args.push(format!("-DCMAKE_EXE_LINKER_FLAGS={sf}"));
+            }
+            if !req.extra_args.iter().any(|a| a.starts_with("-DCMAKE_SHARED_LINKER_FLAGS")) {
+                cfg_args.push(format!("-DCMAKE_SHARED_LINKER_FLAGS={sf}"));
+            }
+        }
+        let has_any_san = san_flag.is_some() || has_sanitizer_flag(&req.extra_args);
         if req.static_link == Some(true) {
-            if has_sanitizer_flag(&req.extra_args) {
+            if has_any_san {
                 warnings.push("ignored `static_link: true` because sanitizers require dynamic linking on Linux".into());
             } else if !req.extra_args.iter().any(|a| a.starts_with("-DCMAKE_EXE_LINKER_FLAGS")) {
                 cfg_args.push("-DCMAKE_EXE_LINKER_FLAGS=-static".into());
             }
         } else if req.static_link == Some(false)
             && has_static_flag(&cached_linker_flags)
+            && san_flag.is_none()
             && !req.extra_args.iter().any(|a| a.starts_with("-DCMAKE_EXE_LINKER_FLAGS"))
         {
             let cleaned: Vec<&str> = cached_linker_flags
@@ -836,7 +1340,7 @@ fn build_cmake_project(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolch
 
         let mut cfg_cmd = Command::new(&cmake);
         cfg_cmd.args(&cfg_args).current_dir(&req.workspace);
-        let cfg_cap = run_cmd(&mut cfg_cmd, req.timeout, "cmake configure", None, ctx)?;
+        let cfg_cap = run_cmd(&mut cfg_cmd, req.timeout, "cmake configure", None, &req.env, ctx)?;
         let out = clean_text(&cfg_cap.stdout);
         let err = clean_text(&cfg_cap.stderr);
         if !cfg_cap.success() {
@@ -854,12 +1358,15 @@ fn build_cmake_project(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolch
                     stderr: err,
                     diagnostics,
                     tests: None,
+                    strace: None,
                     output: None,
                     executables: Vec::new(),
                     compile_commands: None,
                     warnings,
                     keep_program_output: false,
                     ok_override: None,
+                    issue_override: None,
+                    refresh_clangd: false,
                 },
             ));
         }
@@ -874,7 +1381,7 @@ fn build_cmake_project(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolch
     }
     let mut build_cmd = Command::new(&cmake);
     build_cmd.args(&build_args).current_dir(&req.workspace);
-    let mut cap = run_cmd(&mut build_cmd, req.timeout, "cmake build", None, ctx)?;
+    let mut cap = run_cmd(&mut build_cmd, req.timeout, "cmake build", None, &req.env, ctx)?;
     cap.elapsed = started.elapsed();
 
     let b_out = clean_text(&cap.stdout);
@@ -907,12 +1414,227 @@ fn build_cmake_project(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolch
             stderr: combined_stderr,
             diagnostics,
             tests: None,
+            strace: None,
             output: None,
             executables,
+            compile_commands: compile_commands.clone(),
+            warnings,
+            keep_program_output: false,
+            ok_override: None,
+            issue_override: None,
+            refresh_clangd: did_configure && compile_commands.is_some(),
+        },
+    ))
+}
+
+fn meson_buildtype(build_type: &str) -> &'static str {
+    match build_type.trim().to_ascii_lowercase().as_str() {
+        "release" => "release",
+        "relwithdebinfo" | "debugoptimized" => "debugoptimized",
+        "minsizerel" | "minsize" => "minsize",
+        _ => "debug",
+    }
+}
+
+fn build_meson_project(req: &CcBuildRequest, ctx: &CallContext) -> Result<ToolchainRunReport, String> {
+    if !req.workspace.join("meson.build").is_file() {
+        return Err(format!("no meson.build in {}", req.workspace.display()));
+    }
+    let sanitizers = normalize_sanitizers(&req.sanitizers)?;
+    let meson = require_tool("meson")?;
+    let build_path = effective_build_dir(req, &sanitizers);
+
+    let mut warnings = Vec::new();
+    let mut combined_stdout = String::new();
+    let mut combined_stderr = String::new();
+    let mut diagnostics = Vec::new();
+    let started = Instant::now();
+    let mut did_configure = false;
+
+    let already_init = build_path.join("meson-private").is_dir();
+    let needs_setup = !build_path.join("build.ninja").is_file() || req.reconfigure || !req.extra_args.is_empty();
+    if needs_setup {
+        did_configure = true;
+        let mut setup_args = vec!["setup".into(), build_path.display().to_string()];
+        if already_init {
+            setup_args.push("--reconfigure".into());
+        }
+        setup_args.push(format!("--buildtype={}", meson_buildtype(&req.build_type)));
+        if !sanitizers.is_empty() {
+            setup_args.push(format!("-Db_sanitize={}", sanitizers.join(",")));
+        }
+        setup_args.extend(req.extra_args.iter().cloned());
+
+        let mut env = req.env.clone();
+        if let Some(comp) = req.compiler.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            match comp {
+                "clang" | "clang++" => {
+                    env.entry("CC".into()).or_insert_with(|| "clang".into());
+                    env.entry("CXX".into()).or_insert_with(|| "clang++".into());
+                }
+                "gcc" | "g++" => {
+                    env.entry("CC".into()).or_insert_with(|| "gcc".into());
+                    env.entry("CXX".into()).or_insert_with(|| "g++".into());
+                }
+                other => return Err(format!("unsupported compiler `{other}` (use `clang` or `gcc`)")),
+            }
+        }
+        if req.static_link == Some(true) && !sanitizers.is_empty() {
+            warnings.push("ignored `static_link: true` because sanitizers require dynamic linking on Linux".into());
+        }
+
+        let mut setup_cmd = Command::new(&meson);
+        setup_cmd.args(&setup_args).current_dir(&req.workspace);
+        let cfg_cap = run_cmd(&mut setup_cmd, req.timeout, "meson setup", None, &env, ctx)?;
+        let out = clean_text(&cfg_cap.stdout);
+        let err = clean_text(&cfg_cap.stderr);
+        if !cfg_cap.success() {
+            diagnostics.extend(parse_clang_diagnostics(&format!("{out}\n{err}")));
+            absolutize_diagnostics(&mut diagnostics, &[build_path.as_path(), req.workspace.as_path()]);
+            return Ok(finish_report(
+                ctx,
+                RunParts {
+                    tool: "meson".into(),
+                    action: "meson setup".into(),
+                    command: full_command(&meson, &setup_args),
+                    cwd: req.workspace.clone(),
+                    cap: cfg_cap,
+                    stdout: out,
+                    stderr: err,
+                    diagnostics,
+                    tests: None,
+                    strace: None,
+                    output: None,
+                    executables: Vec::new(),
+                    compile_commands: None,
+                    warnings,
+                    keep_program_output: false,
+                    ok_override: None,
+                    issue_override: None,
+                    refresh_clangd: false,
+                },
+            ));
+        }
+        combined_stdout.push_str(&out);
+        combined_stderr.push_str(&err);
+    }
+
+    let mut compile_args = vec!["compile".into(), "-C".into(), build_path.display().to_string()];
+    if let Some(target) = &req.target {
+        compile_args.push(target.clone());
+    }
+    let mut compile_cmd = Command::new(&meson);
+    compile_cmd.args(&compile_args).current_dir(&req.workspace);
+    let mut cap = run_cmd(&mut compile_cmd, req.timeout, "meson compile", None, &req.env, ctx)?;
+    cap.elapsed = started.elapsed();
+    let b_out = clean_text(&cap.stdout);
+    let b_err = clean_text(&cap.stderr);
+    combined_stdout.push_str(&b_out);
+    combined_stderr.push_str(&b_err);
+    diagnostics.extend(parse_clang_diagnostics(&format!("{b_out}\n{b_err}")));
+    absolutize_diagnostics(&mut diagnostics, &[build_path.as_path(), req.workspace.as_path()]);
+
+    let compile_commands = build_path
+        .join("compile_commands.json")
+        .is_file()
+        .then(|| build_path.join("compile_commands.json"));
+    let executables = if cap.success() {
+        built_executables(&build_path)
+    } else {
+        Vec::new()
+    };
+
+    Ok(finish_report(
+        ctx,
+        RunParts {
+            tool: "meson".into(),
+            action: "meson build".into(),
+            command: full_command(&meson, &compile_args),
+            cwd: req.workspace.clone(),
+            cap,
+            stdout: combined_stdout,
+            stderr: combined_stderr,
+            diagnostics,
+            tests: None,
+            strace: None,
+            output: None,
+            executables,
+            compile_commands: compile_commands.clone(),
+            warnings,
+            keep_program_output: false,
+            ok_override: None,
+            issue_override: None,
+            refresh_clangd: did_configure && compile_commands.is_some(),
+        },
+    ))
+}
+
+fn build_make_project(req: &CcBuildRequest, ctx: &CallContext) -> Result<ToolchainRunReport, String> {
+    if !has_makefile(&req.workspace) {
+        return Err(format!("no Makefile in {}", req.workspace.display()));
+    }
+    let sanitizers = normalize_sanitizers(&req.sanitizers)?;
+    let make = require_tool("make")?;
+    let jobs = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let mut args = vec![format!("-j{jobs}")];
+    if let Some(target) = &req.target {
+        args.push(target.clone());
+    }
+    if let Some(comp) = req.compiler.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        match comp {
+            "clang" | "clang++" => {
+                args.push("CC=clang".into());
+                args.push("CXX=clang++".into());
+            }
+            "gcc" | "g++" => {
+                args.push("CC=gcc".into());
+                args.push("CXX=g++".into());
+            }
+            other => return Err(format!("unsupported compiler `{other}` (use `clang` or `gcc`)")),
+        }
+    }
+    args.extend(req.extra_args.iter().cloned());
+
+    let mut warnings = Vec::new();
+    if !sanitizers.is_empty() {
+        warnings.push(format!(
+            "`sanitizers` is not injected automatically into Makefile builds (pass CFLAGS/LDFLAGS in `extra_args` or `env` for `-fsanitize={}`)",
+            sanitizers.join(",")
+        ));
+    }
+
+    let mut cmd = Command::new(&make);
+    cmd.args(&args).current_dir(&req.workspace);
+    let cap = run_cmd(&mut cmd, req.timeout, "make", None, &req.env, ctx)?;
+    let stdout = clean_text(&cap.stdout);
+    let stderr = clean_text(&cap.stderr);
+    let mut diagnostics = parse_clang_diagnostics(&format!("{stdout}\n{stderr}"));
+    absolutize_diagnostics(&mut diagnostics, &[req.workspace.as_path()]);
+    let compile_commands = find_compile_db_dir(&req.workspace, None).map(|d| d.join("compile_commands.json"));
+
+    Ok(finish_report(
+        ctx,
+        RunParts {
+            tool: "make".into(),
+            action: "make build".into(),
+            command: full_command(&make, &args),
+            cwd: req.workspace.clone(),
+            cap,
+            stdout,
+            stderr,
+            diagnostics,
+            tests: None,
+            strace: None,
+            output: None,
+            executables: Vec::new(),
             compile_commands,
             warnings,
             keep_program_output: false,
             ok_override: None,
+            issue_override: None,
+            refresh_clangd: false,
         },
     ))
 }
@@ -924,55 +1646,170 @@ pub struct CcTestRequest {
     pub filter: Option<String>,
 }
 
+fn makefile_test_target(workspace: &Path) -> &'static str {
+    for name in ["GNUmakefile", "Makefile", "makefile"] {
+        if let Ok(content) = std::fs::read_to_string(workspace.join(name)) {
+            let has_target = |t: &str| {
+                let prefix = format!("{t}:");
+                content.lines().any(|l| l.starts_with(&prefix))
+            };
+            if has_target("test") {
+                return "test";
+            }
+            if has_target("check") {
+                return "check";
+            }
+        }
+    }
+    "test"
+}
+
 pub fn run_cc_test(req: &CcTestRequest, ctx: &CallContext) -> Result<ToolchainRunReport, String> {
+    let sys = detect_build_system(&req.build.workspace, req.build.build_system.as_deref())?;
+    let sanitizers = normalize_sanitizers(&req.build.sanitizers)?;
+    let mut refresh_clangd = false;
     if req.build_first {
-        let build_report = build_cmake_project(&req.build, ctx)?;
+        let build_report = match sys {
+            BuildSystem::CMake => build_cmake_project(&req.build, ctx)?,
+            BuildSystem::Meson => build_meson_project(&req.build, ctx)?,
+            BuildSystem::Make => build_make_project(&req.build, ctx)?,
+        };
+        refresh_clangd = build_report.refresh_clangd;
         if !build_report.ok {
             return Ok(build_report);
         }
     }
-    let ctest = require_tool("ctest")?;
-    let build_path = if Path::new(&req.build.build_dir).is_absolute() {
-        PathBuf::from(&req.build.build_dir)
-    } else {
-        req.build.workspace.join(&req.build.build_dir)
-    };
-    let mut args = vec![
-        "--test-dir".into(),
-        build_path.display().to_string(),
-        "--output-on-failure".into(),
-    ];
-    if let Some(f) = &req.filter {
-        args.push("-R".into());
-        args.push(f.clone());
-    }
-    let mut cmd = Command::new(&ctest);
-    cmd.args(&args).current_dir(&req.build.workspace);
-    let cap = run_cmd(&mut cmd, req.build.timeout, "ctest", None, ctx)?;
-    let stdout = clean_text(&cap.stdout);
-    let stderr = clean_text(&cap.stderr);
-    let tests = parse_ctest(&stdout);
 
-    Ok(finish_report(
-        ctx,
-        RunParts {
-            tool: "ctest".into(),
-            action: "ctest".into(),
-            command: full_command(&ctest, &args),
-            cwd: req.build.workspace.clone(),
-            cap,
-            stdout,
-            stderr,
-            diagnostics: Vec::new(),
-            tests,
-            output: None,
-            executables: Vec::new(),
-            compile_commands: None,
-            warnings: Vec::new(),
-            keep_program_output: false,
-            ok_override: None,
-        },
-    ))
+    match sys {
+        BuildSystem::CMake => {
+            let ctest = require_tool("ctest")?;
+            let build_path = effective_build_dir(&req.build, &sanitizers);
+            let mut args = vec![
+                "--test-dir".into(),
+                build_path.display().to_string(),
+                "--output-on-failure".into(),
+            ];
+            if let Some(f) = &req.filter {
+                args.push("-R".into());
+                args.push(f.clone());
+            }
+            let mut cmd = Command::new(&ctest);
+            cmd.args(&args).current_dir(&req.build.workspace);
+            let cap = run_cmd(&mut cmd, req.build.timeout, "ctest", None, &req.build.env, ctx)?;
+            let stdout = clean_text(&cap.stdout);
+            let stderr = clean_text(&cap.stderr);
+            let tests = parse_ctest(&stdout);
+
+            Ok(finish_report(
+                ctx,
+                RunParts {
+                    tool: "ctest".into(),
+                    action: "ctest".into(),
+                    command: full_command(&ctest, &args),
+                    cwd: req.build.workspace.clone(),
+                    cap,
+                    stdout,
+                    stderr,
+                    diagnostics: Vec::new(),
+                    tests,
+                    strace: None,
+                    output: None,
+                    executables: Vec::new(),
+                    compile_commands: None,
+                    warnings: Vec::new(),
+                    keep_program_output: false,
+                    ok_override: None,
+                    issue_override: None,
+                    refresh_clangd,
+                },
+            ))
+        }
+        BuildSystem::Meson => {
+            let meson = require_tool("meson")?;
+            let build_path = effective_build_dir(&req.build, &sanitizers);
+            let mut args = vec![
+                "test".into(),
+                "-C".into(),
+                build_path.display().to_string(),
+                "--print-errorlogs".into(),
+            ];
+            if let Some(f) = &req.filter {
+                args.push(f.clone());
+            }
+            let mut cmd = Command::new(&meson);
+            cmd.args(&args).current_dir(&req.build.workspace);
+            let cap = run_cmd(&mut cmd, req.build.timeout, "meson test", None, &req.build.env, ctx)?;
+            let stdout = clean_text(&cap.stdout);
+            let stderr = clean_text(&cap.stderr);
+            let tests = parse_meson_test(&format!("{stdout}\n{stderr}"));
+            Ok(finish_report(
+                ctx,
+                RunParts {
+                    tool: "meson".into(),
+                    action: "meson test".into(),
+                    command: full_command(&meson, &args),
+                    cwd: req.build.workspace.clone(),
+                    cap,
+                    stdout,
+                    stderr,
+                    diagnostics: Vec::new(),
+                    tests,
+                    strace: None,
+                    output: None,
+                    executables: Vec::new(),
+                    compile_commands: None,
+                    warnings: Vec::new(),
+                    keep_program_output: false,
+                    ok_override: None,
+                    issue_override: None,
+                    refresh_clangd,
+                },
+            ))
+        }
+        BuildSystem::Make => {
+            let make = require_tool("make")?;
+            let target = makefile_test_target(&req.build.workspace);
+            let mut args = vec![target.to_string()];
+            args.extend(req.build.extra_args.iter().cloned());
+            let mut cmd = Command::new(&make);
+            cmd.args(&args).current_dir(&req.build.workspace);
+            let cap = run_cmd(
+                &mut cmd,
+                req.build.timeout,
+                &format!("make {target}"),
+                None,
+                &req.build.env,
+                ctx,
+            )?;
+            let stdout = clean_text(&cap.stdout);
+            let stderr = clean_text(&cap.stderr);
+            let mut diagnostics = parse_clang_diagnostics(&format!("{stdout}\n{stderr}"));
+            absolutize_diagnostics(&mut diagnostics, &[req.build.workspace.as_path()]);
+            Ok(finish_report(
+                ctx,
+                RunParts {
+                    tool: "make".into(),
+                    action: format!("make {target}"),
+                    command: full_command(&make, &args),
+                    cwd: req.build.workspace.clone(),
+                    cap,
+                    stdout,
+                    stderr,
+                    diagnostics,
+                    tests: None,
+                    strace: None,
+                    output: None,
+                    executables: Vec::new(),
+                    compile_commands: None,
+                    warnings: Vec::new(),
+                    keep_program_output: true,
+                    ok_override: None,
+                    issue_override: None,
+                    refresh_clangd: false,
+                },
+            ))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1007,7 +1844,7 @@ fn find_compile_db_dir(workspace: &Path, explicit: Option<&str>) -> Option<PathB
             return Some(p);
         }
     }
-    for rel in ["", "build", "out/build"] {
+    for rel in ["", "build", "build-san", "builddir", "out/build"] {
         let p = if rel.is_empty() {
             workspace.to_path_buf()
         } else {
@@ -1056,7 +1893,8 @@ pub fn run_cc_lint_format(req: &CcLintFormatRequest, ctx: &CallContext) -> Resul
             args.extend(resolved_files.iter().map(|f| f.display().to_string()));
             let mut cmd = Command::new(&bin);
             cmd.args(&args).current_dir(&req.workspace);
-            let cap = run_cmd(&mut cmd, req.timeout, "clang-format", None, ctx)?;
+            let empty_env = BTreeMap::new();
+            let cap = run_cmd(&mut cmd, req.timeout, "clang-format", None, &empty_env, ctx)?;
             let stdout = clean_text(&cap.stdout);
             let stderr = clean_text(&cap.stderr);
             let mut diagnostics = parse_clang_diagnostics(&stderr);
@@ -1073,12 +1911,15 @@ pub fn run_cc_lint_format(req: &CcLintFormatRequest, ctx: &CallContext) -> Resul
                     stderr,
                     diagnostics,
                     tests: None,
+                    strace: None,
                     output: None,
                     executables: Vec::new(),
                     compile_commands: None,
                     warnings: Vec::new(),
                     keep_program_output: false,
                     ok_override: None,
+                    issue_override: None,
+                    refresh_clangd: false,
                 },
             ))
         }
@@ -1108,7 +1949,8 @@ pub fn run_cc_lint_format(req: &CcLintFormatRequest, ctx: &CallContext) -> Resul
             }
             let mut cmd = Command::new(&bin);
             cmd.args(&args).current_dir(&req.workspace);
-            let cap = run_cmd(&mut cmd, req.timeout, "clang-tidy", None, ctx)?;
+            let empty_env = BTreeMap::new();
+            let cap = run_cmd(&mut cmd, req.timeout, "clang-tidy", None, &empty_env, ctx)?;
             let stdout = clean_text(&cap.stdout);
             let stderr = clean_text(&cap.stderr);
             let mut diagnostics = parse_clang_diagnostics(&format!("{stdout}\n{stderr}"));
@@ -1125,12 +1967,15 @@ pub fn run_cc_lint_format(req: &CcLintFormatRequest, ctx: &CallContext) -> Resul
                     stderr,
                     diagnostics,
                     tests: None,
+                    strace: None,
                     output: None,
                     executables: Vec::new(),
                     compile_commands: None,
                     warnings: Vec::new(),
                     keep_program_output: false,
                     ok_override: None,
+                    issue_override: None,
+                    refresh_clangd: false,
                 },
             ))
         }
@@ -1148,6 +1993,9 @@ pub struct ProgramRequest {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub stdin: Option<String>,
+    pub env: BTreeMap<String, String>,
+    /// `"direct"` (default), `"valgrind"`, or `"strace"`.
+    pub runner: String,
     pub timeout: Duration,
 }
 
@@ -1184,45 +2032,201 @@ pub fn resolve_program(program: &Path, cwd: &Path) -> Result<PathBuf, String> {
 
 pub fn run_program(req: &ProgramRequest, ctx: &CallContext) -> Result<ToolchainRunReport, String> {
     let exe = resolve_program(&req.program, &req.cwd)?;
-    let mut cmd = Command::new(&exe);
-    cmd.args(&req.args).current_dir(&req.cwd);
     let label = exe
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("program")
         .to_string();
-    let cap = run_cmd(&mut cmd, req.timeout, &label, req.stdin.as_deref().map(str::as_bytes), ctx)?;
-    let stdout = clean_text(&cap.stdout);
-    let stderr = clean_text(&cap.stderr);
-    let mut warnings = Vec::new();
-    if stderr.contains("error while loading shared libraries:") {
-        warnings.push("missing shared library detected; inspect with `ldd` or check LD_LIBRARY_PATH/RPATH".into());
-    }
 
-    Ok(finish_report(
-        ctx,
-        RunParts {
-            tool: label.clone(),
-            action: format!("run `{label}`"),
-            command: full_command(&exe, &req.args),
-            cwd: req.cwd.clone(),
-            cap,
-            stdout,
-            stderr,
-            diagnostics: Vec::new(),
-            tests: None,
-            output: None,
-            executables: Vec::new(),
-            compile_commands: None,
-            warnings,
-            keep_program_output: true,
-            ok_override: None,
-        },
-    ))
+    match req.runner.as_str() {
+        "" | "direct" => {
+            let mut cmd = Command::new(&exe);
+            cmd.args(&req.args).current_dir(&req.cwd);
+            let cap = run_cmd(
+                &mut cmd,
+                req.timeout,
+                &label,
+                req.stdin.as_deref().map(str::as_bytes),
+                &req.env,
+                ctx,
+            )?;
+            let stdout = clean_text(&cap.stdout);
+            let stderr = clean_text(&cap.stderr);
+            let mut warnings = Vec::new();
+            if stderr.contains("error while loading shared libraries:") {
+                warnings.push("missing shared library detected; inspect with `ldd` or check LD_LIBRARY_PATH/RPATH".into());
+            }
+
+            Ok(finish_report(
+                ctx,
+                RunParts {
+                    tool: label.clone(),
+                    action: format!("run `{label}`"),
+                    command: full_command(&exe, &req.args),
+                    cwd: req.cwd.clone(),
+                    cap,
+                    stdout,
+                    stderr,
+                    diagnostics: Vec::new(),
+                    tests: None,
+                    strace: None,
+                    output: None,
+                    executables: Vec::new(),
+                    compile_commands: None,
+                    warnings,
+                    keep_program_output: true,
+                    ok_override: None,
+                    issue_override: None,
+                    refresh_clangd: false,
+                },
+            ))
+        }
+        "valgrind" => {
+            let valgrind = require_tool("valgrind")?;
+            let log_file = tempfile::NamedTempFile::new()
+                .map_err(|e| format!("failed to create valgrind log file: {e}"))?;
+            let log_path = log_file.path().to_path_buf();
+            let mut vg_args: Vec<String> = vec![
+                "--leak-check=full".into(),
+                "--show-leak-kinds=definite,indirect".into(),
+                "--track-origins=yes".into(),
+                "--error-exitcode=99".into(),
+                format!("--log-file={}", log_path.display()),
+                "--".into(),
+                exe.display().to_string(),
+            ];
+            vg_args.extend(req.args.iter().cloned());
+
+            let mut cmd = Command::new(&valgrind);
+            cmd.args(&vg_args).current_dir(&req.cwd);
+            let cap = run_cmd(
+                &mut cmd,
+                req.timeout,
+                &format!("valgrind {label}"),
+                req.stdin.as_deref().map(str::as_bytes),
+                &req.env,
+                ctx,
+            )?;
+            let stdout = clean_text(&cap.stdout);
+            let mut stderr = clean_text(&cap.stderr);
+            let raw_log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let vg = parse_valgrind(&raw_log);
+            let mut diagnostics = vg.diagnostics;
+            absolutize_diagnostics(&mut diagnostics, &[req.cwd.as_path()]);
+            let mut warnings = vg.leak_summary;
+            if stderr.contains("error while loading shared libraries:") {
+                warnings.push("missing shared library detected; inspect with `ldd` or check LD_LIBRARY_PATH/RPATH".into());
+            }
+            let has_vg_err = vg.error_count > 0 || !diagnostics.is_empty();
+            let issue_override = has_vg_err.then(|| {
+                format!(
+                    "Valgrind: {}",
+                    vg.summary.as_deref().unwrap_or("memory error(s) detected")
+                )
+            });
+            if ctx.verbose && !raw_log.trim().is_empty() {
+                if !stderr.is_empty() {
+                    stderr.push('\n');
+                }
+                stderr.push_str(&clean_text(&raw_log));
+            }
+            let ok_override = Some(cap.success() && !has_vg_err && cap.status.and_then(describe_crash_status).is_none());
+            Ok(finish_report(
+                ctx,
+                RunParts {
+                    tool: "valgrind".into(),
+                    action: format!("valgrind `{label}`"),
+                    command: full_command(&valgrind, &vg_args),
+                    cwd: req.cwd.clone(),
+                    cap,
+                    stdout,
+                    stderr,
+                    diagnostics,
+                    tests: None,
+                    strace: None,
+                    output: None,
+                    executables: Vec::new(),
+                    compile_commands: None,
+                    warnings,
+                    keep_program_output: true,
+                    ok_override,
+                    issue_override,
+                    refresh_clangd: false,
+                },
+            ))
+        }
+        "strace" => {
+            let strace = require_tool("strace")?;
+            let trace_file = tempfile::NamedTempFile::new()
+                .map_err(|e| format!("failed to create strace log file: {e}"))?;
+            let trace_path = trace_file.path().to_path_buf();
+            let mut st_args: Vec<String> = vec![
+                "-f".into(),
+                "-s".into(),
+                "120".into(),
+                "-o".into(),
+                trace_path.display().to_string(),
+                "--".into(),
+                exe.display().to_string(),
+            ];
+            st_args.extend(req.args.iter().cloned());
+
+            let mut cmd = Command::new(&strace);
+            cmd.args(&st_args).current_dir(&req.cwd);
+            let cap = run_cmd(
+                &mut cmd,
+                req.timeout,
+                &format!("strace {label}"),
+                req.stdin.as_deref().map(str::as_bytes),
+                &req.env,
+                ctx,
+            )?;
+            let stdout = clean_text(&cap.stdout);
+            let mut stderr = clean_text(&cap.stderr);
+            let raw_trace = std::fs::read_to_string(&trace_path).unwrap_or_default();
+            let st_report = parse_strace(&raw_trace);
+            if ctx.verbose && !raw_trace.trim().is_empty() {
+                if !stderr.is_empty() {
+                    stderr.push('\n');
+                }
+                stderr.push_str(&clean_text(&raw_trace));
+            }
+            let mut warnings = Vec::new();
+            if stderr.contains("error while loading shared libraries:") {
+                warnings.push("missing shared library detected; inspect with `ldd` or check LD_LIBRARY_PATH/RPATH".into());
+            }
+            Ok(finish_report(
+                ctx,
+                RunParts {
+                    tool: "strace".into(),
+                    action: format!("strace `{label}`"),
+                    command: full_command(&strace, &st_args),
+                    cwd: req.cwd.clone(),
+                    cap,
+                    stdout,
+                    stderr,
+                    diagnostics: Vec::new(),
+                    tests: None,
+                    strace: Some(st_report),
+                    output: None,
+                    executables: Vec::new(),
+                    compile_commands: None,
+                    warnings,
+                    keep_program_output: true,
+                    ok_override: None,
+                    issue_override: None,
+                    refresh_clangd: false,
+                },
+            ))
+        }
+        other => Err(format!(
+            "unsupported runner `{other}` (use `direct`, `valgrind`, or `strace`)"
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------
-// debug_run (LLDB batch mode with GDB fallback)
+// debug_run (LLDB / rust-lldb batch mode with GDB / rust-gdb fallback)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -1230,6 +2234,8 @@ pub struct DebugRequest {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub cwd: PathBuf,
+    pub stdin: Option<String>,
+    pub env: BTreeMap<String, String>,
     pub breakpoints: Vec<String>,
     pub commands: Vec<String>,
     pub debugger: Option<String>,
@@ -1249,6 +2255,8 @@ pub struct DebugReport {
     pub backtrace: Vec<Frame>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub variables: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_breakpoints: Vec<String>,
     #[serde(skip_serializing_if = "is_false")]
     pub timed_out: bool,
     #[serde(skip_serializing_if = "is_false")]
@@ -1277,8 +2285,22 @@ fn breakpoint_command(spec: &str) -> String {
     format!("breakpoint set --name {}", escape_lldb_arg(spec))
 }
 
-fn lldb_args(req: &DebugRequest, program: &Path) -> Vec<String> {
+fn lldb_args(req: &DebugRequest, program: &Path, stdin_file: Option<&Path>) -> Vec<String> {
     let mut args = vec!["--batch".into(), "--no-lldbinit".into()];
+    if let Some(path) = stdin_file {
+        args.push("-o".into());
+        args.push(format!(
+            "settings set target.input-path {}",
+            escape_lldb_arg(&path.display().to_string())
+        ));
+    }
+    for (k, v) in &req.env {
+        args.push("-o".into());
+        args.push(format!(
+            "settings set target.env-vars {}",
+            escape_lldb_arg(&format!("{k}={v}"))
+        ));
+    }
     for bp in &req.breakpoints {
         args.push("-o".into());
         args.push(breakpoint_command(bp));
@@ -1317,7 +2339,7 @@ fn lldb_args(req: &DebugRequest, program: &Path) -> Vec<String> {
     args
 }
 
-fn gdb_args(req: &DebugRequest, program: &Path) -> Vec<String> {
+fn gdb_args(req: &DebugRequest, program: &Path, stdin_file: Option<&Path>) -> Vec<String> {
     let mut args = vec![
         "--batch".into(),
         "-nx".into(),
@@ -1326,12 +2348,21 @@ fn gdb_args(req: &DebugRequest, program: &Path) -> Vec<String> {
         "-ex".into(),
         "set confirm off".into(),
     ];
+    for (k, v) in &req.env {
+        args.push("-ex".into());
+        args.push(format!("set environment {k}={v}"));
+    }
     for bp in &req.breakpoints {
         args.push("-ex".into());
         args.push(format!("break {}", bp.trim()));
     }
     args.push("-ex".into());
-    args.push("run".into());
+    if let Some(path) = stdin_file {
+        let escaped = path.display().to_string().replace('\'', "'\\''");
+        args.push(format!("run < '{escaped}'"));
+    } else {
+        args.push("run".into());
+    }
     args.push("-ex".into());
     args.push("bt".into());
     args.push("-ex".into());
@@ -1366,6 +2397,17 @@ fn debug_summary(
     if timed_out {
         return format!("debug_run timed out after {:.0}s.", timeout.as_secs_f64());
     }
+    let bp_warn = if o.unresolved_breakpoints.is_empty() {
+        String::new()
+    } else {
+        let joined = o
+            .unresolved_breakpoints
+            .iter()
+            .map(|s| s.trim_end_matches('.'))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" Warning: unresolved breakpoint(s): {joined}.")
+    };
     if let Some(reason) = &o.stop_reason {
         let top = o
             .backtrace
@@ -1378,10 +2420,10 @@ fn debug_summary(
                 format!(" in `{}`{loc}", f.function)
             })
             .unwrap_or_default();
-        return format!("stopped: {reason}{top}.");
+        return format!("stopped: {reason}{top}.{bp_warn}");
     }
     if let Some(code) = o.exit_status {
-        return format!("program exited with status {code}.");
+        return format!("program exited with status {code}.{bp_warn}");
     }
     if !ok {
         let detail = first_error_line(&[transcript])
@@ -1389,39 +2431,102 @@ fn debug_summary(
             .unwrap_or_else(|| ": debugger failed to launch target".into());
         return format!("debug_run failed{detail}");
     }
-    "debug session completed.".into()
+    format!("debug session completed.{bp_warn}")
 }
 
-fn resolve_debugger(requested: Option<&str>) -> Result<(PathBuf, bool), String> {
+/// Detect whether `exe` is likely a Rust binary so `rust-lldb` / `rust-gdb` pretty-printers are used.
+fn is_rust_binary(exe: &Path) -> bool {
+    let has_target_comp = exe.components().any(|c| c.as_os_str() == "target");
+    if has_target_comp && exe.ancestors().any(|a| a.join("Cargo.toml").is_file()) {
+        return true;
+    }
+    let Ok(mut f) = std::fs::File::open(exe) else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    let len = meta.len();
+    let tail_size = len.min(512 * 1024) as usize;
+    if tail_size == 0 {
+        return false;
+    }
+    if f.seek(SeekFrom::End(-(tail_size as i64))).is_err() {
+        return false;
+    }
+    let mut buf = vec![0u8; tail_size];
+    if f.read_exact(&mut buf).is_err() {
+        return false;
+    }
+    buf.windows(b"rust_eh_personality".len()).any(|w| w == b"rust_eh_personality")
+        || buf.windows(b"rustc/".len()).any(|w| w == b"rustc/")
+}
+
+fn resolve_debugger(requested: Option<&str>, exe: &Path) -> Result<(PathBuf, bool), String> {
     match requested.map(str::trim).filter(|s| !s.is_empty()) {
         Some("lldb") => Ok((require_tool("lldb")?, false)),
+        Some("rust-lldb") => Ok((require_tool("rust-lldb")?, false)),
         Some("gdb") => Ok((require_tool("gdb")?, true)),
-        Some(other) => Err(format!("unsupported debugger `{other}` (use `lldb` or `gdb`)")),
+        Some("rust-gdb") => Ok((require_tool("rust-gdb")?, true)),
+        Some(other) => Err(format!(
+            "unsupported debugger `{other}` (use `lldb`, `gdb`, `rust-lldb`, or `rust-gdb`)"
+        )),
         None => {
-            if let Some(lldb) = find_tool("lldb") {
-                Ok((lldb, false))
-            } else if let Some(gdb) = find_tool("gdb") {
-                Ok((gdb, true))
+            if is_rust_binary(exe) {
+                if let Some(rlldb) = find_tool("rust-lldb") {
+                    return Ok((rlldb, false));
+                }
+                if let Some(lldb) = find_tool("lldb") {
+                    return Ok((lldb, false));
+                }
+                if let Some(rgdb) = find_tool("rust-gdb") {
+                    return Ok((rgdb, true));
+                }
+                if let Some(gdb) = find_tool("gdb") {
+                    return Ok((gdb, true));
+                }
             } else {
-                Err("neither `lldb` nor `gdb` found on PATH".into())
+                if let Some(lldb) = find_tool("lldb") {
+                    return Ok((lldb, false));
+                }
+                if let Some(gdb) = find_tool("gdb") {
+                    return Ok((gdb, true));
+                }
             }
+            Err("neither `lldb` nor `gdb` found on PATH".into())
         }
     }
 }
 
 pub fn run_debug(req: &DebugRequest, ctx: &CallContext) -> Result<DebugReport, String> {
     let exe = resolve_program(&req.program, &req.cwd)?;
-    let (debugger, is_gdb) = resolve_debugger(req.debugger.as_deref())?;
+    let (debugger, is_gdb) = resolve_debugger(req.debugger.as_deref(), &exe)?;
+    let stdin_tmp = match &req.stdin {
+        Some(text) => {
+            let mut f = tempfile::NamedTempFile::new()
+                .map_err(|e| format!("failed to create stdin temp file for debugger: {e}"))?;
+            f.write_all(text.as_bytes())
+                .map_err(|e| format!("failed to write stdin temp file: {e}"))?;
+            f.flush().map_err(|e| format!("failed to flush stdin temp file: {e}"))?;
+            Some(f)
+        }
+        None => None,
+    };
+    let stdin_path = stdin_tmp.as_ref().map(|f| f.path());
     let args = if is_gdb {
-        gdb_args(req, &exe)
+        gdb_args(req, &exe, stdin_path)
     } else {
-        lldb_args(req, &exe)
+        lldb_args(req, &exe, stdin_path)
     };
 
     let mut cmd = Command::new(&debugger);
     cmd.args(&args).current_dir(&req.cwd);
-    let label = if is_gdb { "gdb" } else { "lldb" };
-    let cap = run_cmd(&mut cmd, req.timeout, label, None, ctx)?;
+    let label = debugger
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(if is_gdb { "gdb" } else { "lldb" });
+    let empty_env = BTreeMap::new();
+    let cap = run_cmd(&mut cmd, req.timeout, label, None, &empty_env, ctx)?;
     let transcript_full = clean_text(&format!("{}\n{}", cap.stdout, cap.stderr));
     let outcome = if is_gdb {
         parse_gdb(&transcript_full)
@@ -1450,6 +2555,7 @@ pub fn run_debug(req: &DebugRequest, ctx: &CallContext) -> Result<DebugReport, S
         exit_status: outcome.exit_status,
         backtrace: outcome.backtrace,
         variables: outcome.variables,
+        unresolved_breakpoints: outcome.unresolved_breakpoints,
         timed_out: cap.timed_out(),
         cancelled: cap.cancelled,
         elapsed_ms: cap.elapsed.as_millis() as u64,
@@ -1502,11 +2608,16 @@ mod tests {
                 files: vec![link_c],
                 output: None,
                 build_dir: "build".into(),
+                build_dir_explicit: false,
                 build_type: "Debug".into(),
                 target: None,
+                compiler: None,
+                sanitizers: Vec::new(),
+                build_system: None,
                 static_link: None,
                 reconfigure: false,
                 extra_args: Vec::new(),
+                env: BTreeMap::new(),
                 timeout: Duration::from_secs(30),
             },
             &ctx,
@@ -1531,11 +2642,16 @@ mod tests {
                 files: vec![a_c, b_c],
                 output: None,
                 build_dir: "build".into(),
+                build_dir_explicit: false,
                 build_type: "Debug".into(),
                 target: None,
+                compiler: None,
+                sanitizers: Vec::new(),
+                build_system: None,
                 static_link: None,
                 reconfigure: false,
                 extra_args: vec!["-c".into()],
+                env: BTreeMap::new(),
                 timeout: Duration::from_secs(30),
             },
             &ctx,
@@ -1563,11 +2679,16 @@ mod tests {
                 files: vec![src],
                 output: None,
                 build_dir: "build".into(),
+                build_dir_explicit: false,
                 build_type: "Debug".into(),
                 target: None,
+                compiler: None,
+                sanitizers: Vec::new(),
+                build_system: None,
                 static_link: None,
                 reconfigure: false,
                 extra_args: Vec::new(),
+                env: BTreeMap::new(),
                 timeout: Duration::from_secs(30),
             },
             &ctx,
@@ -1584,6 +2705,8 @@ mod tests {
                     program: bin.clone(),
                     args: Vec::new(),
                     cwd: tmp.path().to_path_buf(),
+                    stdin: None,
+                    env: BTreeMap::new(),
                     breakpoints: vec!["helper".into()],
                     commands: vec!["p x".into()],
                     debugger: Some(dbg_name.into()),
@@ -1609,6 +2732,8 @@ mod tests {
                     program: bad,
                     args: Vec::new(),
                     cwd: tmp.path().to_path_buf(),
+                    stdin: None,
+                    env: BTreeMap::new(),
                     breakpoints: Vec::new(),
                     commands: Vec::new(),
                     debugger: Some(dbg_name.into()),
@@ -1626,5 +2751,396 @@ mod tests {
         assert!(has_sanitizer_flag(&["-fsanitize=address".into()]));
         assert!(has_sanitizer_flag(&["-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined".into()]));
         assert!(!has_sanitizer_flag(&["-O2".into()]));
+    }
+
+    #[test]
+    fn normalize_sanitizers_handles_aliases_and_rejects_conflicts() {
+        assert_eq!(
+            normalize_sanitizers(&["asan".into(), "ubsan,address".into()]).unwrap(),
+            vec!["address".to_string(), "undefined".to_string()]
+        );
+        assert!(normalize_sanitizers(&["address".into(), "thread".into()]).is_err());
+        assert!(normalize_sanitizers(&["bogus".into()]).is_err());
+
+        // Rust binary detection prefers `rust-lldb` when installed.
+        let tmp = tempfile::tempdir().unwrap();
+        let target_bin = tmp.path().join("target/debug/my_rust_app");
+        std::fs::create_dir_all(target_bin.parent().unwrap()).unwrap();
+        std::fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        std::fs::write(&target_bin, b"fake").unwrap();
+        assert!(is_rust_binary(&target_bin));
+        if find_tool("rust-lldb").is_some() {
+            let (dbg, is_gdb) = resolve_debugger(None, &target_bin).unwrap();
+            assert!(!is_gdb && dbg.file_name().unwrap() == "rust-lldb", "{dbg:?}");
+        }
+    }
+
+    #[test]
+    fn run_program_env_valgrind_strace_and_debug_stdin_env_unresolved_bp() {
+        if find_tool("clang").is_none() && find_tool("gcc").is_none() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = CallContext::default();
+        let src = tmp.path().join("probe.c");
+        std::fs::write(
+            &src,
+            concat!(
+                "#include <stdio.h>\n",
+                "#include <stdlib.h>\n",
+                "int main(void) {\n",
+                "  char buf[64] = {0};\n",
+                "  const char *v = getenv(\"ANVIL_ENV_TEST\");\n",
+                "  if (fgets(buf, sizeof buf, stdin)) printf(\"IN=%s\", buf);\n",
+                "  printf(\"ENV=%s\\n\", v ? v : \"NONE\");\n",
+                "  FILE *f = fopen(\"/nonexistent_anvil_strace_probe_xyz\", \"r\");\n",
+                "  if (f) fclose(f);\n",
+                "  if (getenv(\"ANVIL_DO_LEAK\")) {\n",
+                "    int *p = (int *)malloc(16);\n",
+                "    p[0] = 7;\n",
+                "  }\n",
+                "  return 0;\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let build = run_cc_build(
+            &CcBuildRequest {
+                workspace: tmp.path().to_path_buf(),
+                files: vec![src],
+                output: None,
+                build_dir: "build".into(),
+                build_dir_explicit: false,
+                build_type: "Debug".into(),
+                target: None,
+                compiler: None,
+                sanitizers: Vec::new(),
+                build_system: None,
+                static_link: None,
+                reconfigure: false,
+                extra_args: Vec::new(),
+                env: BTreeMap::new(),
+                timeout: Duration::from_secs(30),
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert!(build.ok, "{build:?}");
+        let bin = build.output.unwrap();
+
+        // 1. Direct run with custom env + stdin.
+        let mut env = BTreeMap::new();
+        env.insert("ANVIL_ENV_TEST".into(), "from_anvil_42".into());
+        let direct = run_program(
+            &ProgramRequest {
+                program: bin.clone(),
+                args: Vec::new(),
+                cwd: tmp.path().to_path_buf(),
+                stdin: Some("stdin_ok\n".into()),
+                env: env.clone(),
+                runner: "direct".into(),
+                timeout: Duration::from_secs(15),
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert!(direct.ok, "{direct:?}");
+        assert!(direct.stdout.contains("IN=stdin_ok") && direct.stdout.contains("ENV=from_anvil_42"), "{direct:?}");
+
+        // 2. Strace runner extracts failed openat while keeping stdout clean.
+        if find_tool("strace").is_some() {
+            let st = run_program(
+                &ProgramRequest {
+                    program: bin.clone(),
+                    args: Vec::new(),
+                    cwd: tmp.path().to_path_buf(),
+                    stdin: None,
+                    env: env.clone(),
+                    runner: "strace".into(),
+                    timeout: Duration::from_secs(20),
+                },
+                &ctx,
+            )
+            .unwrap();
+            assert!(st.ok, "{st:?}");
+            let srep = st.strace.as_ref().expect("strace report");
+            assert!(srep.total_syscalls > 0);
+            assert!(
+                srep.failed_syscalls
+                    .iter()
+                    .any(|s| s.contains("/nonexistent_anvil_strace_probe_xyz")),
+                "{srep:?}"
+            );
+        }
+
+        // 3. Valgrind runner reports structured leak diagnostic and marks ok=false.
+        if find_tool("valgrind").is_some() {
+            let mut leak_env = env.clone();
+            leak_env.insert("ANVIL_DO_LEAK".into(), "1".into());
+            let vg = run_program(
+                &ProgramRequest {
+                    program: bin.clone(),
+                    args: Vec::new(),
+                    cwd: tmp.path().to_path_buf(),
+                    stdin: None,
+                    env: leak_env,
+                    runner: "valgrind".into(),
+                    timeout: Duration::from_secs(30),
+                },
+                &ctx,
+            )
+            .unwrap();
+            assert!(!vg.ok, "valgrind leak must fail ok: {vg:?}");
+            assert!(vg.crash.as_deref().unwrap_or("").starts_with("Valgrind:"), "{vg:?}");
+            assert!(vg.diagnostics.iter().any(|d| d.code.as_deref() == Some("valgrind")), "{vg:?}");
+        }
+
+        // 4. debug_run forwards stdin + env and surfaces unresolved_breakpoints.
+        for dbg_name in ["lldb", "gdb"] {
+            if find_tool(dbg_name).is_none() {
+                continue;
+            }
+            let verbose_ctx = CallContext { verbose: true, ..CallContext::default() };
+            let rep = run_debug(
+                &DebugRequest {
+                    program: bin.clone(),
+                    args: Vec::new(),
+                    cwd: tmp.path().to_path_buf(),
+                    stdin: Some("dbg_in\n".into()),
+                    env: env.clone(),
+                    breakpoints: vec!["nonexistent_anvil_bp_xyz".into()],
+                    commands: Vec::new(),
+                    debugger: Some(dbg_name.into()),
+                    timeout: Duration::from_secs(20),
+                },
+                &verbose_ctx,
+            )
+            .unwrap();
+            assert!(rep.ok, "{dbg_name}: {rep:?}");
+            assert!(!rep.unresolved_breakpoints.is_empty(), "{dbg_name} missed unresolved bp: {rep:?}");
+            assert!(rep.summary.contains("unresolved breakpoint"), "{dbg_name}: {}", rep.summary);
+            assert!(
+                rep.transcript.contains("IN=dbg_in") && rep.transcript.contains("ENV=from_anvil_42"),
+                "{dbg_name} did not forward stdin/env: {}",
+                rep.transcript
+            );
+        }
+    }
+
+    #[test]
+    fn cc_build_supports_sanitizers_nasm_and_makefile_projects() {
+        let ctx = CallContext::default();
+
+        // 1. Direct C build with first-class sanitizers catches heap OOB via ASan,
+        //    and explicit `compiler: "gcc"` compiles cleanly when gcc is installed.
+        if find_tool("clang").is_some() {
+            let tmp = tempfile::tempdir().unwrap();
+            let oob = tmp.path().join("oob.c");
+            std::fs::write(
+                &oob,
+                "#include <stdlib.h>\nint main(void){ volatile char *p = (volatile char*)malloc(4); p[10] = 1; return 0; }\n",
+            )
+            .unwrap();
+            let b = run_cc_build(
+                &CcBuildRequest {
+                    workspace: tmp.path().to_path_buf(),
+                    files: vec![oob],
+                    output: None,
+                    build_dir: "build".into(),
+                    build_dir_explicit: false,
+                    build_type: "Debug".into(),
+                    target: None,
+                    compiler: Some("clang".into()),
+                    sanitizers: vec!["address".into(), "undefined".into()],
+                    build_system: None,
+                    static_link: Some(true), // must be ignored with warning
+                    reconfigure: false,
+                    extra_args: Vec::new(),
+                    env: BTreeMap::new(),
+                    timeout: Duration::from_secs(30),
+                },
+                &ctx,
+            )
+            .unwrap();
+            assert!(b.ok, "{b:?}");
+            assert!(b.warnings.iter().any(|w| w.contains("static_link")), "{b:?}");
+            let run = run_program(
+                &ProgramRequest {
+                    program: b.output.unwrap(),
+                    args: Vec::new(),
+                    cwd: tmp.path().to_path_buf(),
+                    stdin: None,
+                    env: BTreeMap::new(),
+                    runner: "direct".into(),
+                    timeout: Duration::from_secs(15),
+                },
+                &ctx,
+            )
+            .unwrap();
+            assert!(!run.ok && run.crash.as_deref().unwrap_or("").contains("AddressSanitizer"), "{run:?}");
+        }
+        if find_tool("gcc").is_some() {
+            let tmp = tempfile::tempdir().unwrap();
+            let ok_c = tmp.path().join("ok.c");
+            std::fs::write(&ok_c, "int main(void) { return 0; }\n").unwrap();
+            let b = run_cc_build(
+                &CcBuildRequest {
+                    workspace: tmp.path().to_path_buf(),
+                    files: vec![ok_c],
+                    output: None,
+                    build_dir: "build".into(),
+                    build_dir_explicit: false,
+                    build_type: "Debug".into(),
+                    target: None,
+                    compiler: Some("gcc".into()),
+                    sanitizers: Vec::new(),
+                    build_system: None,
+                    static_link: None,
+                    reconfigure: false,
+                    extra_args: Vec::new(),
+                    env: BTreeMap::new(),
+                    timeout: Duration::from_secs(30),
+                },
+                &ctx,
+            )
+            .unwrap();
+            assert!(b.ok && b.tool == "gcc", "{b:?}");
+        }
+
+        // 2. Standalone NASM build + execute.
+        if std::env::consts::OS == "linux"
+            && std::env::consts::ARCH == "x86_64"
+            && find_tool("nasm").is_some()
+            && (find_tool("ld").is_some() || find_tool("ld.lld").is_some())
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let asm = tmp.path().join("hello.asm");
+            std::fs::write(
+                &asm,
+                "section .data\nmsg db \"nasm-mcp-ok\", 10\nlen equ $ - msg\nsection .text\nglobal _start\n_start:\n  mov rax, 1\n  mov rdi, 1\n  mov rsi, msg\n  mov rdx, len\n  syscall\n  mov rax, 60\n  xor rdi, rdi\n  syscall\n",
+            )
+            .unwrap();
+            let b = run_cc_build(
+                &CcBuildRequest {
+                    workspace: tmp.path().to_path_buf(),
+                    files: vec![asm],
+                    output: None,
+                    build_dir: "build".into(),
+                    build_dir_explicit: false,
+                    build_type: "Debug".into(),
+                    target: None,
+                    compiler: None,
+                    sanitizers: Vec::new(),
+                    build_system: None,
+                    static_link: None,
+                    reconfigure: false,
+                    extra_args: Vec::new(),
+                    env: BTreeMap::new(),
+                    timeout: Duration::from_secs(30),
+                },
+                &ctx,
+            )
+            .unwrap();
+            assert!(b.ok, "{b:?}");
+            let r = run_program(
+                &ProgramRequest {
+                    program: b.output.unwrap(),
+                    args: Vec::new(),
+                    cwd: tmp.path().to_path_buf(),
+                    stdin: None,
+                    env: BTreeMap::new(),
+                    runner: "direct".into(),
+                    timeout: Duration::from_secs(10),
+                },
+                &ctx,
+            )
+            .unwrap();
+            assert!(r.ok && r.stdout.trim() == "nasm-mcp-ok", "{r:?}");
+        }
+
+        // 3. Auto-detected Makefile project build + cc_test.
+        if find_tool("make").is_some() && (find_tool("clang").is_some() || find_tool("gcc").is_some()) {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(
+                tmp.path().join("main.c"),
+                "#include <stdio.h>\nint main(void){ puts(\"make-ok\"); return 0; }\n",
+            )
+            .unwrap();
+            std::fs::write(
+                tmp.path().join("Makefile"),
+                "all: app\napp: main.c\n\t$(CC) -g main.c -o app\ntest: app\n\t./app\n",
+            )
+            .unwrap();
+            let mk_req = CcBuildRequest {
+                workspace: tmp.path().to_path_buf(),
+                files: Vec::new(),
+                output: None,
+                build_dir: "build".into(),
+                build_dir_explicit: false,
+                build_type: "Debug".into(),
+                target: None,
+                compiler: Some("clang".into()),
+                sanitizers: Vec::new(),
+                build_system: None,
+                static_link: None,
+                reconfigure: false,
+                extra_args: Vec::new(),
+                env: BTreeMap::new(),
+                timeout: Duration::from_secs(30),
+            };
+            let b = run_cc_build(&mk_req, &ctx).unwrap();
+            assert!(b.ok && b.tool == "make", "{b:?}");
+            let t = run_cc_test(
+                &CcTestRequest {
+                    build: mk_req,
+                    build_first: false,
+                    filter: None,
+                },
+                &ctx,
+            )
+            .unwrap();
+            assert!(t.ok && t.stdout.contains("make-ok"), "{t:?}");
+        }
+
+        // 4. CMake with sanitizers auto-routes to `build-san/` and flags `refresh_clangd`.
+        if find_tool("cmake").is_some() && (find_tool("clang").is_some() || find_tool("gcc").is_some()) {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(
+                tmp.path().join("CMakeLists.txt"),
+                "cmake_minimum_required(VERSION 3.16)\nproject(sanapp LANGUAGES C)\nadd_executable(sanapp main.c)\n",
+            )
+            .unwrap();
+            std::fs::write(tmp.path().join("main.c"), "int main(void) { return 0; }\n").unwrap();
+            let b = run_cc_build(
+                &CcBuildRequest {
+                    workspace: tmp.path().to_path_buf(),
+                    files: Vec::new(),
+                    output: None,
+                    build_dir: "build".into(),
+                    build_dir_explicit: false,
+                    build_type: "Debug".into(),
+                    target: None,
+                    compiler: None,
+                    sanitizers: vec!["address".into()],
+                    build_system: None,
+                    static_link: None,
+                    reconfigure: false,
+                    extra_args: Vec::new(),
+                    env: BTreeMap::new(),
+                    timeout: Duration::from_secs(60),
+                },
+                &ctx,
+            )
+            .unwrap();
+            assert!(b.ok, "{b:?}");
+            assert!(b.refresh_clangd, "initial CMake configure should trigger clangd refresh");
+            assert!(
+                b.compile_commands
+                    .as_ref()
+                    .is_some_and(|p| p.display().to_string().contains("build-san")),
+                "{b:?}"
+            );
+        }
     }
 }

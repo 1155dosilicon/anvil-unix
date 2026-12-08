@@ -393,9 +393,9 @@ fn parse_clang_line(line: &str) -> Option<CompilerDiagnostic> {
     None
 }
 
-/// `ld.lld: error: undefined symbol: foo`, `/usr/bin/clang++: error: no such file or directory: 'x.cpp'`.
+/// `ld.lld: error: undefined symbol: foo`, `/usr/bin/clang++: error: no such file or directory: 'x.cpp'`, `nasm: fatal: ...`.
 fn parse_tool_line(line: &str) -> Option<CompilerDiagnostic> {
-    for level in ["error", "warning"] {
+    for level in ["fatal", "error", "warning"] {
         let marker = format!(": {level}: ");
         let Some((tool, msg)) = line.trim().split_once(&marker) else {
             continue;
@@ -421,7 +421,8 @@ fn parse_tool_line(line: &str) -> Option<CompilerDiagnostic> {
             continue;
         }
         let code = if is_linker_name(&lower) { "linker" } else { "driver" };
-        let mut d = CompilerDiagnostic::new(level, msg.trim());
+        let norm_level = if level == "fatal" { "error" } else { level };
+        let mut d = CompilerDiagnostic::new(norm_level, msg.trim());
         d.code = Some(code.to_string());
         return Some(d);
     }
@@ -1089,6 +1090,94 @@ pub fn parse_ctest(stdout: &str) -> Option<TestSummary> {
     saw_any.then_some(summary)
 }
 
+/// Parse `meson test --print-errorlogs` output into a structured [`TestSummary`].
+pub fn parse_meson_test(stdout: &str) -> Option<TestSummary> {
+    let lines: Vec<&str> = stdout.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let mut summary = TestSummary::default();
+    let mut saw_any = false;
+    let mut failed_names: Vec<(String, String)> = Vec::new();
+    let mut detail_blocks: Vec<(String, Vec<&str>)> = Vec::new();
+
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        i += 1;
+        let t = line.trim();
+        // Match `1/3 test_name   OK   0.01s` or `2/3 bad_test   FAIL   0.02s   exit status 1`.
+        if let Some((counter, rest)) = t.split_once(' ') {
+            if let Some((n, m)) = counter.split_once('/') {
+                if n.parse::<u32>().is_ok() && m.parse::<u32>().is_ok() {
+                    let tokens: Vec<&str> = rest.split_whitespace().collect();
+                    if let Some(status_idx) = tokens.iter().position(|tok| {
+                        matches!(
+                            *tok,
+                            "OK" | "EXPECTEDFAIL" | "FAIL" | "UNEXPECTEDPASS" | "TIMEOUT" | "SKIP" | "ERROR"
+                        )
+                    }) {
+                        saw_any = true;
+                        let name = tokens[..status_idx].join(" ");
+                        let status = tokens[status_idx];
+                        match status {
+                            "OK" | "EXPECTEDFAIL" => summary.passed += 1,
+                            "SKIP" => summary.ignored += 1,
+                            _ => {
+                                summary.failed += 1;
+                                let extra = tokens[status_idx..].join(" ");
+                                failed_names.push((name, extra));
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        // Detail blocks under `--print-errorlogs`: `▶ 2/3 bad_test ...`
+        if let Some(rest) = t.strip_prefix("▶ ").or_else(|| t.strip_prefix("> ")) {
+            let header = rest.trim();
+            let mut body = Vec::new();
+            while i < lines.len() {
+                let l = lines[i];
+                let lt = l.trim();
+                if lt.starts_with("▶ ")
+                    || lt.starts_with("Summary of Failures:")
+                    || lt.starts_with("Ok:")
+                    || lt.starts_with("Full log written to")
+                {
+                    break;
+                }
+                if !lt.is_empty() && !lt.chars().all(|c| c == '─' || c == '-') {
+                    body.push(l);
+                }
+                i += 1;
+            }
+            detail_blocks.push((header.to_string(), body));
+        }
+    }
+
+    if !saw_any {
+        return None;
+    }
+    for (name, status_line) in failed_names {
+        let mut msg = status_line;
+        if let Some(pos) = detail_blocks.iter().position(|(h, _)| h.contains(&name)) {
+            let (_, body) = detail_blocks.remove(pos);
+            let joined = body.join("\n");
+            if !joined.trim().is_empty() {
+                msg = format!("{msg}\n{}", joined.trim());
+            }
+        }
+        summary.failures.push(TestFailure {
+            name,
+            message: clip(&msg, MAX_FAILURE_MESSAGE),
+            file: None,
+            line: None,
+            col: None,
+            output: None,
+        });
+    }
+    Some(summary)
+}
+
 // ---------------------------------------------------------------------------
 // Sanitizers, rustfmt, LLDB and GDB output
 // ---------------------------------------------------------------------------
@@ -1237,6 +1326,8 @@ pub struct LldbOutcome {
     pub backtrace: Vec<Frame>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub variables: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_breakpoints: Vec<String>,
 }
 
 /// `frame #0: 0x00007ff7 crash.exe`deref(p=0x0) at crash.cpp:2:28`
@@ -1275,18 +1366,46 @@ fn parse_frame(line: &str) -> Option<Frame> {
     Some(frame)
 }
 
+fn extract_lldb_bp_spec(cmd: &str) -> String {
+    let rest = cmd.strip_prefix("(lldb) breakpoint set ").unwrap_or(cmd).trim();
+    if let Some(after) = rest.strip_prefix("--name ") {
+        return after.trim().trim_matches('"').to_string();
+    }
+    if let Some(after_file) = rest.strip_prefix("--file ") {
+        if let Some((f, l)) = after_file.split_once(" --line ") {
+            return format!("{}:{}", f.trim().trim_matches('"'), l.trim());
+        }
+    }
+    rest.to_string()
+}
+
 /// Extract stop reason, exit status, backtrace and frame variables from an `lldb -b` transcript.
 pub fn parse_lldb(transcript: &str) -> LldbOutcome {
     let mut out = LldbOutcome::default();
     let lines: Vec<&str> = transcript.lines().map(|l| l.trim_end_matches('\r')).collect();
     let mut frames: Vec<Frame> = Vec::new();
     let mut in_vars = false;
+    let mut last_bp_spec: Option<String> = None;
     for line in &lines {
         let t = line.trim();
         if t.starts_with("(lldb) ") {
+            if t.starts_with("(lldb) breakpoint set ") {
+                last_bp_spec = Some(extract_lldb_bp_spec(t));
+            } else {
+                last_bp_spec = None;
+            }
             in_vars = t == "(lldb) frame variable" || t.starts_with("(lldb) frame variable ");
             if in_vars {
                 out.variables.clear();
+            }
+            continue;
+        }
+        if t.contains("no locations (pending)") || t.contains("Unable to resolve breakpoint to any actual locations") {
+            let label = last_bp_spec
+                .clone()
+                .unwrap_or_else(|| t.to_string());
+            if !out.unresolved_breakpoints.contains(&label) {
+                out.unresolved_breakpoints.push(label);
             }
             continue;
         }
@@ -1419,9 +1538,20 @@ pub fn parse_gdb(transcript: &str) -> LldbOutcome {
             out.stop_reason = Some(format!("signal {rest}"));
             continue;
         }
-        if t.starts_with("Breakpoint ") && t.contains(", ") {
-            out.launched = true;
-            out.stop_reason = Some(t.to_string());
+        if let Some((bp_head, _)) = t.split_once(", ") {
+            if bp_head.starts_with("Breakpoint ") {
+                out.launched = true;
+                out.stop_reason = Some(bp_head.to_ascii_lowercase());
+                continue;
+            }
+        }
+        if (t.starts_with("Function \"") && t.ends_with("not defined."))
+            || t.starts_with("No source file named ")
+            || (t.starts_with("No line ") && t.contains(" in file "))
+        {
+            if !out.unresolved_breakpoints.contains(&t.to_string()) {
+                out.unresolved_breakpoints.push(t.to_string());
+            }
             continue;
         }
         if let Some(frame) = parse_gdb_frame(line) {
@@ -1433,6 +1563,204 @@ pub fn parse_gdb(transcript: &str) -> LldbOutcome {
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Valgrind & strace structured parsers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ValgrindOutcome {
+    pub error_count: u32,
+    pub summary: Option<String>,
+    pub leak_summary: Vec<String>,
+    pub diagnostics: Vec<CompilerDiagnostic>,
+}
+
+fn strip_valgrind_prefix(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("==")?;
+    let (pid, after) = rest.split_once("==")?;
+    if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(after.strip_prefix(' ').unwrap_or(after))
+}
+
+fn parse_valgrind_frame_loc(frame_line: &str) -> Option<(String, u32)> {
+    let trimmed = frame_line.trim();
+    if !trimmed.starts_with("at 0x") && !trimmed.starts_with("by 0x") {
+        return None;
+    }
+    let open = trimmed.rfind('(')?;
+    let close = trimmed.rfind(')')?;
+    if close <= open + 1 {
+        return None;
+    }
+    let inner = &trimmed[open + 1..close];
+    if inner.starts_with("in ") || inner.contains("vg_replace_") || inner.contains("vg_preload_") {
+        return None;
+    }
+    let (file, line_str) = inner.rsplit_once(':')?;
+    let line_no: u32 = line_str.trim().parse().ok()?;
+    if file.is_empty() {
+        return None;
+    }
+    Some((file.trim().to_string(), line_no))
+}
+
+/// Parse Valgrind Memcheck log output into structured diagnostics, error count and leak summary.
+pub fn parse_valgrind(log: &str) -> ValgrindOutcome {
+    let mut out = ValgrindOutcome::default();
+    let stripped: Vec<&str> = log
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter_map(strip_valgrind_prefix)
+        .collect();
+
+    let mut i = 0;
+    while i < stripped.len() {
+        let line = stripped[i];
+        i += 1;
+        let t = line.trim();
+        if t.is_empty()
+            || t.starts_with("Memcheck,")
+            || t.starts_with("Copyright ")
+            || t.starts_with("Using Valgrind")
+            || t.starts_with("Command:")
+            || t.starts_with("Parent PID:")
+            || t.starts_with("For lists of detected")
+            || t.starts_with("Rerun with ")
+            || t.starts_with("More than ")
+            || t.starts_with("All heap blocks were freed")
+        {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("ERROR SUMMARY: ") {
+            out.summary = Some(rest.to_string());
+            if let Some(n) = rest.split_whitespace().next().and_then(|s| s.parse::<u32>().ok()) {
+                out.error_count = n;
+            }
+            continue;
+        }
+        if t == "HEAP SUMMARY:" {
+            while i < stripped.len() && stripped[i].starts_with(' ') && !stripped[i].trim().is_empty() {
+                i += 1;
+            }
+            continue;
+        }
+        if t == "LEAK SUMMARY:" {
+            while i < stripped.len() && stripped[i].starts_with(' ') && !stripped[i].trim().is_empty() {
+                let lt = stripped[i].trim();
+                if !lt.starts_with("suppressed:") && !lt.contains(": 0 bytes in 0 blocks") {
+                    out.leak_summary.push(lt.to_string());
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Individual finding block starts at column 0 after `==PID== `.
+        if !line.starts_with(' ') {
+            let mut diag = CompilerDiagnostic::new("error", t);
+            diag.code = Some("valgrind".into());
+            while i < stripped.len() {
+                let next = stripped[i];
+                let nt = next.trim();
+                if nt.is_empty() || !next.starts_with(' ') {
+                    break;
+                }
+                if diag.file.is_none() {
+                    if let Some((f, l)) = parse_valgrind_frame_loc(nt) {
+                        diag.file = Some(f);
+                        diag.line = Some(l);
+                    }
+                }
+                diag.push_note(nt.to_string());
+                i += 1;
+            }
+            if !diag.notes.is_empty() || t.starts_with("Process terminating") {
+                push_diagnostic(&mut out.diagnostics, diag);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct StraceReport {
+    pub total_syscalls: usize,
+    pub failed_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub signals: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed_syscalls: Vec<String>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub loader_probes_omitted: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+const MAX_STRACE_FAILURES: usize = 40;
+
+fn strip_strace_pid(line: &str) -> &str {
+    let t = line.trim_start();
+    if let Some(pos) = t.find(|c: char| !c.is_ascii_digit()) {
+        if pos > 0 && t[pos..].starts_with(' ') {
+            return t[pos..].trim_start();
+        }
+    }
+    t
+}
+
+fn is_loader_noise_syscall(call: &str) -> bool {
+    call.contains("/etc/ld.so.preload")
+        || call.contains("/etc/ld.so.nohwcap")
+        || call.contains("glibc-hwcaps/")
+        || (call.starts_with("openat(") && call.contains("/tls/") && call.contains("= -1 ENOENT"))
+}
+
+/// Parse `strace -f` log output into syscall counts, crash/notable signals, and failed syscalls.
+pub fn parse_strace(log: &str) -> StraceReport {
+    let mut rep = StraceReport::default();
+    for raw in log.lines().map(|l| l.trim_end_matches('\r')) {
+        let body = strip_strace_pid(raw).trim();
+        if body.is_empty() || body.starts_with("+++ ") {
+            continue;
+        }
+        if body.starts_with("--- ") && body.ends_with(" ---") {
+            let inner = body.trim_start_matches("--- ").trim_end_matches(" ---").trim();
+            let sig_name = inner.split_whitespace().next().unwrap_or("");
+            if !matches!(sig_name, "SIGCHLD" | "SIGWINCH" | "SIGCONT") {
+                let clipped = clip(inner, 180);
+                if rep.signals.len() < 16 && !rep.signals.contains(&clipped) {
+                    rep.signals.push(clipped);
+                }
+            }
+            continue;
+        }
+        if body.contains('(') && body.contains(" = ") {
+            rep.total_syscalls += 1;
+            if let Some((_, rhs)) = body.rsplit_once(" = ") {
+                let rhs = rhs.trim();
+                if rhs.starts_with("-1 ") {
+                    if is_loader_noise_syscall(body) {
+                        rep.loader_probes_omitted += 1;
+                        continue;
+                    }
+                    rep.failed_count += 1;
+                    if rep.failed_syscalls.len() < MAX_STRACE_FAILURES {
+                        rep.failed_syscalls.push(clip(body, 220));
+                    } else {
+                        rep.truncated = true;
+                    }
+                }
+            }
+        }
+    }
+    rep
 }
 
 #[cfg(test)]
@@ -1852,5 +2180,86 @@ mod tests {
         );
         assert_eq!((d[1].file.as_deref(), d[1].line), (Some("/work/src/lib.rs"), Some(3)));
         assert!(parse_rustfmt_check("").is_empty());
+    }
+
+    #[test]
+    fn parses_valgrind_strace_meson_nasm_and_unresolved_breakpoints() {
+        let vg = concat!(
+            "==4243== Memcheck, a memory error detector\n",
+            "==4243== Invalid write of size 4\n",
+            "==4243==    at 0x4001191: main (/work/t.c:3)\n",
+            "==4243==  Address 0x4a5e050 is 0 bytes after a block of size 16 alloc'd\n",
+            "==4243==    at 0x48487C4: malloc (vg_replace_malloc.c:446)\n",
+            "==4243==    by 0x4001188: main (/work/t.c:2)\n",
+            "==4243== \n",
+            "==4243== 16 bytes in 1 blocks are definitely lost in loss record 1 of 1\n",
+            "==4243==    at 0x48487C4: malloc (vg_replace_malloc.c:446)\n",
+            "==4243==    by 0x4001188: main (/work/t.c:2)\n",
+            "==4243== \n",
+            "==4243== LEAK SUMMARY:\n",
+            "==4243==    definitely lost: 16 bytes in 1 blocks\n",
+            "==4243==    indirectly lost: 0 bytes in 0 blocks\n",
+            "==4243== ERROR SUMMARY: 2 errors from 2 contexts (suppressed: 0 from 0)\n",
+        );
+        let parsed_vg = parse_valgrind(vg);
+        assert_eq!(parsed_vg.error_count, 2);
+        assert_eq!(parsed_vg.diagnostics.len(), 2, "{parsed_vg:?}");
+        assert_eq!(parsed_vg.diagnostics[0].file.as_deref(), Some("/work/t.c"));
+        assert_eq!(parsed_vg.diagnostics[0].line, Some(3));
+        // Second diagnostic skips vg_replace_malloc.c and points directly to user frame /work/t.c:2.
+        assert_eq!(parsed_vg.diagnostics[1].file.as_deref(), Some("/work/t.c"));
+        assert_eq!(parsed_vg.diagnostics[1].line, Some(2));
+        assert_eq!(parsed_vg.leak_summary, vec!["definitely lost: 16 bytes in 1 blocks"]);
+
+        let st = concat!(
+            "100  execve(\"./app\", [\"./app\"], 0x0) = 0\n",
+            "100  access(\"/etc/ld.so.preload\", R_OK) = -1 ENOENT (No such file)\n",
+            "100  openat(AT_FDCWD, \"/usr/lib/glibc-hwcaps/x86-64-v3/libc.so.6\", O_RDONLY) = -1 ENOENT (No such file)\n",
+            "100  openat(AT_FDCWD, \"/etc/myapp.conf\", O_RDONLY) = -1 ENOENT (No such file)\n",
+            "100  --- SIGCHLD {si_signo=SIGCHLD} ---\n",
+            "100  --- SIGSEGV {si_signo=SIGSEGV, si_addr=NULL} ---\n",
+            "100  +++ killed by SIGSEGV +++\n",
+        );
+        let parsed_st = parse_strace(st);
+        assert_eq!(parsed_st.total_syscalls, 4);
+        assert_eq!(parsed_st.loader_probes_omitted, 2);
+        assert_eq!(parsed_st.failed_count, 1);
+        assert!(parsed_st.failed_syscalls[0].contains("/etc/myapp.conf"));
+        assert_eq!(parsed_st.signals.len(), 1);
+        assert!(parsed_st.signals[0].starts_with("SIGSEGV"));
+
+        let meson = concat!(
+            "1/3 unit_ok      OK              0.01s\n",
+            "2/3 unit_bad     FAIL            0.02s   exit status 1\n",
+            "3/3 unit_skip    SKIP            0.00s\n",
+            "▶ 2/3 unit_bad\n",
+            "assertion failed: 1 == 2\n",
+            "Summary of Failures:\n",
+        );
+        let mt = parse_meson_test(meson).unwrap();
+        assert_eq!((mt.passed, mt.failed, mt.ignored), (1, 1, 1));
+        assert_eq!(mt.failures[0].name, "unit_bad");
+        assert!(mt.failures[0].message.contains("assertion failed: 1 == 2"));
+
+        let nasm = "prog.asm:4: error: parser: instruction expected\nnasm: fatal: unable to open input file `x.asm'\n";
+        let ndiags = parse_clang_diagnostics(nasm);
+        assert_eq!(ndiags.len(), 2, "{ndiags:?}");
+        assert_eq!((ndiags[0].file.as_deref(), ndiags[0].line), (Some("prog.asm"), Some(4)));
+        assert_eq!(ndiags[1].level, "error");
+
+        let lldb_bp = concat!(
+            "(lldb) breakpoint set --name ghost_fn\n",
+            "Breakpoint 1: no locations (pending).\n",
+            "WARNING:  Unable to resolve breakpoint to any actual locations.\n",
+            "(lldb) run\n",
+            "Process 1 launched: './app'\n",
+            "Process 1 exited with status = 0\n",
+        );
+        let lo = parse_lldb(lldb_bp);
+        assert_eq!(lo.unresolved_breakpoints, vec!["ghost_fn".to_string()]);
+
+        let gdb_bp = "Function \"ghost_fn\" not defined.\n[Inferior 1 (process 2) exited normally]\n";
+        let go = parse_gdb(gdb_bp);
+        assert_eq!(go.unresolved_breakpoints, vec!["Function \"ghost_fn\" not defined.".to_string()]);
     }
 }
