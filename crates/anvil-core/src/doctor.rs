@@ -1,5 +1,6 @@
 //! System toolchain health checks and compile/run smoke tests for Unix/Linux.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -7,7 +8,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::process::run_with_timeout;
+use crate::process::{run_with_timeout, Captured};
 use crate::tools::{find_tool, tool_env_vars};
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -23,6 +24,9 @@ pub struct ToolCheck {
     pub path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// Populated when the executable exists on disk (e.g. a rustup proxy) but failed its version probe.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -54,71 +58,142 @@ pub struct SystemDoctorReport {
     pub smoke_tests: Vec<SmokeCheck>,
 }
 
-const TRACKED_TOOLS: &[(&str, &str, bool, &[&str])] = &[
-    ("clang", "c/c++", true, &["--version"]),
-    ("clang++", "c/c++", true, &["--version"]),
-    ("clangd", "lsp", true, &["--version"]),
-    ("clang-format", "c/c++", false, &["--version"]),
-    ("clang-tidy", "c/c++", false, &["--version"]),
-    ("gcc", "c/c++", false, &["--version"]),
-    ("g++", "c/c++", false, &["--version"]),
-    ("cmake", "build", true, &["--version"]),
-    ("ctest", "build", false, &["--version"]),
-    ("ninja", "build", true, &["--version"]),
-    ("make", "build", false, &["--version"]),
-    ("pkg-config", "build", false, &["--version"]),
-    ("as", "asm", false, &["--version"]),
-    ("nasm", "asm", false, &["--version"]),
-    ("ld.lld", "linker", false, &["--version"]),
-    ("mold", "linker", false, &["--version"]),
-    ("rustc", "rust", true, &["--version"]),
-    ("cargo", "rust", true, &["--version"]),
-    ("rust-analyzer", "lsp", true, &["--version"]),
-    ("rustfmt", "rust", false, &["--version"]),
-    ("clippy-driver", "rust", false, &["--version"]),
-    ("lldb", "debug", false, &["--version"]),
-    ("gdb", "debug", false, &["--version"]),
-    ("valgrind", "debug", false, &["--version"]),
-    ("strace", "debug", false, &["--version"]),
+/// Tracked system tools: `(name, category, version_args)`.
+///
+/// Requirements are evaluated dynamically so Rust-only, C/C++-only, and GCC/Make
+/// Linux/Unix setups all report `ok: true` as long as at least one working compiler
+/// toolchain is installed and no installed toolchain is half-broken.
+const TRACKED_TOOLS: &[(&str, &str, &[&str])] = &[
+    ("clang", "c/c++", &["--version"]),
+    ("clang++", "c/c++", &["--version"]),
+    ("clangd", "lsp", &["--version"]),
+    ("clang-format", "c/c++", &["--version"]),
+    ("clang-tidy", "c/c++", &["--version"]),
+    ("gcc", "c/c++", &["--version"]),
+    ("g++", "c/c++", &["--version"]),
+    ("cmake", "build", &["--version"]),
+    ("ctest", "build", &["--version"]),
+    ("ninja", "build", &["--version"]),
+    ("make", "build", &["--version"]),
+    ("pkg-config", "build", &["--version"]),
+    ("as", "asm", &["--version"]),
+    ("nasm", "asm", &["--version"]),
+    ("ld.lld", "linker", &["--version"]),
+    ("mold", "linker", &["--version"]),
+    ("rustc", "rust", &["--version"]),
+    ("cargo", "rust", &["--version"]),
+    ("rust-analyzer", "lsp", &["--version"]),
+    ("rustfmt", "rust", &["--version"]),
+    ("clippy-driver", "rust", &["--version"]),
+    ("lldb", "debug", &["--version"]),
+    ("gdb", "debug", &["--version"]),
+    ("valgrind", "debug", &["--version"]),
+    ("strace", "debug", &["--version"]),
 ];
 
-fn probe_version(path: &Path, args: &[&str]) -> Option<String> {
+/// Pick the most informative version line from `--version` output.
+///
+/// Tools like `clang-tidy --version` emit `"LLVM (http://llvm.org/):"` on line 1
+/// and the actual `"LLVM version 21.1.8"` on line 2.
+fn extract_version_line(stdout: &str, stderr: &str) -> Option<String> {
+    let lines: Vec<&str> = stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let first = *lines.first()?;
+    if first.starts_with("LLVM (") && first.ends_with(':') {
+        if let Some(second) = lines.get(1) {
+            return Some((*second).to_string());
+        }
+    }
+    Some(first.to_string())
+}
+
+enum ProbeResult {
+    Ok(Option<String>),
+    Failed(String),
+}
+
+fn probe_version(path: &Path, args: &[&str]) -> ProbeResult {
     let mut cmd = Command::new(path);
     cmd.args(args);
     for (k, v) in tool_env_vars() {
         cmd.env(k, v);
     }
-    let cap = run_with_timeout(&mut cmd, VERSION_TIMEOUT).ok()?;
-    cap.first_line()
+    let cap: Captured = match run_with_timeout(&mut cmd, VERSION_TIMEOUT) {
+        Ok(c) => c,
+        Err(e) => return ProbeResult::Failed(format!("failed to execute: {e}")),
+    };
+    if !cap.success() {
+        let detail = cap
+            .first_line()
+            .unwrap_or_else(|| cap.describe_failure());
+        return ProbeResult::Failed(detail);
+    }
+    ProbeResult::Ok(extract_version_line(&cap.stdout, &cap.stderr))
+}
+
+fn evaluate_requirements(tools: &mut [ToolCheck]) -> (Vec<String>, Vec<String>) {
+    let has = |name: &str, tools: &[ToolCheck]| tools.iter().any(|t| t.name == name && t.found);
+
+    let has_c = has("clang", tools) || has("gcc", tools);
+    let has_cxx = has("clang++", tools) || has("g++", tools);
+    let has_rustc = has("rustc", tools);
+    let has_cargo = has("cargo", tools);
+
+    let mut missing_required = Vec::new();
+    let mut missing_optional = Vec::new();
+
+    // Mark tools required dynamically based on which ecosystems are present.
+    let need_any_compiler = !has_c && !has_cxx && !has_rustc && !has_cargo;
+    for t in tools.iter_mut() {
+        t.required = match t.name.as_str() {
+            "rustc" => has_cargo && !has_rustc,
+            "cargo" => has_rustc && !has_cargo,
+            _ => false,
+        };
+        if !t.found {
+            if t.required {
+                missing_required.push(t.name.clone());
+            } else {
+                missing_optional.push(t.name.clone());
+            }
+        }
+    }
+    if need_any_compiler {
+        missing_required.push("compiler (clang/gcc or rustc+cargo)".into());
+    }
+
+    (missing_required, missing_optional)
 }
 
 /// Inspect installed system tools and optionally run compile+execute smoke tests.
 pub fn run_system_doctor(smoke_test: bool) -> SystemDoctorReport {
     let mut tools = Vec::with_capacity(TRACKED_TOOLS.len());
-    let mut missing_required = Vec::new();
-    let mut missing_optional = Vec::new();
 
-    for &(name, category, required, ver_args) in TRACKED_TOOLS {
+    for &(name, category, ver_args) in TRACKED_TOOLS {
         let path = find_tool(name);
-        let version = path.as_deref().and_then(|p| probe_version(p, ver_args));
-        let found = path.is_some();
-        if !found {
-            if required {
-                missing_required.push(name.to_string());
-            } else {
-                missing_optional.push(name.to_string());
-            }
-        }
+        let (found, version, error) = match path.as_deref() {
+            Some(p) => match probe_version(p, ver_args) {
+                ProbeResult::Ok(v) => (true, v, None),
+                ProbeResult::Failed(err) => (false, None, Some(err)),
+            },
+            None => (false, None, None),
+        };
         tools.push(ToolCheck {
             name: name.to_string(),
             category,
-            required,
+            required: false,
             found,
             path,
             version,
+            error,
         });
     }
 
+    let (missing_required, missing_optional) = evaluate_requirements(&mut tools);
     let smoke_tests = if smoke_test { run_smoke_tests() } else { Vec::new() };
     let smoke_ok = smoke_tests.iter().all(|s| s.status != SmokeStatus::Failed);
     let ok = missing_required.is_empty() && smoke_ok;
@@ -152,7 +227,11 @@ fn run_smoke_tests() -> Vec<SmokeCheck> {
     ]
 }
 
-fn exec_checked(program: &Path, args: &[&str], cwd: &Path) -> Result<String, String> {
+fn exec_checked<I, S>(program: &Path, args: I, cwd: &Path) -> Result<String, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(cwd);
     for (k, v) in tool_env_vars() {
@@ -163,6 +242,10 @@ fn exec_checked(program: &Path, args: &[&str], cwd: &Path) -> Result<String, Str
         return Err(cap.describe_failure());
     }
     Ok(cap.stdout.trim().to_string())
+}
+
+fn write_smoke(path: &Path, content: &str) -> Result<(), String> {
+    fs::write(path, content).map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
 fn smoke_c(dir: &Path) -> SmokeCheck {
@@ -177,18 +260,30 @@ fn smoke_c(dir: &Path) -> SmokeCheck {
     };
     let src = dir.join("smoke.c");
     let bin = dir.join("smoke_c");
-    let _ = fs::write(&src, "#include <stdio.h>\nint main(void){puts(\"anvil-c-ok\");return 0;}\n");
-    let res = exec_checked(
-        &cc,
-        &["-std=c17", "-Wall", "-Wextra", src.to_str().unwrap(), "-o", bin.to_str().unwrap()],
-        dir,
+    let res = write_smoke(
+        &src,
+        "#include <stdio.h>\nint main(void){puts(\"anvil-c-ok\");return 0;}\n",
     )
-    .and_then(|_| exec_checked(&bin, &[], dir));
+    .and_then(|_| {
+        exec_checked(
+            &cc,
+            [
+                OsStr::new("-std=c17"),
+                OsStr::new("-Wall"),
+                OsStr::new("-Wextra"),
+                src.as_os_str(),
+                OsStr::new("-o"),
+                bin.as_os_str(),
+            ],
+            dir,
+        )
+    })
+    .and_then(|_| exec_checked(&bin, std::iter::empty::<&OsStr>(), dir));
     match res {
         Ok(out) if out == "anvil-c-ok" => SmokeCheck {
             name: "c".into(),
             status: SmokeStatus::Passed,
-            detail: format!("compiled and ran with {}", cc.file_name().unwrap().to_string_lossy()),
+            detail: format!("compiled and ran with {}", cc.file_name().unwrap_or_default().to_string_lossy()),
             elapsed_ms: started.elapsed().as_millis() as u64,
         },
         Ok(out) => SmokeCheck {
@@ -218,21 +313,30 @@ fn smoke_cpp(dir: &Path) -> SmokeCheck {
     };
     let src = dir.join("smoke.cpp");
     let bin = dir.join("smoke_cpp");
-    let _ = fs::write(
+    let res = write_smoke(
         &src,
         "#include <iostream>\n#include <vector>\nint main(){std::vector<int> v{1,2,3};std::cout<<\"anvil-cpp-\"<<v.size()<<'\\n';}\n",
-    );
-    let res = exec_checked(
-        &cxx,
-        &["-std=c++20", "-Wall", "-Wextra", src.to_str().unwrap(), "-o", bin.to_str().unwrap()],
-        dir,
     )
-    .and_then(|_| exec_checked(&bin, &[], dir));
+    .and_then(|_| {
+        exec_checked(
+            &cxx,
+            [
+                OsStr::new("-std=c++20"),
+                OsStr::new("-Wall"),
+                OsStr::new("-Wextra"),
+                src.as_os_str(),
+                OsStr::new("-o"),
+                bin.as_os_str(),
+            ],
+            dir,
+        )
+    })
+    .and_then(|_| exec_checked(&bin, std::iter::empty::<&OsStr>(), dir));
     match res {
         Ok(out) if out == "anvil-cpp-3" => SmokeCheck {
             name: "cpp".into(),
             status: SmokeStatus::Passed,
-            detail: format!("compiled and ran with {}", cxx.file_name().unwrap().to_string_lossy()),
+            detail: format!("compiled and ran with {}", cxx.file_name().unwrap_or_default().to_string_lossy()),
             elapsed_ms: started.elapsed().as_millis() as u64,
         },
         Ok(out) => SmokeCheck {
@@ -262,9 +366,9 @@ fn smoke_rust(dir: &Path) -> SmokeCheck {
     };
     let src = dir.join("smoke.rs");
     let bin = dir.join("smoke_rs");
-    let _ = fs::write(&src, "fn main(){println!(\"anvil-rust-ok\");}\n");
-    let res = exec_checked(&rustc, &[src.to_str().unwrap(), "-o", bin.to_str().unwrap()], dir)
-        .and_then(|_| exec_checked(&bin, &[], dir));
+    let res = write_smoke(&src, "fn main(){println!(\"anvil-rust-ok\");}\n")
+        .and_then(|_| exec_checked(&rustc, [src.as_os_str(), OsStr::new("-o"), bin.as_os_str()], dir))
+        .and_then(|_| exec_checked(&bin, std::iter::empty::<&OsStr>(), dir));
     match res {
         Ok(out) if out == "anvil-rust-ok" => SmokeCheck {
             name: "rust".into(),
@@ -306,29 +410,31 @@ fn smoke_rust_c_interop(dir: &Path) -> SmokeCheck {
     let lib = dir.join("libadd.a");
     let rs_src = dir.join("interop.rs");
     let bin = dir.join("smoke_interop");
-    let _ = fs::write(&c_src, "int anvil_add(int a, int b) { return a + b; }\n");
-    let _ = fs::write(
-        &rs_src,
-        "extern \"C\" { fn anvil_add(a: i32, b: i32) -> i32; }\nfn main() { println!(\"{}\", unsafe { anvil_add(20, 22) }); }\n",
-    );
-    let res = exec_checked(&cc, &["-c", c_src.to_str().unwrap(), "-o", obj.to_str().unwrap()], dir)
-        .and_then(|_| exec_checked(&ar, &["rcs", lib.to_str().unwrap(), obj.to_str().unwrap()], dir))
+    let res = write_smoke(&c_src, "int anvil_add(int a, int b) { return a + b; }\n")
+        .and_then(|_| {
+            write_smoke(
+                &rs_src,
+                "extern \"C\" { fn anvil_add(a: i32, b: i32) -> i32; }\nfn main() { println!(\"{}\", unsafe { anvil_add(20, 22) }); }\n",
+            )
+        })
+        .and_then(|_| exec_checked(&cc, [OsStr::new("-c"), c_src.as_os_str(), OsStr::new("-o"), obj.as_os_str()], dir))
+        .and_then(|_| exec_checked(&ar, [OsStr::new("rcs"), lib.as_os_str(), obj.as_os_str()], dir))
         .and_then(|_| {
             exec_checked(
                 &rustc,
-                &[
-                    rs_src.to_str().unwrap(),
-                    "-L",
-                    dir.to_str().unwrap(),
-                    "-l",
-                    "static=add",
-                    "-o",
-                    bin.to_str().unwrap(),
+                [
+                    rs_src.as_os_str(),
+                    OsStr::new("-L"),
+                    dir.as_os_str(),
+                    OsStr::new("-l"),
+                    OsStr::new("static=add"),
+                    OsStr::new("-o"),
+                    bin.as_os_str(),
                 ],
                 dir,
             )
         })
-        .and_then(|_| exec_checked(&bin, &[], dir));
+        .and_then(|_| exec_checked(&bin, std::iter::empty::<&OsStr>(), dir));
     match res {
         Ok(out) if out == "42" => SmokeCheck {
             name: "rust_c_interop".into(),
@@ -372,22 +478,31 @@ fn smoke_asm_nasm(dir: &Path) -> SmokeCheck {
     let asm = dir.join("smoke.asm");
     let obj = dir.join("smoke_asm.o");
     let bin = dir.join("smoke_asm");
-    let _ = fs::write(
+    let res = write_smoke(
         &asm,
         "section .data\nmsg db \"anvil-asm-ok\", 10\nlen equ $ - msg\nsection .text\nglobal _start\n_start:\n  mov rax, 1\n  mov rdi, 1\n  mov rsi, msg\n  mov rdx, len\n  syscall\n  mov rax, 60\n  xor rdi, rdi\n  syscall\n",
-    );
-    let res = exec_checked(
-        &nasm,
-        &["-f", "elf64", asm.to_str().unwrap(), "-o", obj.to_str().unwrap()],
-        dir,
     )
-    .and_then(|_| exec_checked(&ld, &[obj.to_str().unwrap(), "-o", bin.to_str().unwrap()], dir))
-    .and_then(|_| exec_checked(&bin, &[], dir));
+    .and_then(|_| {
+        exec_checked(
+            &nasm,
+            [
+                OsStr::new("-f"),
+                OsStr::new("elf64"),
+                asm.as_os_str(),
+                OsStr::new("-o"),
+                obj.as_os_str(),
+            ],
+            dir,
+        )
+    })
+    .and_then(|_| exec_checked(&ld, [obj.as_os_str(), OsStr::new("-o"), bin.as_os_str()], dir))
+    .and_then(|_| exec_checked(&bin, std::iter::empty::<&OsStr>(), dir));
+    let ld_name = ld.file_name().unwrap_or_default().to_string_lossy();
     match res {
         Ok(out) if out == "anvil-asm-ok" => SmokeCheck {
             name: "asm_nasm".into(),
             status: SmokeStatus::Passed,
-            detail: "assembled ELF64 with nasm and linked with ld".into(),
+            detail: format!("assembled ELF64 with nasm and linked with {ld_name}"),
             elapsed_ms: started.elapsed().as_millis() as u64,
         },
         Ok(out) => SmokeCheck {
@@ -402,5 +517,69 @@ fn smoke_asm_nasm(dir: &Path) -> SmokeCheck {
             detail: e,
             elapsed_ms: started.elapsed().as_millis() as u64,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mk_check(name: &str, found: bool) -> ToolCheck {
+        ToolCheck {
+            name: name.into(),
+            category: "test",
+            required: false,
+            found,
+            path: None,
+            version: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn broken_proxy_fails_version_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proxy = tmp.path().join("rust-analyzer");
+        fs::write(&proxy, "#!/bin/sh\necho \"error: 'rust-analyzer' is not installed\" >&2\nexit 1\n").unwrap();
+        fs::set_permissions(&proxy, fs::Permissions::from_mode(0o755)).unwrap();
+        match probe_version(&proxy, &["--version"]) {
+            ProbeResult::Failed(msg) => assert!(msg.contains("not installed"), "{msg}"),
+            ProbeResult::Ok(v) => panic!("broken proxy must not succeed: {v:?}"),
+        }
+    }
+
+    #[test]
+    fn extracts_second_line_for_clang_tidy_version() {
+        let out = "LLVM (http://llvm.org/):\n  LLVM version 21.1.8\n  Optimized build.\n";
+        assert_eq!(extract_version_line(out, "").as_deref(), Some("LLVM version 21.1.8"));
+        assert_eq!(
+            extract_version_line("clang version 21.1.8\nTarget: x86_64\n", "").as_deref(),
+            Some("clang version 21.1.8")
+        );
+    }
+
+    #[test]
+    fn dynamic_requirements_support_gcc_only_or_rust_only_setups() {
+        // GCC-only setup (no clang, no rust) is healthy.
+        let mut gcc_only = vec![mk_check("gcc", true), mk_check("g++", true), mk_check("clang", false)];
+        let (req, opt) = evaluate_requirements(&mut gcc_only);
+        assert!(req.is_empty(), "gcc-only should be ok: {req:?}");
+        assert!(opt.contains(&"clang".to_string()));
+
+        // Rust-only setup (rustc + cargo) is healthy.
+        let mut rust_only = vec![mk_check("rustc", true), mk_check("cargo", true), mk_check("clang", false)];
+        let (req, _) = evaluate_requirements(&mut rust_only);
+        assert!(req.is_empty(), "rust-only should be ok: {req:?}");
+
+        // Half-broken Rust setup (rustc without cargo) flags cargo as missing_required.
+        let mut half_rust = vec![mk_check("rustc", true), mk_check("cargo", false)];
+        let (req, _) = evaluate_requirements(&mut half_rust);
+        assert_eq!(req, vec!["cargo".to_string()]);
+
+        // Zero compilers at all fails doctor.
+        let mut empty = vec![mk_check("clang", false), mk_check("gcc", false), mk_check("rustc", false)];
+        let (req, _) = evaluate_requirements(&mut empty);
+        assert!(!req.is_empty());
     }
 }

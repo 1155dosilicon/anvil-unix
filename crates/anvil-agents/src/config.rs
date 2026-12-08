@@ -37,7 +37,7 @@ impl ConfigFormat {
 /// The MCP server entry anvil registers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct McpEntry {
-    /// Absolute path of `ANVIL_HOME/bin/anvil(.exe)`.
+    /// Absolute path of the `anvil-unix` executable.
     pub command: String,
     pub args: Vec<String>,
     /// Environment variables injected into the MCP server process (e.g. `ANVIL_HOME`).
@@ -238,10 +238,10 @@ pub fn toml_upsert(path: &Path, text: Option<&str>, entry: &McpEntry) -> Result<
             if existing.get("command").and_then(Item::as_str) != Some(entry.command.as_str()) {
                 existing.insert("command", toml_edit::value(entry.command.as_str()));
             }
-            let current: Option<Vec<&str>> = existing
-                .get("args")
-                .and_then(Item::as_array)
-                .map(|a| a.iter().filter_map(|v| v.as_str()).collect());
+            let current: Option<Vec<&str>> = existing.get("args").and_then(Item::as_array).and_then(|a| {
+                let strs: Vec<&str> = a.iter().filter_map(|v| v.as_str()).collect();
+                (strs.len() == a.len()).then_some(strs)
+            });
             if current != Some(entry.args.iter().map(String::as_str).collect()) {
                 existing.insert("args", toml_edit::value(args));
             }
@@ -349,7 +349,7 @@ pub fn generic_snippet(format: ConfigFormat, entry: &McpEntry) -> String {
 mod tests {
     use super::*;
 
-    const EXE: &str = r"C:\Users\Eve\AppData\Local\anvil\bin\anvil.exe";
+    const EXE: &str = "/home/user/.local/bin/anvil-unix";
 
     fn p() -> &'static Path {
         Path::new("config")
@@ -509,22 +509,33 @@ model = "mini"
     }
 
     #[test]
-    fn windows_paths_round_trip_in_toml() {
-        let entry = McpEntry::new(EXE).with_env("ANVIL_HOME", r"C:\Users\Eve\AppData\Local\anvil");
+    fn special_chars_and_env_round_trip_in_toml_and_json() {
+        let entry = McpEntry::new(EXE).with_env("ANVIL_HOME", "/home/user/my data/anvil-unix");
         let text = generic_snippet(ConfigFormat::Toml, &entry);
         assert_eq!(toml_inspect(p(), &text).unwrap().as_deref(), Some(EXE));
         let doc: DocumentMut = text.parse().unwrap();
         assert_eq!(
             doc["mcp_servers"]["anvil"]["env"]["ANVIL_HOME"].as_str(),
-            Some(r"C:\Users\Eve\AppData\Local\anvil")
+            Some("/home/user/my data/anvil-unix")
         );
         let json = generic_snippet(ConfigFormat::Json, &entry);
         assert_eq!(json_inspect(p(), &json).unwrap().as_deref(), Some(EXE));
         let v: Value = serde_json::from_str(&json).unwrap();
         assert_eq!(
             v["mcpServers"]["anvil"]["env"]["ANVIL_HOME"],
-            r"C:\Users\Eve\AppData\Local\anvil"
+            "/home/user/my data/anvil-unix"
         );
+    }
+
+    #[test]
+    fn toml_replaces_corrupt_mixed_args_array() {
+        let text = "[mcp_servers.anvil]\ncommand = \"/a/anvil-unix\"\nargs = [\"mcp\", 123]\n";
+        let entry = McpEntry::new("/a/anvil-unix");
+        let fixed = toml_upsert(p(), Some(text), &entry).unwrap().unwrap();
+        let doc: DocumentMut = fixed.parse().unwrap();
+        let arr = doc["mcp_servers"]["anvil"]["args"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr.get(0).unwrap().as_str(), Some("mcp"));
     }
 
     #[test]

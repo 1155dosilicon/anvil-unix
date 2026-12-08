@@ -37,7 +37,7 @@ fn read_message_with_limit<R: BufRead>(reader: &mut R, limit: usize) -> Result<O
             if content_length.is_none() {
                 return Ok(None);
             }
-            return Err(LspError::Disconnected);
+            return Err(LspError::Disconnected { detail: None });
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
@@ -58,12 +58,12 @@ fn read_message_with_limit<R: BufRead>(reader: &mut R, limit: usize) -> Result<O
         }
     }
 
-    let len = content_length.ok_or(LspError::Disconnected)?;
+    let len = content_length.ok_or(LspError::Disconnected { detail: None })?;
     if len > limit {
         // Skip the body so the framing stays intact.
         let skipped = std::io::copy(&mut reader.by_ref().take(len as u64), &mut std::io::sink())?;
         if skipped < len as u64 {
-            return Err(LspError::Disconnected);
+            return Err(LspError::Disconnected { detail: None });
         }
         return Err(LspError::Oversized(len));
     }
@@ -111,7 +111,7 @@ mod tests {
         );
         assert!(matches!(
             read_message(&mut Cursor::new(b"Content-Length: 999999999999\r\n\r\n{}".to_vec())),
-            Err(LspError::Disconnected)
+            Err(LspError::Disconnected { .. })
         ));
 
         let mut buf = b"Content-Length: 5\r\n\r\n{oops".to_vec();

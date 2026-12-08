@@ -29,8 +29,11 @@ pub enum LspError {
     #[error("LSP server returned error {code} for '{method}': {message}")]
     Rpc { method: String, code: i64, message: String },
 
-    #[error("LSP server exited unexpectedly")]
-    Disconnected,
+    #[error("LSP server exited unexpectedly{}", detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default())]
+    Disconnected { detail: Option<String> },
+
+    #[error("LSP request cancelled")]
+    Cancelled,
 
     #[error("LSP message of {0} bytes exceeds the {limit} MiB limit (skipped)", limit = crate::protocol::MAX_MESSAGE_BYTES >> 20)]
     Oversized(usize),

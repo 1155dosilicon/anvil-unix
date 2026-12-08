@@ -393,7 +393,7 @@ fn parse_clang_line(line: &str) -> Option<CompilerDiagnostic> {
     None
 }
 
-/// `ld.lld: error: undefined symbol: foo`, `clang++: error: no such file or directory: 'x.cpp'`.
+/// `ld.lld: error: undefined symbol: foo`, `/usr/bin/clang++: error: no such file or directory: 'x.cpp'`.
 fn parse_tool_line(line: &str) -> Option<CompilerDiagnostic> {
     for level in ["error", "warning"] {
         let marker = format!(": {level}: ");
@@ -403,21 +403,169 @@ fn parse_tool_line(line: &str) -> Option<CompilerDiagnostic> {
         let simple = !tool.is_empty()
             && tool
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
-            && tool.chars().any(|c| c.is_ascii_alphabetic());
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/'))
+            && !tool.ends_with('/');
         if !simple {
             continue;
         }
-        let lower = tool.to_ascii_lowercase();
-        let code = if lower.contains("ld") && !lower.starts_with("clang") || lower == "lld-link" {
-            "linker"
-        } else {
-            "driver"
-        };
+        let base = tool.rsplit('/').next().unwrap_or(tool);
+        if base.is_empty() || !base.chars().any(|c| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        // Avoid matching source filenames that somehow slipped past `parse_clang_line`.
+        let lower = base.to_ascii_lowercase();
+        if matches!(
+            lower.rsplit_once('.').map(|(_, ext)| ext),
+            Some("c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hxx" | "hh" | "rs" | "s" | "asm")
+        ) {
+            continue;
+        }
+        let code = if is_linker_name(&lower) { "linker" } else { "driver" };
         let mut d = CompilerDiagnostic::new(level, msg.trim());
         d.code = Some(code.to_string());
         return Some(d);
     }
+    None
+}
+
+fn is_linker_name(lower_basename: &str) -> bool {
+    !lower_basename.starts_with("clang")
+        && (lower_basename == "ld"
+            || lower_basename.starts_with("ld.")
+            || lower_basename.ends_with("-ld")
+            || lower_basename.contains("lld")
+            || lower_basename == "mold")
+}
+
+fn is_ld_prefix(prefix: &str) -> bool {
+    let p = prefix.trim();
+    if p.is_empty() || p.contains(' ') {
+        return false;
+    }
+    let base = p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase();
+    is_linker_name(&base)
+}
+
+/// Extract optional `(file, line)` from a GNU `ld` location prefix like
+/// `/path/main.c:5:(.text+0x15)` or `main.c:(.text+0x15)` or `(.text+0x15)`.
+fn parse_gnu_ld_loc(loc: &str) -> (Option<String>, Option<u32>, Option<String>) {
+    let loc = loc.trim().trim_end_matches(':');
+    // Strip trailing `:(section+0x...)` or `(section+0x...)`.
+    let before_sec = if let Some(idx) = loc.rfind(":(") {
+        &loc[..idx]
+    } else if loc.starts_with('(') && loc.ends_with(')') {
+        ""
+    } else {
+        loc
+    };
+    let before_sec = before_sec.trim();
+    if before_sec.is_empty() {
+        return (None, None, None);
+    }
+    if let Some((f, l)) = before_sec.rsplit_once(':') {
+        if let Ok(line_no) = l.trim().parse::<u32>() {
+            let f = f.trim();
+            if !f.is_empty() && !f.ends_with(".o") && !f.contains('(') {
+                return (Some(f.to_string()), Some(line_no), None);
+            }
+        }
+    }
+    if before_sec.ends_with(".o") || before_sec.contains(".a(") || before_sec.contains('(') {
+        return (None, None, Some(format!("in {before_sec}")));
+    }
+    (Some(before_sec.to_string()), None, None)
+}
+
+enum GnuLdLine {
+    Context(String),
+    Note(String),
+    Diag(CompilerDiagnostic),
+}
+
+/// Parse GNU `ld` (and `x86_64-*-ld`) lines which do not use `: error: `.
+fn parse_gnu_ld_line(line: &str) -> Option<GnuLdLine> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Check `undefined reference` / `multiple definition` BEFORE `first defined here`
+    // because GNU ld often emits `multiple definition of 'x'; b.o: first defined here` on one line.
+    for needle in [": undefined reference to ", ": multiple definition of "] {
+        if let Some((lhs, rhs)) = trimmed.split_once(needle) {
+            let msg_head = needle.trim_start_matches(": ");
+            let message = format!("{msg_head}{}", rhs.trim());
+            let mut loc_part = lhs.trim();
+            let mut extra_note = None;
+            if let Some((prefix, rest)) = loc_part.split_once(": ") {
+                if is_ld_prefix(prefix) {
+                    loc_part = rest.trim();
+                    if let Some((ctx, after)) = loc_part.split_once(": in function ") {
+                        if let Some((fn_part, tail)) = after.split_once("': ") {
+                            extra_note = Some(format!("{ctx}: in function {fn_part}'"));
+                            loc_part = tail.trim();
+                        }
+                    }
+                }
+            }
+            let (file, line_no, loc_note) = parse_gnu_ld_loc(loc_part);
+            let mut d = CompilerDiagnostic::new("error", message);
+            d.code = Some("linker".into());
+            d.file = file;
+            d.line = line_no;
+            if let Some(n) = extra_note {
+                d.push_note(n);
+            }
+            if let Some(n) = loc_note {
+                d.push_note(n);
+            }
+            return Some(GnuLdLine::Diag(d));
+        }
+    }
+
+    // `foo.c:12: first defined here`
+    if let Some((loc, _)) = trimmed.split_once(": first defined here") {
+        let loc = loc.trim();
+        let note = if loc.is_empty() {
+            "first defined here".to_string()
+        } else {
+            format!("first defined here ({loc})")
+        };
+        return Some(GnuLdLine::Note(note));
+    }
+
+    // Lines prefixed directly with `/usr/bin/ld: ...`
+    if let Some((prefix, rest)) = trimmed.split_once(": ") {
+        if is_ld_prefix(prefix) {
+            let rest = rest.trim();
+            if rest.contains(": in function ") && rest.ends_with(':') {
+                return Some(GnuLdLine::Context(rest.trim_end_matches(':').to_string()));
+            }
+            let lower = rest.to_ascii_lowercase();
+            if lower.contains(": warning:") || lower.starts_with("warning:") {
+                let msg = rest.strip_prefix("warning:").unwrap_or(rest).trim();
+                let mut d = CompilerDiagnostic::new("warning", msg);
+                d.code = Some("linker".into());
+                return Some(GnuLdLine::Diag(d));
+            }
+            let is_ld_err = lower.starts_with("cannot find ")
+                || lower.starts_with("cannot open ")
+                || lower.starts_with("error adding symbols")
+                || lower.starts_with("final link failed")
+                || lower.starts_with("unrecognised ")
+                || lower.starts_with("unrecognized ")
+                || lower.starts_with("dso missing")
+                || lower.contains("relocation ")
+                || lower.contains("undefined reference to ")
+                || lower.contains("multiple definition of ");
+            if is_ld_err {
+                let mut d = CompilerDiagnostic::new("error", rest);
+                d.code = Some("linker".into());
+                return Some(GnuLdLine::Diag(d));
+            }
+        }
+    }
+
     None
 }
 
@@ -487,12 +635,13 @@ fn native_linker_note(note: &str) -> String {
     }
 }
 
-/// Parse Clang, clang-tidy, lld, the Clang driver and CMake messages. Notes and
-/// fix-its are attached to the diagnostic they belong to; duplicates (the same
+/// Parse Clang, GCC, clang-tidy, GNU ld, lld, mold, compiler drivers and CMake messages.
+/// Notes and fix-its are attached to the diagnostic they belong to; duplicates (the same
 /// header warning in several translation units) are dropped.
 pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
     let mut out: Vec<CompilerDiagnostic> = Vec::new();
     let mut last: Option<usize> = None;
+    let mut ld_context: Option<String> = None;
     let lines: Vec<&str> = raw.lines().map(|l| l.trim_end_matches('\r')).collect();
     let mut i = 0;
     while i < lines.len() {
@@ -507,6 +656,7 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
             continue;
         }
         if let Some((level, file, line_no)) = parse_cmake_header(line) {
+            ld_context = None;
             // The message is the following indented block (until a non-indented line).
             let inline = line.split_once("):").map(|(_, m)| m.trim()).unwrap_or("");
             let inline = if inline.is_empty() {
@@ -539,6 +689,7 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
             continue;
         }
         if let Some(d) = parse_clang_line(line) {
+            ld_context = None;
             if d.level == "note" {
                 if let Some(idx) = last {
                     let loc = match (&d.file, d.line) {
@@ -557,10 +708,38 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
             continue;
         }
         if let Some(d) = parse_tool_line(line) {
+            ld_context = None;
             last = push_diagnostic(&mut out, d);
             continue;
         }
-        // `>>> referenced by main.o:(main)` continues an lld error.
+        if let Some(ld_item) = parse_gnu_ld_line(line) {
+            match ld_item {
+                GnuLdLine::Context(ctx) => {
+                    ld_context = Some(ctx);
+                }
+                GnuLdLine::Note(note) => {
+                    if let Some(idx) = last {
+                        if out[idx].code.as_deref() == Some("linker") {
+                            out[idx].push_note(note);
+                        }
+                    }
+                }
+                GnuLdLine::Diag(mut d) => {
+                    let attach_ctx = d.message.starts_with("undefined reference")
+                        || d.message.starts_with("multiple definition");
+                    if attach_ctx {
+                        if let Some(ctx) = &ld_context {
+                            d.push_note(ctx.clone());
+                        }
+                    } else {
+                        ld_context = None;
+                    }
+                    last = push_diagnostic(&mut out, d);
+                }
+            }
+            continue;
+        }
+        // `>>> referenced by main.o:(main)` continues an lld / mold error.
         if let Some(rest) = line.trim_start().strip_prefix(">>> ") {
             if let Some(idx) = last {
                 if out[idx].code.as_deref() == Some("linker") {
@@ -569,9 +748,14 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
             }
         }
     }
-    // "linker command failed with exit code 1" only repeats the real linker errors.
+    // Generic driver wrappers ("linker command failed", "ld returned 1 exit status")
+    // only repeat the real linker errors once we already parsed them.
     if out.iter().any(|d| d.code.as_deref() == Some("linker")) {
-        out.retain(|d| !(d.code.as_deref() == Some("driver") && d.message.starts_with("linker command failed")));
+        out.retain(|d| {
+            !(d.code.as_deref() == Some("driver")
+                && (d.message.starts_with("linker command failed")
+                    || d.message.starts_with("ld returned ")))
+        });
     }
     for d in &mut out {
         if d.code.as_deref() == Some("linker") {
@@ -588,91 +772,70 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
     out
 }
 
-/// Detect Windows-specific linker failure causes (MSVC static CRT, MSVC C++ name mangling,
-/// UCRT/msvcrt mismatch, kernel stack probe, locked `.exe`/`.dll`) and return actionable hints.
+/// Detect common Linux/Unix linker failure causes and return actionable hints.
 pub fn linker_error_hints(text: &str) -> Vec<String> {
     let mut hints = Vec::new();
     let lower = text.to_ascii_lowercase();
 
-    // 1. MSVC C++ name mangling (`?foo@@YAHH@Z` or `__imp_?foo@@...`) in an undefined symbol.
-    let has_msvc_mangling = text.split_whitespace().any(|tok| {
-        let clean = tok.trim_matches(|c: char| matches!(c, '\'' | '"' | ',' | ';' | '(' | ')' | '`'));
-        let sym = clean.strip_prefix("__imp_").unwrap_or(clean);
-        sym.starts_with('?') && sym.contains("@@")
-    });
-    if has_msvc_mangling {
+    // 1. Missing `-l<lib>` shared/static library.
+    if lower.contains("cannot find -l") || lower.contains("unable to find library -l") {
         hints.push(
-            "hint: MSVC C++ name mangling detected (?...@@...): MSVC and Clang/llvm-mingw use incompatible C++ ABIs (MSVC vs Itanium); expose an `extern \"C\"` boundary in a DLL or recompile the C++ library with Anvil's clang++".into(),
+            "hint: library not found: install the system `-dev`/`-devel` package, pass `-L<dir>`, or inspect flags with `pkg-config --libs <lib>`".into(),
         );
     }
 
-    // 2. MSVC static library CRT / `/GS` security cookie / MSVC EH symbols.
-    let msvc_static_markers = [
-        "__security_cookie",
-        "__gshandlercheck",
-        "__cxxframehandler3",
-        "__cxxframehandler4",
-        "_cxxthrowexception",
-        "libcmt",
-        "oldnames",
-        "msvcprt",
-    ];
-    if msvc_static_markers.iter().any(|m| lower.contains(m)) {
-        hints.push(
-            "hint: MSVC static CRT/runtime symbol detected: MSVC static .lib files (/MD, /MT, /GS) are not link-compatible with llvm-mingw; use a DLL (+ `gendef`/`llvm-lib` to generate an import lib) or rebuild the static library with `/GS- /Zl` and without `/GL`".into(),
-        );
+    // 2. Common POSIX standard library flags omitted (`-lm`, `-pthread`, `-ldl`).
+    let math_syms = ["`sin'", "`cos'", "`tan'", "`sqrt'", "`pow'", "`log'", "`exp'", "`floor'", "`ceil'", "`fabs'", " sin", " cos", " sqrt", " pow"];
+    if (lower.contains("undefined reference") || lower.contains("undefined symbol"))
+        && math_syms.iter().any(|s| lower.contains(s))
+    {
+        hints.push("hint: math functions require linking libm (`-lm`) on Linux/Unix".into());
+    }
+    if (lower.contains("undefined reference") || lower.contains("undefined symbol"))
+        && (lower.contains("pthread_") || lower.contains("sem_init") || lower.contains("sem_wait"))
+    {
+        hints.push("hint: POSIX threads require `-pthread`".into());
+    }
+    if (lower.contains("undefined reference") || lower.contains("undefined symbol"))
+        && (lower.contains("dlopen") || lower.contains("dlsym") || lower.contains("dlclose"))
+    {
+        hints.push("hint: dynamic loader functions may require `-ldl`".into());
     }
 
-    // 3. `link-self-contained=yes` on gnullvm (`_gnu_exception_handler`).
-    if lower.contains("_gnu_exception_handler") {
+    // 3. Static linking conflict with dynamic runtime / sanitizers (`_DYNAMIC`) or PIE/PIC mismatch.
+    if lower.contains("_dynamic") && (lower.contains("undefined reference") || lower.contains("undefined symbol")) {
         hints.push(
-            "hint: CRT startup mismatch (`_gnu_exception_handler`): do not pass `-C link-self-contained=yes` on `x86_64-pc-windows-gnullvm` (use it only on legacy `x86_64-pc-windows-gnu`)".into(),
+            "hint: `_DYNAMIC` is undefined in `-static` builds: sanitizers (ASan/UBSan) and shared runtimes require dynamic linking (remove `-static` / `static_link: true`)".into(),
         );
     }
-
-    // 4. UCRT vs msvcrt.dll mismatch (`windows-gnu` + Clang UCRT objects).
-    let crt_mismatch_markers = [
-        "__acrt_iob_func",
-        "__iob_func",
-        "__imp__stat64i32",
-        "__imp__fstat64i32",
-        "__imp__dupenv_s",
-    ];
-    if crt_mismatch_markers.iter().any(|m| lower.contains(m)) {
-        hints.push(
-            "hint: C runtime mismatch between msvcrt.dll and UCRT: Anvil's Clang and default Rust (`x86_64-pc-windows-gnullvm`) target UCRT, while legacy `x86_64-pc-windows-gnu` links msvcrt.dll; build both halves for UCRT".into(),
-        );
+    if lower.contains("recompile with -fpic") || lower.contains("cannot be used when making a pie") {
+        hints.push("hint: object was built without position-independent code: compile with `-fPIC` or link with `-no-pie`".into());
     }
 
-    // 5. Kernel-mode / freestanding stack probe (`___chkstk_ms`).
-    if lower.contains("___chkstk_ms") || lower.contains("__chkstk_ms") {
-        hints.push(
-            "hint: undefined stack probe (`___chkstk_ms`): for kernel-mode or `-nostdlib` builds, pass `-mno-stack-arg-probe` and keep stack frames small".into(),
-        );
-    }
-
-    // 6. Locked output binary (`Permission denied` / `Access is denied`).
-    if is_output_locked_message(&lower) {
-        hints.push(
-            "hint: output file is locked: stop any running instance of the program, or if Windows Defender is holding a transient lock, exclude the build directory with `Add-MpPreference`".into(),
-        );
+    // 4. Output file cannot be written on Unix (`Permission denied`, `Text file busy`, `Is a directory`).
+    if is_output_write_error(&lower) {
+        if lower.contains("text file busy") {
+            hints.push("hint: output binary is currently running (`ETXTBSY`): stop the running process before relinking".into());
+        } else if lower.contains("is a directory") {
+            hints.push("hint: output path is an existing directory: choose a different `-o` / `output` path".into());
+        } else {
+            hints.push("hint: cannot write output file: check directory/file permissions (`chmod`/`ls -ld`) or stop any process holding the path".into());
+        }
     }
 
     hints
 }
 
-/// True when linker output indicates the output `.exe`/`.dll` could not be opened for writing.
-pub fn is_output_locked_message(lower: &str) -> bool {
+/// True when linker output indicates the output binary could not be opened for writing on Unix.
+pub fn is_output_write_error(lower: &str) -> bool {
     let open_err = lower.contains("cannot open output file")
         || lower.contains("failed to open")
-        || lower.contains("cannot open ")
-        || lower.contains("lnk1104");
-    let access_err = lower.contains("permission denied")
-        || lower.contains("access is denied")
-        || lower.contains("process cannot access the file")
-        || lower.contains("os error 5")
-        || lower.contains("os error 32");
-    open_err && access_err
+        || lower.contains("cannot open ");
+    let cause = lower.contains("permission denied")
+        || lower.contains("text file busy")
+        || lower.contains("read-only file system")
+        || lower.contains("is a directory");
+    open_err && cause
 }
 
 // ---------------------------------------------------------------------------
@@ -794,9 +957,9 @@ pub fn parse_libtest(stdout: &str) -> Option<TestSummary> {
     for name in failed_names {
         let body = blocks
             .iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, b)| b.as_slice())
-            .unwrap_or(&[]);
+            .position(|(n, _)| *n == name)
+            .map(|pos| blocks.remove(pos).1)
+            .unwrap_or_default();
         let mut failure = TestFailure {
             name: name.clone(),
             message: String::new(),
@@ -927,33 +1090,8 @@ pub fn parse_ctest(stdout: &str) -> Option<TestSummary> {
 }
 
 // ---------------------------------------------------------------------------
-// Windows crash codes and LLDB output
+// Sanitizers, rustfmt, LLDB and GDB output
 // ---------------------------------------------------------------------------
-
-/// Human description of a Windows NTSTATUS exit code that means the process crashed.
-pub fn describe_crash(code: i32) -> Option<String> {
-    let status = code as u32;
-    let what = match status {
-        0xC000_0005 => "access violation (null or invalid pointer)",
-        0xC000_00FD => "stack overflow (infinite recursion?)",
-        0xC000_0094 => "integer division by zero",
-        0xC000_0095 => "integer overflow",
-        0xC000_001D => "illegal instruction",
-        0xC000_0409 => "fail-fast: stack buffer overrun, abort() or Rust panic=abort",
-        0xC000_0135 => "a required DLL was not found (link statically or put the DLL next to the .exe)",
-        0xC000_0139 => "DLL entry point not found (DLL version mismatch)",
-        0xC000_007B => "invalid image format (32/64-bit DLL mismatch)",
-        0xC000_013A => "terminated by Ctrl+C",
-        0xC000_0374 => "heap corruption",
-        0x8000_0003 => "breakpoint / assertion trap (__debugbreak, __builtin_trap)",
-        0xC000_0602 => "unknown C++ exception / fail-fast",
-        _ => return None,
-    };
-    Some(format!("{what} (0x{status:08X})"))
-}
-
-/// `STATUS_DLL_NOT_FOUND` as a process exit code.
-pub const STATUS_DLL_NOT_FOUND: i32 = 0xC000_0135u32 as i32;
 
 /// The `SUMMARY: AddressSanitizer: heap-buffer-overflow <file>:4:39 in main` line that
 /// ASan/UBSan/LSan print last, without the `SUMMARY: ` prefix.
@@ -1022,22 +1160,14 @@ pub fn strip_ansi(text: &str) -> String {
     out
 }
 
-/// `\\?\C:\a` → `C:\a`, `\\?\UNC\srv\share` → `\\srv\share`.
-pub fn strip_verbatim(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
-        return format!(r"\\{rest}");
-    }
-    path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
-}
-
 /// `Diff in <file>:16:` (rustfmt 1.8+) or `Diff in <file> at line 16:` (older).
 fn parse_rustfmt_header(line: &str) -> Option<(String, u32)> {
     let rest = line.trim_end().strip_prefix("Diff in ")?.strip_suffix(':')?;
     if let Some((file, l)) = rest.rsplit_once(" at line ") {
-        return Some((strip_verbatim(file), l.trim().parse().ok()?));
+        return Some((file.to_string(), l.trim().parse().ok()?));
     }
     let (file, l) = rest.rsplit_once(':')?;
-    Some((strip_verbatim(file), l.trim().parse().ok()?))
+    Some((file.to_string(), l.trim().parse().ok()?))
 }
 
 /// Parse `cargo fmt --check` output: one diagnostic per unformatted hunk, with the
@@ -1189,6 +1319,122 @@ pub fn parse_lldb(transcript: &str) -> LldbOutcome {
     out
 }
 
+/// Sentinel lines echoed by `debug_run` around `info args` / `info locals` in GDB batch mode.
+pub const GDB_VARS_BEGIN: &str = "---ANVIL-VARS---";
+pub const GDB_VARS_END: &str = "---ANVIL-END-VARS---";
+
+/// Parse a GDB backtrace frame line:
+/// `#0  helper (x=20) at /path/dbg.c:1`
+/// `#1  0x0000555555555169 in main () at /path/dbg.c:2`
+/// `#2  0x00007ffff7... in __libc_start_main () from /lib64/libc.so.6`
+fn parse_gdb_frame(line: &str) -> Option<Frame> {
+    let t = line.trim_start();
+    let rest = t.strip_prefix('#')?;
+    let (idx_str, rest) = rest.split_once(char::is_whitespace)?;
+    let index: u32 = idx_str.parse().ok()?;
+    let mut rest = rest.trim_start();
+    if let Some((addr, after)) = rest.split_once(" in ") {
+        if addr.trim().starts_with("0x") {
+            rest = after.trim_start();
+        }
+    }
+    let (rest, module) = match rest.rsplit_once(" from ") {
+        Some((before, m)) => (before.trim_end(), Some(m.trim().to_string())),
+        None => (rest, None),
+    };
+    let (function, loc) = match rest.rsplit_once(" at ") {
+        Some((f, l)) => (f.trim(), Some(l.trim())),
+        None => (rest.trim(), None),
+    };
+    if function.is_empty() {
+        return None;
+    }
+    let mut frame = Frame {
+        index,
+        function: function.to_string(),
+        module,
+        file: None,
+        line: None,
+        col: None,
+    };
+    if let Some((f, l, c)) = loc.and_then(split_location) {
+        frame.file = Some(f);
+        frame.line = Some(l);
+        frame.col = c;
+    }
+    Some(frame)
+}
+
+/// GDB prints `[Inferior 1 (process N) exited with code 01]` in octal (with leading `0`).
+fn parse_gdb_exit_code(raw: &str) -> Option<i32> {
+    let s = raw.trim().trim_end_matches(']');
+    if let Some(oct) = s.strip_prefix('0').filter(|r| !r.is_empty()) {
+        i32::from_str_radix(oct, 8).ok()
+    } else {
+        s.parse().ok()
+    }
+}
+
+/// Extract stop reason, exit status, backtrace and frame variables from a `gdb --batch` transcript.
+pub fn parse_gdb(transcript: &str) -> LldbOutcome {
+    let mut out = LldbOutcome::default();
+    let mut in_vars = false;
+    for line in transcript.lines().map(|l| l.trim_end_matches('\r')) {
+        let t = line.trim();
+        if t == GDB_VARS_BEGIN {
+            in_vars = true;
+            out.variables.clear();
+            continue;
+        }
+        if t == GDB_VARS_END {
+            in_vars = false;
+            continue;
+        }
+        if in_vars {
+            if !t.is_empty()
+                && t != "No arguments."
+                && t != "No locals."
+                && !t.starts_with("No frame selected")
+                && out.variables.len() < 40
+            {
+                out.variables.push(t.to_string());
+            }
+            continue;
+        }
+        if t.starts_with("Starting program:") || t.starts_with("[Thread debugging using ") {
+            out.launched = true;
+            continue;
+        }
+        if t.starts_with("[Inferior ") {
+            out.launched = true;
+            if t.contains("exited normally") {
+                out.exit_status = Some(0);
+            } else if let Some((_, code)) = t.split_once("exited with code ") {
+                out.exit_status = parse_gdb_exit_code(code);
+            }
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("Program received signal ") {
+            out.launched = true;
+            out.stop_reason = Some(format!("signal {rest}"));
+            continue;
+        }
+        if t.starts_with("Breakpoint ") && t.contains(", ") {
+            out.launched = true;
+            out.stop_reason = Some(t.to_string());
+            continue;
+        }
+        if let Some(frame) = parse_gdb_frame(line) {
+            out.launched = true;
+            if frame.index == 0 {
+                out.backtrace.clear();
+            }
+            out.backtrace.push(frame);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1294,43 +1540,43 @@ mod tests {
     #[test]
     fn parses_clang_lines_codes_notes_and_fixits() {
         let sample = concat!(
-            "C:/proj/main.cpp:6:9: warning: unused variable 'unused' [-Wunused-variable]\r\n",
-            "    6 |     int unused = 5;\r\n",
-            "C:\\proj\\main.c:12:5: error: use of undeclared identifier 'foo'; did you mean 'for'?\n",
-            "fix-it:\"C:\\\\proj\\\\main.c\":{12:5-12:8}:\"for\"\n",
-            "C:\\proj\\util.h:3:5: note: 'for' declared here\n",
+            "/proj/main.cpp:6:9: warning: unused variable 'unused' [-Wunused-variable]\n",
+            "    6 |     int unused = 5;\n",
+            "/proj/main.c:12:5: error: use of undeclared identifier 'foo'; did you mean 'for'?\n",
+            "fix-it:\"/proj/main.c\":{12:5-12:8}:\"for\"\n",
+            "/proj/util.h:3:5: note: 'for' declared here\n",
             "/src/a.c:7: error: boom\n",
-            "C:/proj/main.cpp:6:9: warning: unused variable 'unused' [-Wunused-variable]\n",
+            "/proj/main.cpp:6:9: warning: unused variable 'unused' [-Wunused-variable]\n",
         );
         let diags = parse_clang_diagnostics(sample);
         assert_eq!(diags.len(), 3, "{diags:?}");
         assert_eq!(diags[0].code.as_deref(), Some("-Wunused-variable"));
         assert_eq!(diags[0].message, "unused variable 'unused'");
-        assert_eq!(diags[1].file.as_deref(), Some(r"C:\proj\main.c"));
+        assert_eq!(diags[1].file.as_deref(), Some("/proj/main.c"));
         assert_eq!(diags[1].fixes.len(), 1);
         assert_eq!(diags[1].fixes[0].replacement, "for");
-        assert_eq!(diags[1].fixes[0].file, r"C:\proj\main.c");
+        assert_eq!(diags[1].fixes[0].file, "/proj/main.c");
         assert_eq!(
             diags[1].notes,
-            vec![r"note: 'for' declared here (C:\proj\util.h:3:5)".to_string()]
+            vec!["note: 'for' declared here (/proj/util.h:3:5)".to_string()]
         );
         assert_eq!((diags[2].line, diags[2].col), (Some(7), None));
     }
 
     #[test]
-    fn parses_linker_and_driver_errors() {
-        let sample = concat!(
-            "main.cpp:6:9: warning: unused variable 'unused' [-Wunused-variable]\r\n",
-            "ld.lld: error: undefined symbol: add(int, int)\r\n",
+    fn parses_gnu_ld_lld_mold_and_driver_errors() {
+        let lld_sample = concat!(
+            "main.cpp:6:9: warning: unused variable 'unused' [-Wunused-variable]\n",
+            "/usr/bin/ld.lld: error: undefined symbol: add(int, int)\n",
             ">>> referenced by /tmp/main-ea6ae1.o:(main)\n",
-            "\r\n",
-            "ld.lld: error: undefined symbol: greet()\r\n",
-            ">>> referenced by main.o:(main)\r\n",
-            "clang-20: error: linker command failed with exit code 1 (use -v to see invocation)\r\n",
-            "clang++: error: no such file or directory: 'missing.cpp'\n",
+            "\n",
+            "mold: error: undefined symbol: greet()\n",
+            ">>> referenced by main.o:(main)\n",
+            "/usr/bin/clang-21: error: linker command failed with exit code 1 (use -v to see invocation)\n",
+            "/usr/bin/clang++: error: no such file or directory: 'missing.cpp'\n",
             "ninja: build stopped: subcommand failed.\n",
         );
-        let diags = parse_clang_diagnostics(sample);
+        let diags = parse_clang_diagnostics(lld_sample);
         assert_eq!(diags.len(), 4, "{diags:?}");
         assert_eq!(diags[1].code.as_deref(), Some("linker"));
         assert_eq!(diags[1].level, "error");
@@ -1339,38 +1585,55 @@ mod tests {
             diags[1].notes,
             vec!["referenced by /tmp/main-ea6ae1.o:(main)".to_string()]
         );
+        assert_eq!(diags[2].code.as_deref(), Some("linker"));
         assert_eq!(diags[3].code.as_deref(), Some("driver"));
         assert!(diags.iter().all(|d| !d.message.starts_with("linker command failed")));
+
+        // GNU ld (default Linux linker for gcc and clang).
+        let gnu_ld_sample = concat!(
+            "/usr/bin/ld: /tmp/main-abc123.o: in function `main':\n",
+            "/work/app/main.c:7:(.text+0x15): undefined reference to `missing_fn'\n",
+            "/usr/bin/ld: /tmp/a.o:(.text+0x0): multiple definition of `dup'; /tmp/b.o: first defined here\n",
+            "/work/app/other.c:3: first defined here\n",
+            "/usr/bin/ld: cannot find -lfoo: No such file or directory\n",
+            "collect2: error: ld returned 1 exit status\n",
+            "clang: error: linker command failed with exit code 1 (use -v to see invocation)\n",
+        );
+        let gdiags = parse_clang_diagnostics(gnu_ld_sample);
+        assert_eq!(gdiags.len(), 3, "{gdiags:?}");
+        assert_eq!(gdiags[0].code.as_deref(), Some("linker"));
+        assert_eq!(gdiags[0].file.as_deref(), Some("/work/app/main.c"));
+        assert_eq!(gdiags[0].line, Some(7));
+        assert!(gdiags[0].message.contains("undefined reference to `missing_fn'"));
+        assert!(gdiags[0].notes.iter().any(|n| n.contains("in function `main'")));
+        assert!(gdiags[1].notes.iter().any(|n| n.contains("first defined here")));
+        assert!(gdiags[2].message.contains("cannot find -lfoo"));
+        assert!(gdiags[2].notes.iter().any(|n| n.contains("pkg-config")));
+        assert!(gdiags.iter().all(|d| d.code.as_deref() == Some("linker")));
     }
 
     #[test]
-    fn attaches_windows_linker_hints_for_msvc_crt_mangling_and_locks() {
-        let msvc_mangled = "ld.lld: error: undefined symbol: ?compute@@YAHHH@Z\n>>> referenced by main.o:(main)\n";
-        let d = parse_clang_diagnostics(msvc_mangled);
-        assert!(d[0].notes.iter().any(|n| n.contains("MSVC C++ name mangling")), "{d:?}");
+    fn attaches_unix_linker_hints_without_windows_baggage() {
+        let math = "/usr/bin/ld: /tmp/m.o: in function `main':\nm.c:(.text+0x10): undefined reference to `sin'\n";
+        let d = parse_clang_diagnostics(math);
+        assert!(d[0].notes.iter().any(|n| n.contains("-lm")), "{d:?}");
 
-        let msvc_gs = "ld.lld: error: undefined symbol: __security_cookie\n>>> referenced by vendor.lib(a.obj)\n";
-        let d = parse_clang_diagnostics(msvc_gs);
-        assert!(d[0].notes.iter().any(|n| n.contains("MSVC static CRT")), "{d:?}");
+        let pth = "ld.lld: error: undefined symbol: pthread_create\n";
+        let d = parse_clang_diagnostics(pth);
+        assert!(d[0].notes.iter().any(|n| n.contains("-pthread")), "{d:?}");
 
-        let crt = "ld.lld: error: undefined symbol: __acrt_iob_func\n";
-        let d = parse_clang_diagnostics(crt);
-        assert!(d[0].notes.iter().any(|n| n.contains("msvcrt.dll and UCRT")), "{d:?}");
+        let dyn_sym = "(.text+0x52): undefined reference to `_DYNAMIC'\n";
+        let d = parse_clang_diagnostics(dyn_sym);
+        assert!(d[0].notes.iter().any(|n| n.contains("dynamic linking")), "{d:?}");
 
-        let gnullvm_sc = "ld.lld: error: undefined symbol: _gnu_exception_handler\n";
-        let d = parse_clang_diagnostics(gnullvm_sc);
-        assert!(
-            d[0].notes.iter().any(|n| n.contains("link-self-contained=yes")),
-            "{d:?}"
-        );
+        let perm = "ld.lld: error: cannot open output file /tmp/out: Permission denied\n";
+        let d = parse_clang_diagnostics(perm);
+        assert!(d[0].notes.iter().any(|n| n.contains("permissions")), "{d:?}");
+        assert!(!d[0].notes.iter().any(|n| n.contains("Windows Defender") || n.contains("Add-MpPreference")));
 
-        let chkstk = "ld.lld: error: undefined symbol: ___chkstk_ms\n";
-        let d = parse_clang_diagnostics(chkstk);
-        assert!(d[0].notes.iter().any(|n| n.contains("-mno-stack-arg-probe")), "{d:?}");
-
-        let locked = "ld.lld: error: failed to open app.exe: permission denied\n";
-        let d = parse_clang_diagnostics(locked);
-        assert!(d[0].notes.iter().any(|n| n.contains("output file is locked")), "{d:?}");
+        let busy = "/usr/bin/ld: cannot open output file ./app: Text file busy\n";
+        let d = parse_clang_diagnostics(busy);
+        assert!(d[0].notes.iter().any(|n| n.contains("ETXTBSY")), "{d:?}");
     }
 
     #[test]
@@ -1383,14 +1646,14 @@ mod tests {
             "    src/nope.cpp\n",
             "\n",
             "\n",
-            "CMake Error: The source directory \"C:/x\" does not exist.\n",
+            "CMake Error: The source directory \"/tmp/x\" does not exist.\n",
         );
         let diags = parse_clang_diagnostics(sample);
         assert_eq!(diags.len(), 2, "{diags:?}");
         assert_eq!(diags[0].file.as_deref(), Some("CMakeLists.txt"));
         assert_eq!(diags[0].line, Some(4));
         assert_eq!(diags[0].message, "Cannot find source file: src/nope.cpp");
-        assert_eq!(diags[1].message, "The source directory \"C:/x\" does not exist.");
+        assert_eq!(diags[1].message, "The source directory \"/tmp/x\" does not exist.");
     }
 
     #[test]
@@ -1423,7 +1686,7 @@ mod tests {
             "\n",
             "---- tests::t stdout ----\n",
             "computing 2 + 2\n",
-            "thread 'tests::t' panicked at src\\main.rs:8:30:\n",
+            "thread 'tests::t' panicked at src/main.rs:8:30:\n",
             "assertion `left == right` failed\n",
             "  left: 4\n",
             " right: 5\n",
@@ -1442,7 +1705,7 @@ mod tests {
         assert_eq!(f.name, "tests::t");
         assert_eq!(
             (f.file.as_deref(), f.line, f.col),
-            (Some(r"src\main.rs"), Some(8), Some(30))
+            (Some("src/main.rs"), Some(8), Some(30))
         );
         assert!(
             f.message.starts_with("assertion `left == right` failed"),
@@ -1457,7 +1720,7 @@ mod tests {
     #[test]
     fn parses_ctest_output() {
         let out = concat!(
-            "Test project C:/p/build\n",
+            "Test project /work/p/build\n",
             "    Start 1: ok_test\n",
             "1/3 Test #1: ok_test ..........................   Passed    0.01 sec\n",
             "    Start 2: bad\n",
@@ -1483,29 +1746,29 @@ mod tests {
     }
 
     #[test]
-    fn parses_lldb_crash_transcript() {
+    fn parses_lldb_and_gdb_linux_transcripts() {
         let t = concat!(
-            "(lldb) target create \"./crash.exe\"\n",
+            "(lldb) target create \"./crash\"\n",
             "(lldb) run\n",
-            "Process 7360 launched: 'C:\\p\\crash.exe' (x86_64)\n",
+            "Process 7360 launched: '/tmp/crash' (x86_64)\n",
             "Process 7360 stopped\n",
-            "* thread #1, stop reason = Exception 0xc0000005 encountered at address 0x7ff7eabe13c9: Access violation reading location 0x00000000\n",
-            "    frame #0: 0x00007ff7eabe13c9 crash.exe`deref(p=0x0000000000000000) at crash.cpp:2:28\n",
+            "* thread #1, name = 'crash', stop reason = signal SIGSEGV: address not mapped to object (fault address=0x0)\n",
+            "    frame #0: 0x000055555555513c crash`deref(p=0x0000000000000000) at crash.cpp:2:28\n",
             "(lldb) thread backtrace\n",
-            "* thread #1, stop reason = Exception 0xc0000005 encountered\n",
-            "  * frame #0: 0x00007ff7eabe13c9 crash.exe`deref(p=0x0000000000000000) at crash.cpp:2:28\n",
-            "    frame #1: 0x00007ff7eabe1403 crash.exe`main at crash.cpp:3:64\n",
-            "    frame #4: 0x00007ffc2378dda7 kernel32.dll`BaseThreadInitThunk + 23\n",
+            "* thread #1, name = 'crash', stop reason = signal SIGSEGV: address not mapped to object (fault address=0x0)\n",
+            "  * frame #0: 0x000055555555513c crash`deref(p=0x0000000000000000) at crash.cpp:2:28\n",
+            "    frame #1: 0x0000555555555169 crash`main at crash.cpp:3:64\n",
+            "    frame #2: 0x00007ffff7decbfc libc.so.6`__libc_start_main + 23\n",
             "(lldb) frame variable\n",
             "(int *) p = 0x0000000000000000\n",
             "(lldb) quit\n",
         );
         let o = parse_lldb(t);
         assert!(o.launched);
-        assert!(o.stop_reason.as_deref().unwrap().starts_with("Exception 0xc0000005"));
+        assert!(o.stop_reason.as_deref().unwrap().starts_with("signal SIGSEGV"));
         assert_eq!(o.backtrace.len(), 3);
         assert_eq!(o.backtrace[0].function, "deref(p=0x0000000000000000)");
-        assert_eq!(o.backtrace[0].module.as_deref(), Some("crash.exe"));
+        assert_eq!(o.backtrace[0].module.as_deref(), Some("crash"));
         assert_eq!(
             (o.backtrace[1].file.as_deref(), o.backtrace[1].line),
             (Some("crash.cpp"), Some(3))
@@ -1516,21 +1779,38 @@ mod tests {
         let exited = parse_lldb("Process 1 launched: 'x'\nProcess 1 exited with status = 3 (0x00000003)\n");
         assert_eq!(exited.exit_status, Some(3));
         assert!(exited.backtrace.is_empty());
-    }
 
-    #[test]
-    fn describes_windows_crash_codes() {
-        assert!(describe_crash(-1073741819).unwrap().contains("access violation"));
-        assert!(describe_crash(STATUS_DLL_NOT_FOUND).unwrap().contains("DLL"));
-        assert_eq!(describe_crash(1), None);
+        // GDB crash + breakpoint + octal exit status.
+        let gdb_crash = concat!(
+            "[Thread debugging using libthread_db enabled]\n",
+            "Program received signal SIGSEGV, Segmentation fault.\n",
+            "0x000055555555513c in deref (p=0x0) at /tmp/crash.c:1\n",
+            "#0  0x000055555555513c in deref (p=0x0) at /tmp/crash.c:1\n",
+            "#1  0x0000555555555158 in main () at /tmp/crash.c:2\n",
+            "---ANVIL-VARS---\n",
+            "p = 0x0\n",
+            "No locals.\n",
+            "---ANVIL-END-VARS---\n",
+        );
+        let go = parse_gdb(gdb_crash);
+        assert!(go.launched);
+        assert!(go.stop_reason.as_deref().unwrap().contains("SIGSEGV"));
+        assert_eq!(go.backtrace.len(), 2);
+        assert_eq!(go.backtrace[0].file.as_deref(), Some("/tmp/crash.c"));
+        assert_eq!(go.backtrace[0].line, Some(1));
+        assert_eq!(go.variables, vec!["p = 0x0".to_string()]);
+
+        let gdb_exit = parse_gdb("[Inferior 1 (process 9) exited with code 012]\n");
+        assert!(gdb_exit.launched);
+        assert_eq!(gdb_exit.exit_status, Some(10));
     }
 
     #[test]
     fn extracts_sanitizer_summaries_and_error_lines() {
-        let asan = "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1\n    #0 main\nSUMMARY: AddressSanitizer: heap-buffer-overflow C:\\w\\oob.cpp:4:39 in main\nShadow bytes\n==1==ABORTING";
+        let asan = "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1\n    #0 main\nSUMMARY: AddressSanitizer: heap-buffer-overflow /work/oob.cpp:4:39 in main\nShadow bytes\n==1==ABORTING";
         assert_eq!(
             sanitizer_summary(asan).as_deref(),
-            Some("AddressSanitizer: heap-buffer-overflow C:\\w\\oob.cpp:4:39 in main")
+            Some("AddressSanitizer: heap-buffer-overflow /work/oob.cpp:4:39 in main")
         );
         assert_eq!(sanitizer_summary("SUMMARY: 3 tests passed"), None);
         let ubsan =
@@ -1558,20 +1838,19 @@ mod tests {
 
     #[test]
     fn parses_rustfmt_check_diffs() {
-        let out = "Diff in \\\\?\\C:\\w\\src\\main.rs:16:\n mod tests {\n\u{1b}[31m-    fn a() { x(); }\n\u{1b}[0m\u{1b}[32m+    fn a() {\n\u{1b}[0m }\nDiff in C:\\w\\src\\lib.rs at line 3:\n-x\n+y\n";
+        let out = "Diff in /work/src/main.rs:16:\n mod tests {\n\u{1b}[31m-    fn a() { x(); }\n\u{1b}[0m\u{1b}[32m+    fn a() {\n\u{1b}[0m }\nDiff in /work/src/lib.rs at line 3:\n-x\n+y\n";
         let d = parse_rustfmt_check(out);
         assert_eq!(d.len(), 2);
         assert_eq!(
             (d[0].file.as_deref(), d[0].line, d[0].level.as_str()),
-            (Some("C:\\w\\src\\main.rs"), Some(16), "error")
+            (Some("/work/src/main.rs"), Some(16), "error")
         );
         assert_eq!(d[0].code.as_deref(), Some("rustfmt"));
         assert_eq!(
             d[0].notes,
             vec!["diff:\n mod tests {\n-    fn a() { x(); }\n+    fn a() {\n }".to_string()]
         );
-        assert_eq!((d[1].file.as_deref(), d[1].line), (Some("C:\\w\\src\\lib.rs"), Some(3)));
+        assert_eq!((d[1].file.as_deref(), d[1].line), (Some("/work/src/lib.rs"), Some(3)));
         assert!(parse_rustfmt_check("").is_empty());
-        assert_eq!(strip_verbatim(r"\\?\UNC\srv\s\a.rs"), r"\\srv\s\a.rs");
     }
 }

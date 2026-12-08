@@ -19,7 +19,7 @@ use crate::toolchain::CallContext;
 use crate::tools::{ToolCallOutcome, ToolRegistry};
 
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
-pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+pub const DEFAULT_PROTOCOL_VERSION: &str = SUPPORTED_PROTOCOL_VERSIONS[0];
 
 const SKILL_URI_PREFIX: &str = "anvil://skills/";
 /// Maximum bytes accepted in a single JSON-RPC stdio line (64 MiB).
@@ -176,7 +176,7 @@ fn parse_tool_call(raw: &str) -> Option<ToolCall> {
         id,
         name: params.get("name")?.as_str()?.to_string(),
         args: params.get("arguments").cloned().unwrap_or_else(|| json!({})),
-        progress_token: params.pointer("/_meta/progressToken").cloned(),
+        progress_token: params.pointer("/_meta/progressToken").filter(|v| !v.is_null()).cloned(),
     })
 }
 
@@ -234,21 +234,31 @@ fn run_tool_call<'scope, 'env, W: Write + Send>(
 
     let mut progress_n: u64 = 0;
     let mut stdin_open = true;
-    loop {
-        for msg in progress_rx.try_iter() {
-            if let Some(token) = &progress_token {
-                progress_n += 1;
-                write_msg(
-                    writer,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "method": "notifications/progress",
-                        "params": { "progressToken": token, "progress": progress_n, "message": msg }
-                    }),
-                )?;
+    let mut emit_progress = |msg: String| -> io::Result<()> {
+        if let Some(token) = &progress_token {
+            progress_n += 1;
+            if let Err(e) = write_msg(
+                writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": { "progressToken": token, "progress": progress_n, "message": msg }
+                }),
+            ) {
+                cancel.store(true, Ordering::Relaxed);
+                return Err(e);
             }
         }
+        Ok(())
+    };
+    loop {
+        for msg in progress_rx.try_iter() {
+            emit_progress(msg)?;
+        }
         if worker.is_finished() {
+            for msg in progress_rx.try_iter() {
+                emit_progress(msg)?;
+            }
             break;
         }
         if !stdin_open {
@@ -259,7 +269,10 @@ fn run_tool_call<'scope, 'env, W: Write + Send>(
             Ok(Incoming::Line(l)) if cancels(&l, &id) => cancel.store(true, Ordering::Relaxed),
             Ok(Incoming::Line(l)) if is_ping(&l) => {
                 if let Some(resp) = handle_line(&l, registry) {
-                    write_msg(writer, &resp)?;
+                    if let Err(e) = write_msg(writer, &resp) {
+                        cancel.store(true, Ordering::Relaxed);
+                        return Err(e);
+                    }
                 }
             }
             Ok(item) => queue.push_back(item),
@@ -418,4 +431,113 @@ fn json_error(id: Value, code: i64, message: impl Into<String>) -> Value {
             "message": message.into()
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anvil_core::{AnvilLayout, EnvMode};
+    use std::io::Cursor;
+
+    fn test_registry(tmp: &tempfile::TempDir) -> ToolRegistry {
+        ToolRegistry::new(
+            AnvilLayout::new(tmp.path().join("anvil")),
+            tmp.path().join("anvil-unix"),
+            tmp.path().to_path_buf(),
+            EnvMode::Sandbox(tmp.path().join("sandbox")),
+        )
+    }
+
+    #[test]
+    fn initialize_negotiates_latest_supported_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = test_registry(&tmp);
+
+        // Supported older version is echoed back.
+        let r1 = handle_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(r1["result"]["protocolVersion"], "2024-11-05");
+
+        // Newer unknown version negotiates to latest supported ("2025-06-18"), not oldest.
+        let r2 = handle_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(r2["result"]["protocolVersion"], "2025-06-18");
+    }
+
+    #[test]
+    fn handles_ping_resources_prompts_notifications_and_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = test_registry(&tmp);
+
+        // Notifications get no response.
+        assert!(handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, &reg).is_none());
+
+        // Ping and lists succeed.
+        let ping = handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#, &reg).unwrap();
+        assert_eq!(ping["result"], json!({}));
+
+        let res = handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#, &reg).unwrap();
+        assert!(res["result"]["resources"].as_array().unwrap().len() >= 5);
+
+        let read = handle_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"anvil://skills/rust-systems"}}"#,
+            &reg,
+        )
+        .unwrap();
+        assert!(read["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("rust_cargo"));
+
+        let prompt = handle_line(
+            r#"{"jsonrpc":"2.0","id":4,"method":"prompts/get","params":{"name":"c-modern"}}"#,
+            &reg,
+        )
+        .unwrap();
+        assert!(prompt["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("cc_build"));
+
+        // Malformed JSON yields -32700.
+        let parse_err = handle_line("{broken", &reg).unwrap();
+        assert_eq!(parse_err["error"]["code"], -32700);
+    }
+
+    #[test]
+    fn serve_stdio_supports_pre_queued_cancellation_and_invalid_utf8() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = test_registry(&tmp);
+        let mut input = Vec::new();
+        // Pre-queued tool call followed immediately by its cancellation notification, then a ping.
+        input.extend_from_slice(
+            br#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"skill_list","arguments":{}}}
+{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":10}}
+{"jsonrpc":"2.0","id":11,"method":"ping"}
+"#,
+        );
+        // Invalid UTF-8 line produces a parse error without crashing the session.
+        input.extend_from_slice(b"\xff\xfe\n");
+        input.extend_from_slice(br#"{"jsonrpc":"2.0","id":12,"method":"ping"}"#);
+        input.push(b'\n');
+
+        let mut reader = Cursor::new(input);
+        let mut out = Vec::new();
+        serve_stdio(&mut reader, &mut out, &reg).unwrap();
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        // id 10 was cancelled (or if raced, at least id 11, parse error, and id 12 are present).
+        assert!(lines.iter().any(|m| m["id"] == 11), "{lines:?}");
+        assert!(lines.iter().any(|m| m["error"]["code"] == -32700), "{lines:?}");
+        assert!(lines.iter().any(|m| m["id"] == 12), "{lines:?}");
+    }
 }

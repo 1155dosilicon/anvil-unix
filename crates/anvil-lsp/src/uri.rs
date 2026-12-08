@@ -1,15 +1,56 @@
 //! Conversion between POSIX filesystem paths and `file://` URIs.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::{LspError, Result};
+
+/// Lexically normalize `.` and `..` components in a POSIX path without touching symlinks.
+pub fn clean_posix_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut has_root = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => {
+                out.push(comp.as_os_str());
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir) => {
+                    // At `/`, `..` stays at `/`.
+                }
+                _ => {
+                    if !has_root {
+                        out.push(comp.as_os_str());
+                    }
+                }
+            },
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        if has_root {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(".")
+        }
+    } else {
+        out
+    }
+}
 
 /// Convert an absolute (or relative, made absolute) path into a `file://` URI.
 pub fn path_to_uri(path: &Path) -> Result<String> {
     let abs = if path.is_absolute() {
-        path.to_path_buf()
+        clean_posix_path(path)
     } else {
-        std::path::absolute(path).map_err(|e| LspError::InvalidPath(format!("{}: {e}", path.display())))?
+        let joined = std::path::absolute(path)
+            .map_err(|e| LspError::InvalidPath(format!("{}: {e}", path.display())))?;
+        clean_posix_path(&joined)
     };
 
     let raw = abs.to_string_lossy();
@@ -36,7 +77,7 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     };
 
     let decoded = percent_decode(&path_part)?;
-    Some(PathBuf::from(decoded))
+    Some(clean_posix_path(Path::new(&decoded)))
 }
 
 /// Normalise a `file://` URI for map lookup (case-sensitive on Unix).
@@ -127,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn normalize_uri_preserves_unix_case() {
+    fn normalize_uri_preserves_unix_case_and_collapses_dot_segments() {
         assert_ne!(
             normalize_uri("file:///home/eli/Foo.rs"),
             normalize_uri("file:///home/eli/foo.rs")
@@ -136,5 +177,18 @@ mod tests {
             normalize_uri("file:///home/eli/dir/"),
             normalize_uri("file:///home/eli/dir")
         );
+        assert_eq!(
+            path_to_uri(Path::new("/home/eli/proj/./src/../src/lib.rs")).unwrap(),
+            "file:///home/eli/proj/src/lib.rs"
+        );
+        assert_eq!(
+            normalize_uri("file:///home/eli/proj/./src/lib.rs"),
+            normalize_uri("file:///home/eli/proj/src/lib.rs")
+        );
+        assert_eq!(
+            normalize_uri("file:///home/eli/proj/src/../src/lib.rs"),
+            normalize_uri("file:///home/eli/proj/src/lib.rs")
+        );
+        assert_eq!(clean_posix_path(Path::new("/../../a")), PathBuf::from("/a"));
     }
 }

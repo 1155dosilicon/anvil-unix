@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anvil_core::error::IoContext;
@@ -21,18 +22,33 @@ pub fn read_optional(path: &Path) -> Result<Option<String>> {
 }
 
 /// The file that is actually written for `path`: symlinks (dotfile managers)
-/// are followed so the link itself is preserved.
+/// are followed — even when dangling — so the link itself is preserved.
 fn write_target(path: &Path) -> PathBuf {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if let Ok(canon) = fs::canonicalize(path) {
+                return canon;
+            }
+            if let Ok(link) = fs::read_link(path) {
+                return if link.is_absolute() {
+                    link
+                } else {
+                    path.parent().unwrap_or(Path::new(".")).join(link)
+                };
+            }
+            path.to_path_buf()
+        }
         _ => path.to_path_buf(),
     }
 }
 
 /// Write `contents` to `path` atomically: temp file in the same directory,
-/// fsync, then rename over the destination. Readers never see a partial file.
-pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+/// fsync, then rename over the destination. Existing file permissions are
+/// preserved; newly created files receive `default_mode` (e.g. `0o600` for
+/// agent configs, `0o644` for readable skill Markdown files).
+pub fn write_atomic_with_mode(path: &Path, contents: &[u8], default_mode: u32) -> Result<()> {
     let target = write_target(path);
+    let existing_perms = fs::metadata(&target).ok().map(|m| m.permissions());
     let dir = target.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir).at(dir)?;
     let mut tmp = tempfile::Builder::new()
@@ -40,9 +56,16 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
         .tempfile_in(dir)
         .at(dir)?;
     tmp.write_all(contents).at(tmp.path())?;
+    let perms = existing_perms.unwrap_or_else(|| fs::Permissions::from_mode(default_mode));
+    fs::set_permissions(tmp.path(), perms).at(tmp.path())?;
     tmp.as_file().sync_all().at(tmp.path())?;
     tmp.persist(&target).map_err(|e| e.error).at(&target)?;
     Ok(())
+}
+
+/// Write `contents` to `path` atomically, preserving existing permissions or defaulting to `0o644`.
+pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    write_atomic_with_mode(path, contents, 0o644)
 }
 
 /// Unix-epoch timestamp (filesystem-safe, e.g. `1796598000`).
@@ -96,6 +119,19 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, vec!["config.json"]);
+        // New files get readable default mode (0o644), and existing custom permissions are preserved.
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o644);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        write_atomic(&path, b"three").unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // Dangling symlink is preserved and its target is created.
+        let target = dir.path().join("dot/real.json");
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_atomic(&link, b"via-link").unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "via-link");
     }
 
     #[test]

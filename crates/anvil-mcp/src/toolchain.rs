@@ -14,8 +14,8 @@ use serde_json::Value;
 
 use crate::diag::{
     absolutize_diagnostics, first_error_line, parse_cargo_json_diagnostics, parse_clang_diagnostics, parse_ctest,
-    parse_libtest, parse_lldb, parse_rustfmt_check, sanitizer_summary, strip_ansi, CompilerDiagnostic, Frame,
-    LldbOutcome, TestSummary,
+    parse_gdb, parse_libtest, parse_lldb, parse_rustfmt_check, sanitizer_summary, strip_ansi, CompilerDiagnostic,
+    Frame, LldbOutcome, TestSummary, GDB_VARS_BEGIN, GDB_VARS_END,
 };
 
 const MAX_STDOUT_CHARS: usize = 16_000;
@@ -24,11 +24,14 @@ const MAX_DIAGNOSTICS: usize = 200;
 const COMPACT_DIAG_WARNINGS: usize = 10;
 const COMPACT_PROGRAM_OUTPUT: usize = 8_000;
 
+/// Callback invoked for streaming MCP progress notifications.
+pub type ProgressCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Per-call runtime plumbing supplied by the MCP transport.
 #[derive(Clone, Default)]
 pub struct CallContext {
     pub cancel: Arc<AtomicBool>,
-    pub progress: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub progress: Option<ProgressCallback>,
     pub verbose: bool,
 }
 
@@ -227,8 +230,10 @@ fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunReport {
         let (se, t2) = truncate_tail(&p.stderr, COMPACT_PROGRAM_OUTPUT);
         (so, se, t1 || t2, false)
     } else {
-        let has_structured = !p.diagnostics.is_empty() || p.tests.is_some();
-        if ok || has_structured {
+        // On failure, only suppress raw stdout/stderr if structured error diagnostics
+        // or test failures actually explain why the command failed.
+        let has_structured_failure = errors > 0 || p.tests.as_ref().is_some_and(|t| t.failed > 0);
+        if ok || has_structured_failure {
             let omitted = !p.stdout.trim().is_empty() || !p.stderr.trim().is_empty();
             (String::new(), String::new(), false, omitted)
         } else {
@@ -295,14 +300,29 @@ fn build_summary(
                 p.action, t.passed, t.ignored
             );
         }
-        let first = t
-            .failures
-            .first()
-            .map(|f| format!(" First failure: {}", f.name))
+        if t.failed > 0 {
+            let first = t
+                .failures
+                .first()
+                .map(|f| format!(" First failure: {}", f.name))
+                .unwrap_or_default();
+            return format!(
+                "{} failed ({} failed, {} passed).{first}",
+                p.action, t.failed, t.passed
+            );
+        }
+        // Test runner exited non-zero without recording a failed test (e.g. SIGABRT/SIGSEGV crash).
+        let detail = first_error_line(&[&p.stderr, &p.stdout])
+            .map(|l| format!(": {}", clip_line(&l, 160)))
+            .unwrap_or_default();
+        let code = p
+            .cap
+            .code()
+            .map(|c| format!("; exit {c}"))
             .unwrap_or_default();
         return format!(
-            "{} failed ({} failed, {} passed).{first}",
-            p.action, t.failed, t.passed
+            "{} failed abnormally ({} passed before failure{code}){detail}",
+            p.action, t.passed
         );
     }
     if ok {
@@ -426,7 +446,7 @@ pub fn run_cargo(req: &CargoRequest, ctx: &CallContext) -> Result<ToolchainRunRe
     let mut warnings = Vec::new();
     if !cap.success() && !args.iter().any(|a| a == "--offline") && is_network_failure(&cap.stderr) {
         let mut offline_args = args.clone();
-        offline_args.insert(1, "--offline".into());
+        offline_args.insert(0, "--offline".into());
         let mut offline_cmd = Command::new(&cargo);
         offline_cmd.args(&offline_args).current_dir(&req.workspace);
         if let Ok(cap2) = run_cmd(&mut offline_cmd, req.timeout, &label, None, ctx) {
@@ -506,7 +526,13 @@ fn is_cpp_source(path: &Path) -> bool {
 }
 
 fn has_sanitizer_flag(extra_args: &[String]) -> bool {
-    extra_args.iter().any(|a| a.starts_with("-fsanitize"))
+    extra_args.iter().any(|a| a.contains("-fsanitize"))
+}
+
+fn is_non_linking_mode(extra_args: &[String]) -> bool {
+    extra_args
+        .iter()
+        .any(|a| matches!(a.as_str(), "-c" | "-S" | "-E" | "-fsyntax-only" | "-M" | "-MM"))
 }
 
 fn wants_default_debug_info(extra_args: &[String]) -> bool {
@@ -587,21 +613,27 @@ fn compile_cc_files(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolchain
     }
     args.extend(req.extra_args.iter().cloned());
 
-    let explicit_out = req.output.clone().or_else(|| extra_args_output(&req.extra_args));
-    let out_path = if let Some(p) = explicit_out {
-        if p.is_absolute() {
-            p
-        } else {
-            req.workspace.join(p)
-        }
+    let extra_out = extra_args_output(&req.extra_args);
+    if req.output.is_some() && extra_out.is_some() {
+        return Err("cannot specify both `output` and `-o` in `extra_args`".into());
+    }
+    let non_linking = is_non_linking_mode(&req.extra_args);
+    let out_path = if let Some(p) = req.output.clone().or_else(|| extra_out.clone()) {
+        Some(if p.is_absolute() { p } else { req.workspace.join(p) })
+    } else if non_linking {
+        // Respect compiler default output(s) for `-c`, `-S`, `-E`, `-fsyntax-only`
+        // (avoids `cannot specify -o when generating multiple output files`).
+        None
     } else {
         let first = &req.files[0];
         let stem = first.file_stem().and_then(|s| s.to_str()).unwrap_or("a.out");
-        first.parent().unwrap_or(&req.workspace).join(stem)
+        Some(first.parent().unwrap_or(&req.workspace).join(stem))
     };
-    if extra_args_output(&req.extra_args).is_none() {
-        args.push("-o".into());
-        args.push(out_path.display().to_string());
+    if extra_out.is_none() {
+        if let Some(p) = &out_path {
+            args.push("-o".into());
+            args.push(p.display().to_string());
+        }
     }
 
     let mut cmd = Command::new(&compiler);
@@ -617,8 +649,8 @@ fn compile_cc_files(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolchain
     let mut diagnostics = parse_clang_diagnostics(&stderr);
     absolutize_diagnostics(&mut diagnostics, &[req.workspace.as_path()]);
 
-    let output = if cap.success() && out_path.is_file() {
-        Some(out_path)
+    let output = if cap.success() {
+        out_path.filter(|p| p.is_file())
     } else {
         None
     };
@@ -658,18 +690,35 @@ fn read_cmake_cache_value(build_dir: &Path, name: &str) -> Option<String> {
     None
 }
 
+fn has_static_flag(flags: &str) -> bool {
+    flags.split_whitespace().any(|t| t == "-static")
+}
+
 fn can_skip_cmake_configure(build_path: &Path, req: &CcBuildRequest) -> bool {
     if req.reconfigure || !req.extra_args.is_empty() {
         return false;
     }
-    if !build_path.join("build.ninja").is_file() || !build_path.join("CMakeCache.txt").is_file() {
+    if !build_path.join("CMakeCache.txt").is_file() {
         return false;
+    }
+    let generator = read_cmake_cache_value(build_path, "CMAKE_GENERATOR").unwrap_or_default();
+    let has_build_file = match generator.as_str() {
+        "Ninja" | "Ninja Multi-Config" => build_path.join("build.ninja").is_file(),
+        "Unix Makefiles" => build_path.join("Makefile").is_file(),
+        _ => build_path.join("build.ninja").is_file() || build_path.join("Makefile").is_file(),
+    };
+    if !has_build_file {
+        return false;
+    }
+    if let Some(want_static) = req.static_link {
+        let cached_flags = read_cmake_cache_value(build_path, "CMAKE_EXE_LINKER_FLAGS").unwrap_or_default();
+        let is_static = has_static_flag(&cached_flags);
+        if want_static != is_static {
+            return false;
+        }
     }
     let cached_type = read_cmake_cache_value(build_path, "CMAKE_BUILD_TYPE").unwrap_or_default();
-    if !cached_type.eq_ignore_ascii_case(&req.build_type) {
-        return false;
-    }
-    true
+    cached_type.eq_ignore_ascii_case(&req.build_type)
 }
 
 fn built_executables(build_dir: &Path) -> Vec<PathBuf> {
@@ -723,6 +772,20 @@ fn build_cmake_project(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolch
     let started = Instant::now();
 
     if !can_skip_cmake_configure(&build_path, req) {
+        let cached_generator = read_cmake_cache_value(&build_path, "CMAKE_GENERATOR");
+        let cached_linker_flags = read_cmake_cache_value(&build_path, "CMAKE_EXE_LINKER_FLAGS").unwrap_or_default();
+        let desired_generator = if ninja.is_some() {
+            Some("Ninja")
+        } else {
+            warnings.push("ninja not found; using CMake default generator".into());
+            None
+        };
+        // Avoid CMake's generator-mismatch error when reconfiguring an existing build dir.
+        if let (Some(cached), Some(desired)) = (cached_generator.as_deref(), desired_generator) {
+            if cached != desired && req.reconfigure {
+                let _ = std::fs::remove_file(build_path.join("CMakeCache.txt"));
+            }
+        }
         let mut cfg_args: Vec<String> = vec![
             "-S".into(),
             req.workspace.display().to_string(),
@@ -731,10 +794,11 @@ fn build_cmake_project(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolch
             format!("-DCMAKE_BUILD_TYPE={}", req.build_type),
             "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON".into(),
         ];
-        if ninja.is_some() {
-            cfg_args.extend(["-G".into(), "Ninja".into()]);
-        } else {
-            warnings.push("ninja not found; using CMake default generator".into());
+        if let Some(gen) = desired_generator {
+            let keep_cached = cached_generator.as_deref().is_some_and(|c| c != gen && !req.reconfigure);
+            if !keep_cached {
+                cfg_args.extend(["-G".into(), gen.into()]);
+            }
         }
         if let Some(cc) = find_tool("clang") {
             if !req.extra_args.iter().any(|a| a.starts_with("-DCMAKE_C_COMPILER=")) {
@@ -752,8 +816,21 @@ fn build_cmake_project(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolch
         if !req.extra_args.iter().any(|a| a.starts_with("-DCMAKE_CXX_FLAGS_INIT=")) {
             cfg_args.push("-DCMAKE_CXX_FLAGS_INIT=-Wall -Wextra -fdiagnostics-parseable-fixits".into());
         }
-        if req.static_link == Some(true) && !has_sanitizer_flag(&req.extra_args) {
-            cfg_args.push("-DCMAKE_EXE_LINKER_FLAGS_INIT=-static".into());
+        if req.static_link == Some(true) {
+            if has_sanitizer_flag(&req.extra_args) {
+                warnings.push("ignored `static_link: true` because sanitizers require dynamic linking on Linux".into());
+            } else if !req.extra_args.iter().any(|a| a.starts_with("-DCMAKE_EXE_LINKER_FLAGS")) {
+                cfg_args.push("-DCMAKE_EXE_LINKER_FLAGS=-static".into());
+            }
+        } else if req.static_link == Some(false)
+            && has_static_flag(&cached_linker_flags)
+            && !req.extra_args.iter().any(|a| a.starts_with("-DCMAKE_EXE_LINKER_FLAGS"))
+        {
+            let cleaned: Vec<&str> = cached_linker_flags
+                .split_whitespace()
+                .filter(|t| *t != "-static")
+                .collect();
+            cfg_args.push(format!("-DCMAKE_EXE_LINKER_FLAGS={}", cleaned.join(" ")));
         }
         cfg_args.extend(req.extra_args.iter().cloned());
 
@@ -1008,9 +1085,10 @@ pub fn run_cc_lint_format(req: &CcLintFormatRequest, ctx: &CallContext) -> Resul
         "clang-tidy" => {
             let bin = require_tool("clang-tidy")?;
             let mut args: Vec<String> = Vec::new();
-            if let Some(db_dir) = find_compile_db_dir(&req.workspace, req.build_dir.as_deref()) {
+            let db_dir = find_compile_db_dir(&req.workspace, req.build_dir.as_deref());
+            if let Some(db) = &db_dir {
                 args.push("-p".into());
-                args.push(db_dir.display().to_string());
+                args.push(db.display().to_string());
             }
             if !has_clang_tidy_config(&resolved_files, &req.workspace) {
                 args.push("-checks=clang-analyzer-*,bugprone-*,performance-*,portability-*".into());
@@ -1020,6 +1098,14 @@ pub fn run_cc_lint_format(req: &CcLintFormatRequest, ctx: &CallContext) -> Resul
                 args.push("--fix-errors".into());
             }
             args.extend(resolved_files.iter().map(|f| f.display().to_string()));
+            if db_dir.is_none() {
+                args.push("--".into());
+                if resolved_files.iter().any(|f| is_cpp_source(f)) {
+                    args.push("-std=c++20".into());
+                } else {
+                    args.push("-std=c17".into());
+                }
+            }
             let mut cmd = Command::new(&bin);
             cmd.args(&args).current_dir(&req.workspace);
             let cap = run_cmd(&mut cmd, req.timeout, "clang-tidy", None, ctx)?;
@@ -1067,19 +1153,31 @@ pub struct ProgramRequest {
 
 pub fn resolve_program(program: &Path, cwd: &Path) -> Result<PathBuf, String> {
     if program.is_absolute() {
-        return program
-            .is_file()
-            .then(|| program.to_path_buf())
-            .ok_or_else(|| format!("program does not exist: {}", program.display()));
+        if !program.is_file() {
+            return Err(format!("program does not exist: {}", program.display()));
+        }
+        if !is_executable(program) {
+            return Err(format!(
+                "program is not executable: {} (check permissions / chmod +x)",
+                program.display()
+            ));
+        }
+        return Ok(program.to_path_buf());
     }
     let joined = cwd.join(program);
-    if joined.is_file() {
+    if is_executable(&joined) {
         return Ok(joined);
     }
     if program.components().count() == 1 {
         if let Some(found) = find_tool(&program.to_string_lossy()) {
             return Ok(found);
         }
+    }
+    if joined.is_file() {
+        return Err(format!(
+            "program is not executable: {} (check permissions / chmod +x)",
+            joined.display()
+        ));
     }
     Err(format!("program not found: {} (checked {})", program.display(), joined.display()))
 }
@@ -1124,7 +1222,7 @@ pub fn run_program(req: &ProgramRequest, ctx: &CallContext) -> Result<ToolchainR
 }
 
 // ---------------------------------------------------------------------------
-// debug_run (LLDB batch mode)
+// debug_run (LLDB batch mode with GDB fallback)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -1134,6 +1232,7 @@ pub struct DebugRequest {
     pub cwd: PathBuf,
     pub breakpoints: Vec<String>,
     pub commands: Vec<String>,
+    pub debugger: Option<String>,
     pub timeout: Duration,
 }
 
@@ -1144,6 +1243,8 @@ pub struct DebugReport {
     pub debugger: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_status: Option<i32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub backtrace: Vec<Frame>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1184,6 +1285,22 @@ fn lldb_args(req: &DebugRequest, program: &Path) -> Vec<String> {
     }
     args.push("-o".into());
     args.push("run".into());
+    // In `lldb --batch`, `-k` (`--one-line-on-crash`) ONLY runs on crashes, NOT on
+    // breakpoints. When breakpoints are requested, run the inspection commands via `-o`
+    // (after `run` stops at the breakpoint) AND also attach `-k` in case the target
+    // crashes before hitting the breakpoint.
+    if !req.breakpoints.is_empty() {
+        args.push("-o".into());
+        args.push("thread backtrace".into());
+        args.push("-o".into());
+        args.push("frame variable".into());
+        for extra in &req.commands {
+            args.push("-o".into());
+            args.push(extra.clone());
+        }
+        args.push("-o".into());
+        args.push("quit".into());
+    }
     args.push("-k".into());
     args.push("thread backtrace".into());
     args.push("-k".into());
@@ -1200,7 +1317,49 @@ fn lldb_args(req: &DebugRequest, program: &Path) -> Vec<String> {
     args
 }
 
-fn debug_summary(o: &LldbOutcome, timed_out: bool, cancelled: bool, timeout: Duration) -> String {
+fn gdb_args(req: &DebugRequest, program: &Path) -> Vec<String> {
+    let mut args = vec![
+        "--batch".into(),
+        "-nx".into(),
+        "-ex".into(),
+        "set pagination off".into(),
+        "-ex".into(),
+        "set confirm off".into(),
+    ];
+    for bp in &req.breakpoints {
+        args.push("-ex".into());
+        args.push(format!("break {}", bp.trim()));
+    }
+    args.push("-ex".into());
+    args.push("run".into());
+    args.push("-ex".into());
+    args.push("bt".into());
+    args.push("-ex".into());
+    args.push(format!("echo {GDB_VARS_BEGIN}\\n"));
+    args.push("-ex".into());
+    args.push("info args".into());
+    args.push("-ex".into());
+    args.push("info locals".into());
+    args.push("-ex".into());
+    args.push(format!("echo {GDB_VARS_END}\\n"));
+    for extra in &req.commands {
+        args.push("-ex".into());
+        args.push(extra.clone());
+    }
+    args.push("--args".into());
+    args.push(program.display().to_string());
+    args.extend(req.args.iter().cloned());
+    args
+}
+
+fn debug_summary(
+    o: &LldbOutcome,
+    ok: bool,
+    timed_out: bool,
+    cancelled: bool,
+    timeout: Duration,
+    transcript: &str,
+) -> String {
     if cancelled {
         return "debug_run cancelled.".into();
     }
@@ -1224,22 +1383,57 @@ fn debug_summary(o: &LldbOutcome, timed_out: bool, cancelled: bool, timeout: Dur
     if let Some(code) = o.exit_status {
         return format!("program exited with status {code}.");
     }
+    if !ok {
+        let detail = first_error_line(&[transcript])
+            .map(|l| format!(": {}", clip_line(&l, 160)))
+            .unwrap_or_else(|| ": debugger failed to launch target".into());
+        return format!("debug_run failed{detail}");
+    }
     "debug session completed.".into()
+}
+
+fn resolve_debugger(requested: Option<&str>) -> Result<(PathBuf, bool), String> {
+    match requested.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("lldb") => Ok((require_tool("lldb")?, false)),
+        Some("gdb") => Ok((require_tool("gdb")?, true)),
+        Some(other) => Err(format!("unsupported debugger `{other}` (use `lldb` or `gdb`)")),
+        None => {
+            if let Some(lldb) = find_tool("lldb") {
+                Ok((lldb, false))
+            } else if let Some(gdb) = find_tool("gdb") {
+                Ok((gdb, true))
+            } else {
+                Err("neither `lldb` nor `gdb` found on PATH".into())
+            }
+        }
+    }
 }
 
 pub fn run_debug(req: &DebugRequest, ctx: &CallContext) -> Result<DebugReport, String> {
     let exe = resolve_program(&req.program, &req.cwd)?;
-    let lldb = require_tool("lldb")?;
-    let args = lldb_args(req, &exe);
+    let (debugger, is_gdb) = resolve_debugger(req.debugger.as_deref())?;
+    let args = if is_gdb {
+        gdb_args(req, &exe)
+    } else {
+        lldb_args(req, &exe)
+    };
 
-    let mut cmd = Command::new(&lldb);
+    let mut cmd = Command::new(&debugger);
     cmd.args(&args).current_dir(&req.cwd);
-    let cap = run_cmd(&mut cmd, req.timeout, "lldb", None, ctx)?;
+    let label = if is_gdb { "gdb" } else { "lldb" };
+    let cap = run_cmd(&mut cmd, req.timeout, label, None, ctx)?;
     let transcript_full = clean_text(&format!("{}\n{}", cap.stdout, cap.stderr));
-    let outcome = parse_lldb(&transcript_full);
+    let outcome = if is_gdb {
+        parse_gdb(&transcript_full)
+    } else {
+        parse_lldb(&transcript_full)
+    };
 
     let parsed_useful = outcome.stop_reason.is_some() || !outcome.backtrace.is_empty() || outcome.exit_status.is_some();
-    let keep_transcript = ctx.verbose || !req.commands.is_empty() || !parsed_useful;
+    // Both LLDB and GDB exit with status 1 when post-`run` commands (`bt`) run after a clean exit,
+    // so check whether the target actually launched/stopped/exited rather than raw debugger rc alone.
+    let ok = !cap.timed_out() && !cap.cancelled && (outcome.launched || outcome.exit_status.is_some());
+    let keep_transcript = ctx.verbose || !req.commands.is_empty() || !parsed_useful || !ok;
     let (transcript, transcript_omitted) = if keep_transcript {
         let (t, _) = truncate_tail(&transcript_full, MAX_STDOUT_CHARS);
         (t, false)
@@ -1247,12 +1441,13 @@ pub fn run_debug(req: &DebugRequest, ctx: &CallContext) -> Result<DebugReport, S
         (String::new(), !transcript_full.trim().is_empty())
     };
 
-    let summary = debug_summary(&outcome, cap.timed_out(), cap.cancelled, req.timeout);
+    let summary = debug_summary(&outcome, ok, cap.timed_out(), cap.cancelled, req.timeout, &transcript_full);
     Ok(DebugReport {
-        ok: !cap.timed_out() && !cap.cancelled,
+        ok,
         summary,
-        debugger: lldb.display().to_string(),
+        debugger: debugger.display().to_string(),
         stop_reason: outcome.stop_reason,
+        exit_status: outcome.exit_status,
         backtrace: outcome.backtrace,
         variables: outcome.variables,
         timed_out: cap.timed_out(),
@@ -1261,4 +1456,175 @@ pub fn run_debug(req: &DebugRequest, ctx: &CallContext) -> Result<DebugReport, S
         transcript,
         transcript_omitted,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn resolve_program_prefers_path_over_non_executable_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Create a non-executable regular file named "sh" in cwd.
+        let fake = tmp.path().join("sh");
+        std::fs::write(&fake, "not executable").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Bare "sh" should resolve to system `/bin/sh` or `/usr/bin/sh`, not the non-executable file.
+        let resolved = resolve_program(Path::new("sh"), tmp.path()).unwrap();
+        assert_ne!(resolved, fake);
+        assert!(is_executable(&resolved));
+
+        // Explicit relative "./sh" must return a clear non-executable error.
+        let err = resolve_program(Path::new("./sh"), tmp.path()).unwrap_err();
+        assert!(err.contains("not executable"), "{err}");
+    }
+
+    #[test]
+    fn cc_build_gnu_ld_error_and_compile_only_multi_file() {
+        if find_tool("clang").is_none() && find_tool("gcc").is_none() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = CallContext::default();
+
+        // 1. GNU ld undefined reference is extracted (not hidden behind generic driver error).
+        let link_c = tmp.path().join("link_err.c");
+        std::fs::write(
+            &link_c,
+            "extern void missing_fn(void);\nint main(void) { missing_fn(); return 0; }\n",
+        )
+        .unwrap();
+        let rep = run_cc_build(
+            &CcBuildRequest {
+                workspace: tmp.path().to_path_buf(),
+                files: vec![link_c],
+                output: None,
+                build_dir: "build".into(),
+                build_type: "Debug".into(),
+                target: None,
+                static_link: None,
+                reconfigure: false,
+                extra_args: Vec::new(),
+                timeout: Duration::from_secs(30),
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert!(!rep.ok);
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("linker") && d.message.contains("missing_fn")),
+            "{rep:?}"
+        );
+
+        // 2. Compile-only `-c` with 2 source files does not inject `-o` and succeeds.
+        let a_c = tmp.path().join("a.c");
+        let b_c = tmp.path().join("b.c");
+        std::fs::write(&a_c, "int a(void) { return 1; }\n").unwrap();
+        std::fs::write(&b_c, "int b(void) { return 2; }\n").unwrap();
+        let rep = run_cc_build(
+            &CcBuildRequest {
+                workspace: tmp.path().to_path_buf(),
+                files: vec![a_c, b_c],
+                output: None,
+                build_dir: "build".into(),
+                build_type: "Debug".into(),
+                target: None,
+                static_link: None,
+                reconfigure: false,
+                extra_args: vec!["-c".into()],
+                timeout: Duration::from_secs(30),
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert!(rep.ok, "{rep:?}");
+    }
+
+    #[test]
+    fn debug_run_breakpoints_crashes_invalid_target_and_gdb_fallback() {
+        if find_tool("clang").is_none() && find_tool("gcc").is_none() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = CallContext::default();
+        let src = tmp.path().join("dbg.c");
+        std::fs::write(
+            &src,
+            "int helper(int x) { int y = x * 2; return y + 1; }\nint main(void) { return helper(20) - 41; }\n",
+        )
+        .unwrap();
+        let build = run_cc_build(
+            &CcBuildRequest {
+                workspace: tmp.path().to_path_buf(),
+                files: vec![src],
+                output: None,
+                build_dir: "build".into(),
+                build_type: "Debug".into(),
+                target: None,
+                static_link: None,
+                reconfigure: false,
+                extra_args: Vec::new(),
+                timeout: Duration::from_secs(30),
+            },
+            &ctx,
+        )
+        .unwrap();
+        let bin = build.output.unwrap();
+
+        for dbg_name in ["lldb", "gdb"] {
+            if find_tool(dbg_name).is_none() {
+                continue;
+            }
+            let rep = run_debug(
+                &DebugRequest {
+                    program: bin.clone(),
+                    args: Vec::new(),
+                    cwd: tmp.path().to_path_buf(),
+                    breakpoints: vec!["helper".into()],
+                    commands: vec!["p x".into()],
+                    debugger: Some(dbg_name.into()),
+                    timeout: Duration::from_secs(20),
+                },
+                &ctx,
+            )
+            .unwrap();
+            assert!(rep.ok, "{dbg_name}: {rep:?}");
+            assert!(rep.backtrace.len() >= 2, "{dbg_name} missing full backtrace: {rep:?}");
+            assert!(
+                rep.variables.iter().any(|v| v.contains("x = 20")),
+                "{dbg_name} missing locals/args: {rep:?}"
+            );
+            assert!(rep.transcript.contains("20"), "{dbg_name} missing p x output: {rep:?}");
+
+            // Non-ELF executable file must report ok: false.
+            let bad = tmp.path().join("bad_exe");
+            std::fs::write(&bad, "not an elf binary\n").unwrap();
+            std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let bad_rep = run_debug(
+                &DebugRequest {
+                    program: bad,
+                    args: Vec::new(),
+                    cwd: tmp.path().to_path_buf(),
+                    breakpoints: Vec::new(),
+                    commands: Vec::new(),
+                    debugger: Some(dbg_name.into()),
+                    timeout: Duration::from_secs(20),
+                },
+                &ctx,
+            )
+            .unwrap();
+            assert!(!bad_rep.ok, "{dbg_name} must fail on non-ELF: {bad_rep:?}");
+        }
+    }
+
+    #[test]
+    fn has_sanitizer_flag_catches_cmake_wrapped_flags() {
+        assert!(has_sanitizer_flag(&["-fsanitize=address".into()]));
+        assert!(has_sanitizer_flag(&["-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined".into()]));
+        assert!(!has_sanitizer_flag(&["-O2".into()]));
+    }
 }

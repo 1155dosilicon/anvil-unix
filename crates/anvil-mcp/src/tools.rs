@@ -6,7 +6,7 @@ use std::time::Duration;
 use anvil_agents::{detect_all, skills as agent_skills, AgentContext};
 use anvil_core::doctor::run_system_doctor;
 use anvil_core::{AnvilLayout, EnvMode};
-use anvil_lsp::{LanguageKind, LspPool};
+use anvil_lsp::{clean_posix_path, LanguageKind, LspPool};
 use serde_json::{json, Value};
 
 use crate::toolchain::{
@@ -47,12 +47,27 @@ fn rank_workspace_symbols(
     workspace: &Path,
     include_external: bool,
 ) -> RankedSymbols {
-    let mut ws = path_key(workspace);
-    if !ws.ends_with('/') {
-        ws.push('/');
+    let mut prefixes = Vec::new();
+    let mut push_prefix = |p: &Path| {
+        let mut s = path_key(p);
+        if !s.ends_with('/') {
+            s.push('/');
+        }
+        if !prefixes.contains(&s) {
+            prefixes.push(s);
+        }
+    };
+    push_prefix(&clean_posix_path(workspace));
+    if let Ok(canon) = std::fs::canonicalize(workspace) {
+        push_prefix(&canon);
     }
     let q = query.to_lowercase();
-    let in_ws = |s: &anvil_lsp::SymbolItem| s.file.as_deref().is_some_and(|f| path_key(f).starts_with(&ws));
+    let in_ws = |s: &anvil_lsp::SymbolItem| {
+        s.file.as_deref().is_some_and(|f| {
+            let fk = path_key(f);
+            prefixes.iter().any(|ws| fk.starts_with(ws))
+        })
+    };
     let name_rank = |s: &anvil_lsp::SymbolItem| {
         let n = s.name.to_lowercase();
         if q.is_empty() || n == q {
@@ -257,6 +272,7 @@ impl ToolRegistry {
                         "file": { "type": "string", "description": "Single source (alias)." },
                         "workspace": { "type": "string", "description": "Working dir." },
                         "build_dir": { "type": "string", "description": "Dir with compile_commands.json." },
+                        "timeout_secs": { "type": "integer", "description": "Timeout s (120)." },
                         "verbose": { "type": "boolean", "description": VERBOSE_PROP }
                     },
                     "required": ["tool"]
@@ -281,8 +297,8 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "debug_run",
-                "description": "Run a binary under LLDB (batch). Stops at breakpoints or crash; returns stop_reason, backtrace and frame-0 variables.",
-                "annotations": annotations("Debug with LLDB", false, true, false),
+                "description": "Batch debug under LLDB (or GDB fallback). Stops at breakpoints/crash; returns stop_reason, backtrace, variables.",
+                "annotations": annotations("Debug (LLDB/GDB)", false, true, false),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -290,9 +306,10 @@ impl ToolRegistry {
                         "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments." },
                         "workspace": { "type": "string", "description": "Working dir." },
                         "breakpoints": { "type": "array", "items": { "type": "string" }, "description": "`file:line` or function names." },
-                        "commands": { "type": "array", "items": { "type": "string" }, "description": "Extra LLDB commands at stop." },
+                        "commands": { "type": "array", "items": { "type": "string" }, "description": "Extra commands at stop." },
+                        "debugger": { "type": "string", "enum": ["lldb", "gdb"], "description": "Auto: lldb, fallback gdb." },
                         "timeout_secs": { "type": "integer", "description": "Timeout s (60)." },
-                        "verbose": { "type": "boolean", "description": "Full transcript (omitted when parsed and no commands)." }
+                        "verbose": { "type": "boolean", "description": "Full transcript." }
                     },
                     "required": ["program"]
                 }
@@ -424,13 +441,13 @@ impl ToolRegistry {
             "cc_lint_format" => self.call_cc_lint_format(args, ctx),
             "run_program" => self.call_run_program(args, ctx),
             "debug_run" => self.call_debug_run(args, ctx),
-            "lsp_diagnostics" => self.call_lsp_diagnostics(args),
+            "lsp_diagnostics" => self.call_lsp_diagnostics(args, ctx),
             "lsp_hover" => self.call_lsp_hover(args, ctx),
-            "lsp_definition" => self.call_lsp_definition(args),
-            "lsp_references" => self.call_lsp_references(args),
-            "lsp_symbols" => self.call_lsp_symbols(args),
+            "lsp_definition" => self.call_lsp_definition(args, ctx),
+            "lsp_references" => self.call_lsp_references(args, ctx),
+            "lsp_symbols" => self.call_lsp_symbols(args, ctx),
             "lsp_rename" => self.call_lsp_rename(args, ctx),
-            "lsp_code_actions" => self.call_lsp_code_actions(args),
+            "lsp_code_actions" => self.call_lsp_code_actions(args, ctx),
             "skill_list" => self.call_skill_list(),
             "skill_read" => self.call_skill_read(args),
             other => ToolCallOutcome::err(format!("unknown tool '{other}' (call tools/list to see valid tools)")),
@@ -439,11 +456,12 @@ impl ToolRegistry {
 
     fn absolute(&self, p: &str) -> PathBuf {
         let p = PathBuf::from(p);
-        if p.is_absolute() {
+        let raw = if p.is_absolute() {
             p
         } else {
             self.default_workspace.join(p)
-        }
+        };
+        clean_posix_path(&raw)
     }
 
     fn resolve_workspace(&self, args: &Value) -> PathBuf {
@@ -503,13 +521,17 @@ impl ToolRegistry {
         let Some(action) = str_arg(args, "action") else {
             return ToolCallOutcome::err("missing required parameter `action`");
         };
+        let extra_args = match string_vec_checked(args, "extra_args") {
+            Ok(v) => v,
+            Err(e) => return ToolCallOutcome::err(e),
+        };
         let req = CargoRequest {
             action: action.to_string(),
             workspace: self.resolve_workspace(args),
             release: bool_arg(args, "release").unwrap_or(false),
             package: str_arg(args, "package").map(str::to_string),
             test_filter: str_arg(args, "test_filter").map(str::to_string),
-            extra_args: string_vec(args, "extra_args"),
+            extra_args,
             timeout: timeout_arg(args, 180),
         };
         match run_cargo(&req, ctx) {
@@ -518,8 +540,8 @@ impl ToolRegistry {
         }
     }
 
-    fn cc_build_request(&self, args: &Value, files: Vec<PathBuf>) -> CcBuildRequest {
-        CcBuildRequest {
+    fn cc_build_request(&self, args: &Value, files: Vec<PathBuf>) -> Result<CcBuildRequest, String> {
+        Ok(CcBuildRequest {
             workspace: self.workspace_near(args, files.first().map(PathBuf::as_path)),
             files,
             output: str_arg(args, "output").map(PathBuf::from),
@@ -528,23 +550,27 @@ impl ToolRegistry {
             target: str_arg(args, "target").map(str::to_string),
             static_link: bool_arg(args, "static_link"),
             reconfigure: bool_arg(args, "reconfigure").unwrap_or(false),
-            extra_args: string_vec(args, "extra_args"),
+            extra_args: string_vec_checked(args, "extra_args")?,
             timeout: timeout_arg(args, 180),
-        }
+        })
     }
 
     fn call_cc_build(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
-        let mut files: Vec<PathBuf> = string_vec(args, "files")
-            .iter()
-            .map(|f| self.absolute_if(f, args))
-            .collect();
+        let raw_files = match string_vec_checked(args, "files") {
+            Ok(v) => v,
+            Err(e) => return ToolCallOutcome::err(e),
+        };
+        let mut files: Vec<PathBuf> = raw_files.iter().map(|f| self.absolute_if(f, args)).collect();
         if let Some(f) = str_arg(args, "file") {
             let f = self.absolute_if(f, args);
             if !files.contains(&f) {
                 files.insert(0, f);
             }
         }
-        let req = self.cc_build_request(args, files);
+        let req = match self.cc_build_request(args, files) {
+            Ok(r) => r,
+            Err(e) => return ToolCallOutcome::err(e),
+        };
         match run_cc_build(&req, ctx) {
             Ok(report) => ToolCallOutcome::report(report.ok, &report),
             Err(e) => ToolCallOutcome::err(e),
@@ -554,16 +580,21 @@ impl ToolRegistry {
     /// Relative source paths are relative to `workspace` when given, else to the server workspace.
     fn absolute_if(&self, f: &str, args: &Value) -> PathBuf {
         let p = PathBuf::from(f);
-        if p.is_absolute() {
+        let raw = if p.is_absolute() {
             p
         } else {
             self.resolve_workspace(args).join(p)
-        }
+        };
+        clean_posix_path(&raw)
     }
 
     fn call_cc_test(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
+        let build = match self.cc_build_request(args, Vec::new()) {
+            Ok(b) => b,
+            Err(e) => return ToolCallOutcome::err(e),
+        };
         let req = CcTestRequest {
-            build: self.cc_build_request(args, Vec::new()),
+            build,
             build_first: bool_arg(args, "build").unwrap_or(true),
             filter: str_arg(args, "filter").map(str::to_string),
         };
@@ -577,7 +608,10 @@ impl ToolRegistry {
         let Some(tool) = str_arg(args, "tool") else {
             return ToolCallOutcome::err("missing required parameter `tool`");
         };
-        let mut files = string_vec(args, "files");
+        let mut files = match string_vec_checked(args, "files") {
+            Ok(v) => v,
+            Err(e) => return ToolCallOutcome::err(e),
+        };
         if let Some(f) = str_arg(args, "file") {
             let f = f.to_string();
             if !files.contains(&f) {
@@ -587,13 +621,14 @@ impl ToolRegistry {
         if files.is_empty() {
             return ToolCallOutcome::err("missing required parameter `files` (or `file`)");
         }
+        let anchor = files.first().map(PathBuf::from);
         let req = CcLintFormatRequest {
-            workspace: self.resolve_workspace(args),
+            workspace: self.workspace_near(args, anchor.as_deref()),
             tool: tool.to_string(),
             mode: str_arg(args, "mode").unwrap_or("check").to_string(),
             files,
             build_dir: str_arg(args, "build_dir").map(str::to_string),
-            timeout: Duration::from_secs(120),
+            timeout: timeout_arg(args, 120),
         };
         match run_cc_lint_format(&req, ctx) {
             Ok(report) => ToolCallOutcome::report(report.ok, &report),
@@ -613,9 +648,13 @@ impl ToolRegistry {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
+        let prog_args = match string_vec_checked(args, "args") {
+            Ok(v) => v,
+            Err(e) => return ToolCallOutcome::err(e),
+        };
         let req = ProgramRequest {
             program,
-            args: string_vec(args, "args"),
+            args: prog_args,
             cwd,
             stdin: args.get("stdin").and_then(Value::as_str).map(str::to_string),
             timeout: timeout_arg(args, 30),
@@ -631,12 +670,25 @@ impl ToolRegistry {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
+        let prog_args = match string_vec_checked(args, "args") {
+            Ok(v) => v,
+            Err(e) => return ToolCallOutcome::err(e),
+        };
+        let breakpoints = match string_vec_checked(args, "breakpoints") {
+            Ok(v) => v,
+            Err(e) => return ToolCallOutcome::err(e),
+        };
+        let commands = match string_vec_checked(args, "commands") {
+            Ok(v) => v,
+            Err(e) => return ToolCallOutcome::err(e),
+        };
         let req = DebugRequest {
             program,
-            args: string_vec(args, "args"),
+            args: prog_args,
             cwd,
-            breakpoints: string_vec(args, "breakpoints"),
-            commands: string_vec(args, "commands"),
+            breakpoints,
+            commands,
+            debugger: str_arg(args, "debugger").map(str::to_string),
             timeout: timeout_arg(args, 60),
         };
         match run_debug(&req, ctx) {
@@ -661,7 +713,7 @@ impl ToolRegistry {
         Ok((self.absolute(file), line, col))
     }
 
-    fn call_lsp_diagnostics(&self, args: &Value) -> ToolCallOutcome {
+    fn call_lsp_diagnostics(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
         let Some(file) = str_arg(args, "file") else {
             return ToolCallOutcome::err("missing required parameter `file`");
         };
@@ -670,7 +722,7 @@ impl ToolRegistry {
             .get("wait_ms")
             .and_then(Value::as_u64)
             .map(|ms| Duration::from_millis(ms.clamp(50, 120_000)));
-        match self.lsp.diagnostics(&path, wait) {
+        match self.lsp.diagnostics_with_cancel(&path, wait, Some(&ctx.cancel)) {
             Ok(res) => {
                 let errors = res.items.iter().filter(|d| d.severity == "error").count();
                 let warnings = res.items.iter().filter(|d| d.severity == "warning").count();
@@ -698,7 +750,7 @@ impl ToolRegistry {
             Err(e) => return ToolCallOutcome::err(e),
         };
         if bool_arg(args, "expand_macro").unwrap_or(false) {
-            return match self.lsp.expand_macro(&path, line, col) {
+            return match self.lsp.expand_macro_with_cancel(&path, line, col, Some(&ctx.cancel)) {
                 Ok(expanded) => {
                     let empty = expanded.is_none();
                     let mut truncated = false;
@@ -723,7 +775,7 @@ impl ToolRegistry {
                 Err(e) => ToolCallOutcome::err(e.to_string()),
             };
         }
-        match self.lsp.hover(&path, line, col) {
+        match self.lsp.hover_with_cancel(&path, line, col, Some(&ctx.cancel)) {
             Ok(hover) => {
                 let empty = hover.is_none();
                 let payload = json!({ "ok": true, "file": path, "line": line, "col": col, "hover": hover });
@@ -733,12 +785,12 @@ impl ToolRegistry {
         }
     }
 
-    fn call_lsp_definition(&self, args: &Value) -> ToolCallOutcome {
+    fn call_lsp_definition(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
         let (path, line, col) = match self.resolve_position(args) {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
-        match self.lsp.definition(&path, line, col) {
+        match self.lsp.definition_with_cancel(&path, line, col, Some(&ctx.cancel)) {
             Ok(locations) => {
                 let empty = locations.is_empty();
                 let payload = json!({ "ok": true, "count": locations.len(), "locations": locations });
@@ -748,13 +800,16 @@ impl ToolRegistry {
         }
     }
 
-    fn call_lsp_references(&self, args: &Value) -> ToolCallOutcome {
+    fn call_lsp_references(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
         let (path, line, col) = match self.resolve_position(args) {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
         let include_decl = bool_arg(args, "include_declaration").unwrap_or(true);
-        match self.lsp.references(&path, line, col, include_decl) {
+        match self
+            .lsp
+            .references_with_cancel(&path, line, col, include_decl, Some(&ctx.cancel))
+        {
             Ok(mut locations) => {
                 let total = locations.len();
                 let truncated = total > MAX_REFS;
@@ -766,10 +821,10 @@ impl ToolRegistry {
         }
     }
 
-    fn call_lsp_symbols(&self, args: &Value) -> ToolCallOutcome {
+    fn call_lsp_symbols(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
         if let Some(file) = str_arg(args, "file") {
             let path = self.absolute(file);
-            return match self.lsp.document_symbols(&path) {
+            return match self.lsp.document_symbols_with_cancel(&path, Some(&ctx.cancel)) {
                 Ok(symbols) => {
                     let empty = symbols.is_empty();
                     let payload = json!({
@@ -792,7 +847,10 @@ impl ToolRegistry {
         let ws = self.resolve_workspace(args);
         let hint = str_arg(args, "language").and_then(LanguageKind::parse_hint);
         let include_external = bool_arg(args, "include_external").unwrap_or(false);
-        match self.lsp.workspace_symbols(query, Some(&ws), hint) {
+        match self
+            .lsp
+            .workspace_symbols_with_cancel(query, Some(&ws), hint, Some(&ctx.cancel))
+        {
             Ok(symbols) => {
                 let ranked = rank_workspace_symbols(symbols, query, &ws, include_external);
                 let total = ranked.symbols.len();
@@ -829,7 +887,10 @@ impl ToolRegistry {
             return ToolCallOutcome::err("missing required parameter `new_name`");
         };
         let apply = bool_arg(args, "apply").unwrap_or(true);
-        match self.lsp.rename(&path, line, col, new_name, apply) {
+        match self
+            .lsp
+            .rename_with_cancel(&path, line, col, new_name, apply, Some(&ctx.cancel))
+        {
             Ok(mut outcome) => {
                 if outcome.applied && !ctx.verbose {
                     outcome.edits.clear();
@@ -853,7 +914,7 @@ impl ToolRegistry {
         }
     }
 
-    fn call_lsp_code_actions(&self, args: &Value) -> ToolCallOutcome {
+    fn call_lsp_code_actions(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
         let (path, line, col) = match self.resolve_position(args) {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
@@ -865,10 +926,23 @@ impl ToolRegistry {
         } else {
             raw_end_col
         };
-        let index = args.get("apply").and_then(Value::as_u64).map(|i| i as usize);
+        let index = match args.get("apply") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64() {
+                Some(i) => Some(i as usize),
+                None => {
+                    return ToolCallOutcome::err(
+                        "invalid parameter `apply`: expected a 0-based action index integer (omit `apply` to list actions)",
+                    );
+                }
+            },
+        };
         let title = str_arg(args, "title");
         if index.is_none() && title.is_none() {
-            return match self.lsp.code_actions(&path, (line, col), (end_line, end_col)) {
+            return match self
+                .lsp
+                .code_actions_with_cancel(&path, (line, col), (end_line, end_col), Some(&ctx.cancel))
+            {
                 Ok(actions) => {
                     let empty = actions.is_empty();
                     let mut payload = json!({
@@ -884,10 +958,14 @@ impl ToolRegistry {
                 Err(e) => ToolCallOutcome::err(e.to_string()),
             };
         }
-        match self
-            .lsp
-            .apply_code_action(&path, (line, col), (end_line, end_col), index, title)
-        {
+        match self.lsp.apply_code_action_with_cancel(
+            &path,
+            (line, col),
+            (end_line, end_col),
+            index,
+            title,
+            Some(&ctx.cancel),
+        ) {
             Ok(outcome) => {
                 let mut payload = serde_json::to_value(&outcome).expect("code action outcome serializes");
                 payload["ok"] = json!(true);
@@ -954,20 +1032,29 @@ impl ToolRegistry {
     }
 }
 
-/// Doctor report reduced to what an agent acts on: missing tools, smoke tests and agent status.
+/// Doctor report reduced to what an agent acts on: missing/broken tools, smoke tests and agent status.
 fn compact_doctor(r: &Value) -> Value {
     let tools = r["tools"].as_array().cloned().unwrap_or_default();
     let found = tools.iter().filter(|t| t["found"].as_bool() == Some(true)).count();
+    let broken: Vec<Value> = tools
+        .iter()
+        .filter(|t| t.get("error").and_then(Value::as_str).is_some())
+        .map(|t| json!({ "name": t["name"], "error": t["error"] }))
+        .collect();
+    let mut tools_summary = json!({
+        "found": found,
+        "total": tools.len(),
+        "missing_required": r["missing_required"],
+        "missing_optional": r["missing_optional"],
+    });
+    if !broken.is_empty() {
+        tools_summary["broken"] = json!(broken);
+    }
     let mut out = json!({
         "ok": r["ok"],
         "anvil_version": r["anvil_version"],
         "platform": r["platform"],
-        "tools": {
-            "found": found,
-            "total": tools.len(),
-            "missing_required": r["missing_required"],
-            "missing_optional": r["missing_optional"],
-        },
+        "tools": tools_summary,
         "agents": {
             "detected": r["agents"]["detected"],
             "configured": r["agents"]["configured"]
@@ -1011,11 +1098,25 @@ fn extract_position(args: &Value) -> Result<(&str, u32, u32), String> {
     Ok((file, line, col))
 }
 
-fn string_vec(args: &Value, key: &str) -> Vec<String> {
-    args.get(key)
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
-        .unwrap_or_default()
+fn string_vec_checked(args: &Value, key: &str) -> Result<Vec<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                match item.as_str() {
+                    Some(s) => out.push(s.to_string()),
+                    None => {
+                        return Err(format!(
+                            "invalid parameter `{key}`: every element must be a string"
+                        ))
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!("invalid parameter `{key}`: expected an array of strings")),
+    }
 }
 
 /// Truncate an oversized macro expansion at a UTF-8 newline boundary; returns `true` if cut.
@@ -1093,12 +1194,27 @@ mod tests {
             EnvMode::Sandbox(tmp.path().join("sandbox")),
         );
 
-        // Relative LSP position resolves against default_workspace.
+        // Relative LSP position resolves against default_workspace and normalizes `./` and `..`.
         let (resolved, line, col) = registry
-            .resolve_position(&json!({ "file": "src/main.rs", "line": 3, "col": 5 }))
+            .resolve_position(&json!({ "file": "./src/../src/main.rs", "line": 3, "col": 5 }))
             .unwrap();
         assert_eq!(resolved, ws.join("src/main.rs"));
         assert_eq!((line, col), (3, 5));
+
+        // Wrong parameter types return explicit validation errors instead of silent fallbacks.
+        let bad_apply = registry.call_tool(
+            "lsp_code_actions",
+            &json!({ "file": "main.rs", "line": 1, "col": 1, "apply": true }),
+        );
+        assert!(bad_apply.is_error);
+        assert!(bad_apply.payload["error"].as_str().unwrap().contains("index integer"));
+
+        let bad_extra = registry.call_tool(
+            "rust_cargo",
+            &json!({ "action": "check", "extra_args": "--all" }),
+        );
+        assert!(bad_extra.is_error);
+        assert!(bad_extra.payload["error"].as_str().unwrap().contains("array of strings"));
 
         // lsp_symbols({}) without `file` or `query` returns a clear usage error.
         let sym = registry.call_tool("lsp_symbols", &json!({}));

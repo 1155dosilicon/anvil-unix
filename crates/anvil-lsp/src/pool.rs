@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,7 @@ use crate::edit::{
 };
 use crate::error::{LspError, Result};
 use crate::types::{discover_workspace_root, ExpandedMacro, HoverInfo, LanguageKind, LocationItem, SymbolItem};
+use crate::uri::clean_posix_path;
 
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const DEFAULT_INIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -158,6 +160,16 @@ impl LspPool {
     }
 
     pub fn diagnostics(&self, file: &Path, wait: Option<Duration>) -> Result<DiagnosticsResult> {
+        self.diagnostics_with_cancel(file, wait, None)
+    }
+
+    pub fn diagnostics_with_cancel(
+        &self,
+        file: &Path,
+        wait: Option<Duration>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<DiagnosticsResult> {
+        check_cancel(cancel)?;
         let abs = resolve_file(file, self.default_workspace.as_deref())?;
         let (kind, root) = self.classify_file(&abs)?;
         let client = self.client_for(kind, &root)?;
@@ -165,7 +177,7 @@ impl LspPool {
             LanguageKind::Rust => DEFAULT_RUST_DIAG_WAIT,
             LanguageKind::Cpp => DEFAULT_DIAG_WAIT,
         };
-        client.diagnostics(&abs, wait.unwrap_or(default_wait))
+        client.diagnostics_with_cancel(&abs, wait.unwrap_or(default_wait), cancel)
     }
 
     /// Why the language server for `file` cannot answer completely yet (`None` = ready
@@ -184,7 +196,7 @@ impl LspPool {
 
     /// Wait (bounded) for the server to finish loading before position queries, so a
     /// cold rust-analyzer does not answer `null`.
-    fn settle(&self, client: &LspClient, cross_file: bool) {
+    fn settle(&self, client: &LspClient, cross_file: bool, cancel: Option<&AtomicBool>) -> Result<()> {
         let budget = match (client.kind(), cross_file) {
             (LanguageKind::Rust, _) => self.ready_wait,
             // clangd answers single-file queries from the AST; cross-file ones need the index.
@@ -192,14 +204,15 @@ impl LspPool {
             (LanguageKind::Cpp, false) => Duration::ZERO,
         };
         if !budget.is_zero() {
-            client.wait_ready(budget);
+            let _ = client.wait_ready_with_cancel(budget, cancel)?;
         }
+        Ok(())
     }
 
     /// Before a cross-file query (rename, references): clangd answers from its
     /// background index, which starts only once a file is open - open `file`, wait for
     /// the index to start, then for it to finish (bounded).
-    fn settle_cross_file(&self, client: &LspClient, file: &Path) {
+    fn settle_cross_file(&self, client: &LspClient, file: &Path, cancel: Option<&AtomicBool>) -> Result<()> {
         if client.kind() == LanguageKind::Cpp {
             let _ = client.sync_document(file);
             let start = Instant::now();
@@ -207,11 +220,13 @@ impl LspPool {
                 && client.busy().is_none()
                 && start.elapsed() < INDEX_START_GRACE
             {
+                check_cancel(cancel)?;
                 std::thread::sleep(Duration::from_millis(50));
             }
-            client.wait_ready(self.ready_wait);
+            let _ = client.wait_ready_with_cancel(self.ready_wait, cancel)?;
+            Ok(())
         } else {
-            self.settle(client, true);
+            self.settle(client, true, cancel)
         }
     }
 
@@ -248,13 +263,35 @@ impl LspPool {
     }
 
     pub fn hover(&self, file: &Path, line: u32, col: u32) -> Result<Option<HoverInfo>> {
+        self.hover_with_cancel(file, line, col, None)
+    }
+
+    pub fn hover_with_cancel(
+        &self,
+        file: &Path,
+        line: u32,
+        col: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<HoverInfo>> {
+        check_cancel(cancel)?;
         let (abs, client) = self.file_client(file)?;
-        self.settle(&client, false);
-        client.hover(&abs, line, col, self.req_timeout)
+        self.settle(&client, false, cancel)?;
+        client.hover_with_cancel(&abs, line, col, self.req_timeout, cancel)
     }
 
     /// Expand the Rust macro at 1-based `(line, col)` via `rust-analyzer/expandMacro`.
     pub fn expand_macro(&self, file: &Path, line: u32, col: u32) -> Result<Option<ExpandedMacro>> {
+        self.expand_macro_with_cancel(file, line, col, None)
+    }
+
+    pub fn expand_macro_with_cancel(
+        &self,
+        file: &Path,
+        line: u32,
+        col: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<ExpandedMacro>> {
+        check_cancel(cancel)?;
         let abs = resolve_file(file, self.default_workspace.as_deref())?;
         let (kind, root) = self.classify_file(&abs)?;
         if kind != LanguageKind::Rust {
@@ -263,26 +300,54 @@ impl LspPool {
             ));
         }
         let client = self.client_for(kind, &root)?;
-        self.settle(&client, false);
-        client.expand_macro(&abs, line, col, self.req_timeout)
+        self.settle(&client, false, cancel)?;
+        client.expand_macro_with_cancel(&abs, line, col, self.req_timeout, cancel)
     }
 
     pub fn definition(&self, file: &Path, line: u32, col: u32) -> Result<Vec<LocationItem>> {
+        self.definition_with_cancel(file, line, col, None)
+    }
+
+    pub fn definition_with_cancel(
+        &self,
+        file: &Path,
+        line: u32,
+        col: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<LocationItem>> {
+        check_cancel(cancel)?;
         let (abs, client) = self.file_client(file)?;
-        self.settle(&client, false);
-        client.definition(&abs, line, col, self.req_timeout)
+        self.settle(&client, false, cancel)?;
+        client.definition_with_cancel(&abs, line, col, self.req_timeout, cancel)
     }
 
     pub fn references(&self, file: &Path, line: u32, col: u32, include_declaration: bool) -> Result<Vec<LocationItem>> {
+        self.references_with_cancel(file, line, col, include_declaration, None)
+    }
+
+    pub fn references_with_cancel(
+        &self,
+        file: &Path,
+        line: u32,
+        col: u32,
+        include_declaration: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<LocationItem>> {
+        check_cancel(cancel)?;
         let (abs, client) = self.file_client(file)?;
-        self.settle_cross_file(&client, &abs);
-        client.references(&abs, line, col, include_declaration, self.req_timeout)
+        self.settle_cross_file(&client, &abs, cancel)?;
+        client.references_with_cancel(&abs, line, col, include_declaration, self.req_timeout, cancel)
     }
 
     pub fn document_symbols(&self, file: &Path) -> Result<Vec<SymbolItem>> {
+        self.document_symbols_with_cancel(file, None)
+    }
+
+    pub fn document_symbols_with_cancel(&self, file: &Path, cancel: Option<&AtomicBool>) -> Result<Vec<SymbolItem>> {
+        check_cancel(cancel)?;
         let (abs, client) = self.file_client(file)?;
-        self.settle(&client, false);
-        client.document_symbols(&abs, self.req_timeout)
+        self.settle(&client, false, cancel)?;
+        client.document_symbols_with_cancel(&abs, self.req_timeout, cancel)
     }
 
     pub fn workspace_symbols(
@@ -291,6 +356,17 @@ impl LspPool {
         workspace: Option<&Path>,
         language_hint: Option<LanguageKind>,
     ) -> Result<Vec<SymbolItem>> {
+        self.workspace_symbols_with_cancel(query, workspace, language_hint, None)
+    }
+
+    pub fn workspace_symbols_with_cancel(
+        &self,
+        query: &str,
+        workspace: Option<&Path>,
+        language_hint: Option<LanguageKind>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<SymbolItem>> {
+        check_cancel(cancel)?;
         let (kind, root) = self.workspace_target(workspace, language_hint)?;
         let client = self.client_for(kind, &root)?;
         // clangd loads compile_commands.json, and starts its background index, only
@@ -298,26 +374,40 @@ impl LspPool {
         let primed = kind == LanguageKind::Cpp
             && client.open_document_count() == 0
             && first_compile_db_source(&root).is_some_and(|f| client.sync_document(&f).is_ok());
-        self.settle(&client, true);
-        let symbols = client.workspace_symbols(query, self.req_timeout)?;
+        self.settle(&client, true, cancel)?;
+        let symbols = client.workspace_symbols_with_cancel(query, self.req_timeout, cancel)?;
         if !primed || !symbols.is_empty() {
             return Ok(symbols);
         }
         // Indexing begins a moment after the first didOpen: wait for it to start and finish.
         let start = Instant::now();
         while client.busy().is_none() && start.elapsed() < INDEX_START_GRACE {
+            check_cancel(cancel)?;
             std::thread::sleep(Duration::from_millis(100));
         }
-        client.wait_ready(self.ready_wait.min(Duration::from_secs(20)));
-        client.workspace_symbols(query, self.req_timeout)
+        let _ = client.wait_ready_with_cancel(self.ready_wait.min(Duration::from_secs(20)), cancel)?;
+        client.workspace_symbols_with_cancel(query, self.req_timeout, cancel)
     }
 
     /// Rename the symbol at 1-based `(line, col)` across the workspace. With
     /// `apply == false` only the planned edits are returned.
     pub fn rename(&self, file: &Path, line: u32, col: u32, new_name: &str, apply: bool) -> Result<RenameOutcome> {
+        self.rename_with_cancel(file, line, col, new_name, apply, None)
+    }
+
+    pub fn rename_with_cancel(
+        &self,
+        file: &Path,
+        line: u32,
+        col: u32,
+        new_name: &str,
+        apply: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<RenameOutcome> {
+        check_cancel(cancel)?;
         let (abs, client) = self.file_client(file)?;
-        self.settle_cross_file(&client, &abs);
-        let edit = client.rename(&abs, line, col, new_name, self.req_timeout)?;
+        self.settle_cross_file(&client, &abs, cancel)?;
+        let edit = client.rename_with_cancel(&abs, line, col, new_name, self.req_timeout, cancel)?;
         if edit.is_null() {
             return Err(LspError::Invalid(format!(
                 "nothing to rename at {}:{line}:{col} (put line/col on an identifier)",
@@ -356,9 +446,20 @@ impl LspPool {
 
     /// List the code actions (quick fixes, refactorings) available for a 1-based range.
     pub fn code_actions(&self, file: &Path, start: (u32, u32), end: (u32, u32)) -> Result<Vec<CodeActionItem>> {
+        self.code_actions_with_cancel(file, start, end, None)
+    }
+
+    pub fn code_actions_with_cancel(
+        &self,
+        file: &Path,
+        start: (u32, u32),
+        end: (u32, u32),
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<CodeActionItem>> {
+        check_cancel(cancel)?;
         let (abs, client) = self.file_client(file)?;
-        self.settle(&client, false);
-        let actions = client.code_actions(&abs, start, end, self.req_timeout)?;
+        self.settle(&client, false, cancel)?;
+        let actions = client.code_actions_with_cancel(&abs, start, end, self.req_timeout, cancel)?;
         Ok(actions.iter().enumerate().map(|(i, a)| describe_action(i, a)).collect())
     }
 
@@ -371,9 +472,22 @@ impl LspPool {
         index: Option<usize>,
         title: Option<&str>,
     ) -> Result<CodeActionOutcome> {
+        self.apply_code_action_with_cancel(file, start, end, index, title, None)
+    }
+
+    pub fn apply_code_action_with_cancel(
+        &self,
+        file: &Path,
+        start: (u32, u32),
+        end: (u32, u32),
+        index: Option<usize>,
+        title: Option<&str>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<CodeActionOutcome> {
+        check_cancel(cancel)?;
         let (abs, client) = self.file_client(file)?;
-        self.settle(&client, false);
-        let actions = client.code_actions(&abs, start, end, self.req_timeout)?;
+        self.settle(&client, false, cancel)?;
+        let actions = client.code_actions_with_cancel(&abs, start, end, self.req_timeout, cancel)?;
         let picked = match (index, title) {
             (Some(i), _) => actions.get(i),
             (None, Some(t)) => {
@@ -408,33 +522,34 @@ impl LspPool {
         let title = action_title(action).to_string();
         let mut changes = Vec::new();
         let mut command_name = None;
+        client.clear_applied_tracking();
         // A bare `Command` (no CodeAction literal).
         if let Some(cmd) = action.get("command").and_then(Value::as_str) {
             command_name = Some(cmd.to_string());
-            client.execute_command(action, self.req_timeout)?;
+            client.execute_command_with_cancel(action, self.req_timeout, cancel)?;
         } else {
             let mut action = action.clone();
             if action.get("edit").is_none() && action.get("data").is_some() {
-                action = client.resolve_code_action(&action, self.req_timeout)?;
+                action = client.resolve_code_action_with_cancel(&action, self.req_timeout, cancel)?;
             }
             if let Some(edit) = action.get("edit") {
                 changes = apply_changes(&plan_workspace_edit(edit)?, &self.edit_policy(&client, &abs))?;
             }
             if let Some(cmd) = action.get("command").filter(|c| c.is_object()) {
                 command_name = cmd.get("command").and_then(Value::as_str).map(str::to_string);
-                client.execute_command(cmd, self.req_timeout)?;
+                client.execute_command_with_cancel(cmd, self.req_timeout, cancel)?;
             }
         }
-        // Edits the server pushed back through `workspace/applyEdit`.
-        let pushed = client.take_applied_files();
-        for f in &pushed {
-            if !changes.iter().any(|c: &FileChange| &c.file == f) {
-                changes.push(FileChange {
-                    file: f.clone(),
-                    kind: "edit".into(),
-                    edits: 0,
-                    new_file: None,
-                });
+        // Edits (or refusals) the server pushed back through `workspace/applyEdit`.
+        let (pushed, apply_err) = client.take_applied_result();
+        for ch in pushed {
+            if !changes.iter().any(|c: &FileChange| c.file == ch.file && c.kind == ch.kind) {
+                changes.push(ch);
+            }
+        }
+        if let Some(err) = apply_err {
+            if changes.is_empty() {
+                return Err(LspError::Edit(err));
             }
         }
         client.resync(&touched_files(&changes));
@@ -465,6 +580,7 @@ impl LspPool {
             .or_else(|| std::env::current_dir().ok())
             .ok_or_else(|| LspError::InvalidPath("cannot determine workspace directory".into()))?;
         let root = std::path::absolute(&root).unwrap_or(root);
+        let root = clean_posix_path(&root);
         let kind = language_hint
             .or_else(|| detect_workspace_language(&root))
             .ok_or_else(|| LspError::UnsupportedFile { path: root.clone() })?;
@@ -551,14 +667,22 @@ fn pool_root_key(root: &Path) -> String {
     }
 }
 
+fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(LspError::Cancelled);
+    }
+    Ok(())
+}
+
 fn resolve_file(file: &Path, default_workspace: Option<&Path>) -> Result<PathBuf> {
-    let candidate = if file.is_absolute() {
+    let raw = if file.is_absolute() {
         file.to_path_buf()
     } else if let Some(ws) = default_workspace {
         ws.join(file)
     } else {
         std::path::absolute(file).map_err(|e| LspError::InvalidPath(format!("{}: {e}", file.display())))?
     };
+    let candidate = clean_posix_path(&raw);
     if !candidate.is_file() {
         return Err(LspError::InvalidPath(format!(
             "file does not exist: {}",
@@ -572,14 +696,28 @@ fn detect_workspace_language(root: &Path) -> Option<LanguageKind> {
     if root.join("Cargo.toml").is_file() {
         return Some(LanguageKind::Rust);
     }
-    if root.join("CMakeLists.txt").is_file() || root.join("compile_commands.json").is_file() {
+    if root.join("CMakeLists.txt").is_file()
+        || root.join("compile_commands.json").is_file()
+        || root.join(".clangd").is_file()
+        || root.join("Makefile").is_file()
+        || root.join("meson.build").is_file()
+        || find_compile_commands_dir(root).is_some()
+    {
         return Some(LanguageKind::Cpp);
     }
     None
 }
 
 fn find_compile_commands_dir(root: &Path) -> Option<PathBuf> {
-    for rel in ["", "build", "out/build", "cmake-build-debug"] {
+    for rel in [
+        "",
+        "build",
+        "out/build",
+        "build-debug",
+        "build-release",
+        "cmake-build-debug",
+        "cmake-build-release",
+    ] {
         let dir = if rel.is_empty() {
             root.to_path_buf()
         } else {
@@ -635,5 +773,25 @@ mod tests {
         std::fs::create_dir_all(&proj).unwrap();
         let trailing = PathBuf::from(format!("{}/", proj.display()));
         assert_eq!(pool_root_key(&proj), pool_root_key(&trailing));
+    }
+
+    #[test]
+    fn resolve_file_normalizes_dot_segments_and_detects_makefile_cpp_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let lib = src.join("lib.rs");
+        std::fs::write(&lib, "pub fn hi() {}\n").unwrap();
+
+        assert_eq!(resolve_file(Path::new("./src/lib.rs"), Some(tmp.path())).unwrap(), lib);
+        assert_eq!(
+            resolve_file(Path::new("src/../src/lib.rs"), Some(tmp.path())).unwrap(),
+            lib
+        );
+
+        let mk = tmp.path().join("mkproj");
+        std::fs::create_dir_all(&mk).unwrap();
+        std::fs::write(mk.join("Makefile"), "all:\n\t@true\n").unwrap();
+        assert_eq!(detect_workspace_language(&mk), Some(LanguageKind::Cpp));
     }
 }

@@ -106,6 +106,24 @@ pub fn describe_crash_status(status: ExitStatus) -> Option<String> {
         let (name, desc) = describe_signal(sig);
         return Some(format!("{name} (signal {sig}): {desc}"));
     }
+    if let Some(code) = status.code() {
+        if let Some(sig) = code.checked_sub(128) {
+            if matches!(
+                sig,
+                libc::SIGILL
+                    | libc::SIGTRAP
+                    | libc::SIGABRT
+                    | libc::SIGBUS
+                    | libc::SIGFPE
+                    | libc::SIGKILL
+                    | libc::SIGSEGV
+                    | libc::SIGSYS
+            ) {
+                let (name, desc) = describe_signal(sig);
+                return Some(format!("{name} (exit {code} = 128+{sig}): {desc}"));
+            }
+        }
+    }
     None
 }
 
@@ -297,8 +315,8 @@ pub fn run_captured(cmd: &mut Command, opts: &RunOptions<'_>) -> io::Result<Capt
         done_tx,
     );
 
-    let deadline = started + timeout;
-    let mut next_tick = started + opts.tick_every;
+    let deadline = started.checked_add(timeout);
+    let mut next_tick = started.checked_add(opts.tick_every);
     let mut cancelled = false;
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -311,14 +329,14 @@ pub fn run_captured(cmd: &mut Command, opts: &RunOptions<'_>) -> io::Result<Capt
             break None;
         }
         let now = Instant::now();
-        if now >= deadline {
+        if deadline.is_some_and(|d| now >= d) {
             let _ = kill_tree(&mut child);
             let _ = child.wait();
             break None;
         }
         if let Some(tick) = opts.on_tick {
-            if now >= next_tick {
-                next_tick = now + opts.tick_every;
+            if next_tick.is_some_and(|nt| now >= nt) {
+                next_tick = now.checked_add(opts.tick_every);
                 let err_text = snapshot_tail(&err);
                 let line = match last_line(&err_text) {
                     "" => snapshot_tail(&out),
@@ -378,5 +396,18 @@ mod tests {
     fn signal_description_works() {
         assert_eq!(describe_signal(libc::SIGSEGV).0, "SIGSEGV");
         assert_eq!(describe_signal(libc::SIGABRT).0, "SIGABRT");
+
+        // Direct signal termination (wait status low 7 bits = signal).
+        let sig_status = ExitStatus::from_raw(libc::SIGSEGV);
+        assert!(describe_crash_status(sig_status).unwrap().contains("SIGSEGV"));
+
+        // Shell-encoded 128+sig exit status (wait status shifted left 8 bits).
+        let shell_segv = ExitStatus::from_raw((128 + libc::SIGSEGV) << 8);
+        assert!(describe_crash_status(shell_segv).unwrap().contains("SIGSEGV"));
+
+        // Ordinary exit codes (0, 1, 130=SIGINT) are not misclassified as crashes.
+        assert_eq!(describe_crash_status(ExitStatus::from_raw(0)), None);
+        assert_eq!(describe_crash_status(ExitStatus::from_raw(1 << 8)), None);
+        assert_eq!(describe_crash_status(ExitStatus::from_raw((128 + libc::SIGINT) << 8)), None);
     }
 }

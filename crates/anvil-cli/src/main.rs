@@ -3,6 +3,8 @@
 use std::io::{self, BufReader};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
 
 use anvil_agents::{
     detect_all, embedded, embedded_skill, generic_snippet, parse_agent_list, remove_agent, setup_agent, AgentContext,
@@ -14,6 +16,75 @@ use anvil_mcp::{serve_stdio, ToolRegistry};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
+
+/// Write end of the POSIX self-pipe used by the SIGTERM/SIGINT handler.
+static SIGNAL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn handle_termination_signal(sig: libc::c_int) {
+    let fd = SIGNAL_PIPE_WR.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = (sig & 0xff) as u8;
+        // SAFETY: `write(2)` is async-signal-safe per POSIX `signal-safety(7)`.
+        unsafe {
+            let _ = libc::write(fd, (&byte as *const u8).cast::<libc::c_void>(), 1);
+        }
+    }
+}
+
+/// Install a POSIX self-pipe watcher for `SIGTERM`/`SIGINT` that shuts down active
+/// LSP child process groups cleanly before exiting.
+fn install_mcp_signal_guard(registry: Arc<ToolRegistry>) {
+    let mut fds = [-1i32; 2];
+    // SAFETY: `fds` is a valid 2-element array.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return;
+    }
+    for fd in fds {
+        // SAFETY: setting `FD_CLOEXEC` prevents child compilers/LSPs from inheriting the pipe.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+    SIGNAL_PIPE_WR.store(fds[1], Ordering::Release);
+
+    // SAFETY: `handle_termination_signal` only touches an atomic and calls async-signal-safe `write`.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_termination_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = libc::SA_RESTART;
+        let _ = libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        let _ = libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+
+    let read_fd = fds[0];
+    let _ = std::thread::Builder::new()
+        .name("anvil-signal-guard".into())
+        .spawn(move || {
+            let mut sig_byte = 0u8;
+            loop {
+                // SAFETY: `read_fd` is owned exclusively by this thread.
+                let n = unsafe { libc::read(read_fd, (&mut sig_byte as *mut u8).cast::<libc::c_void>(), 1) };
+                if n > 0 {
+                    registry.shutdown();
+                    std::process::exit(128 + i32::from(sig_byte));
+                }
+                if n == 0 {
+                    break;
+                }
+                if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    break;
+                }
+            }
+            // SAFETY: closing our owned read end when finished.
+            unsafe {
+                let _ = libc::close(read_fd);
+            }
+        });
+}
 
 #[derive(Parser)]
 #[command(
@@ -146,7 +217,7 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<bool> {
     let env_mode = EnvMode::from_process_env();
-    let layout = AnvilLayout::default_user()?;
+    let layout = AnvilLayout::for_env_mode(&env_mode)?;
     let exe = current_exe_resolved(None)?;
 
     match cli.command {
@@ -155,7 +226,8 @@ fn run(cli: Cli) -> Result<bool> {
                 Some(w) => std::path::absolute(&w).unwrap_or(w),
                 None => std::env::current_dir().context("cannot determine current directory")?,
             };
-            let registry = ToolRegistry::new(layout, exe, ws, env_mode);
+            let registry = Arc::new(ToolRegistry::new(layout, exe, ws, env_mode));
+            install_mcp_signal_guard(Arc::clone(&registry));
             let mut reader = BufReader::new(io::stdin());
             let mut writer = io::stdout();
             let res = serve_stdio(&mut reader, &mut writer, &registry);
@@ -201,15 +273,16 @@ fn run(cli: Cli) -> Result<bool> {
                 );
                 println!("\nTools:");
                 for t in &sys.tools {
-                    let mark = if t.found {
-                        "OK"
+                    let (mark, detail) = if t.found {
+                        ("OK", t.version.as_deref().unwrap_or(""))
+                    } else if let Some(err) = t.error.as_deref() {
+                        ("BROKEN", err)
                     } else if t.required {
-                        "MISSING (required)"
+                        ("MISSING (required)", "")
                     } else {
-                        "missing (optional)"
+                        ("missing (optional)", "")
                     };
-                    let ver = t.version.as_deref().unwrap_or("");
-                    println!("  [{mark:<18}] {:<14} {ver}", t.name);
+                    println!("  [{mark:<18}] {:<14} {detail}", t.name);
                 }
                 if !sys.smoke_tests.is_empty() {
                     println!("\nSmoke tests:");
@@ -223,6 +296,11 @@ fn run(cli: Cli) -> Result<bool> {
                     }
                 }
                 println!("\nAgents: detected={detected:?}, configured={configured:?}");
+                for a in &agents {
+                    for p in a.problems() {
+                        eprintln!("  warning: {p}");
+                    }
+                }
             }
             Ok(sys.ok)
         }
@@ -239,6 +317,9 @@ fn run(cli: Cli) -> Result<bool> {
                             "{:<14} detected={:<5} configured={:<5}",
                             a.id, a.detected, a.configured
                         );
+                        for p in a.problems() {
+                            eprintln!("  warning: {p}");
+                        }
                     }
                 }
                 Ok(true)
@@ -266,9 +347,23 @@ fn run(cli: Cli) -> Result<bool> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&reports)?);
                 } else {
-                    println!("Configured {} agent(s):", reports.len());
-                    for r in &reports {
-                        println!("  - {}: {} MCP file(s), {} skill dir(s)", r.id, r.mcp.len(), r.skills.len());
+                    if reports.is_empty() {
+                        println!("No supported agents detected (pass `--all` or `--only <agent>` to configure anyway).");
+                    } else {
+                        println!("Configured {} agent(s):", reports.len());
+                        for r in &reports {
+                            let status = if r.ok { "ok" } else { "FAILED" };
+                            println!(
+                                "  - {} [{}]: {} MCP file(s), {} skill dir(s)",
+                                r.id,
+                                status,
+                                r.mcp.len(),
+                                r.skills.len()
+                            );
+                            for err in &r.errors {
+                                eprintln!("    error ({}): {err}", r.id);
+                            }
+                        }
                     }
                 }
                 Ok(all_ok)
@@ -286,6 +381,11 @@ fn run(cli: Cli) -> Result<bool> {
                     println!("{}", serde_json::to_string_pretty(&reports)?);
                 } else {
                     println!("Cleaned {} agent(s).", reports.len());
+                    for r in &reports {
+                        for err in &r.errors {
+                            eprintln!("  error ({}): {err}", r.id);
+                        }
+                    }
                 }
                 Ok(all_ok)
             }
@@ -354,9 +454,42 @@ fn run(cli: Cli) -> Result<bool> {
                     println!("{}", serde_json::to_string_pretty(&reports)?);
                 } else {
                     println!("Synced skills for {} agent(s).", reports.len());
+                    for r in &reports {
+                        for err in &r.errors {
+                            eprintln!("  error ({}): {err}", r.id);
+                        }
+                    }
                 }
                 Ok(all_ok)
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_all_subcommands() {
+        assert!(Cli::try_parse_from(["anvil-unix", "doctor", "--smoke-test", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["anvil-unix", "mcp", "--workspace", "/tmp"]).is_ok());
+        assert!(Cli::try_parse_from(["anvil-unix", "agents", "setup", "--only", "claude", "--yes"]).is_ok());
+        assert!(Cli::try_parse_from(["anvil-unix", "skills", "sync", "--json"]).is_ok());
+    }
+
+    #[test]
+    fn sandbox_layout_never_escapes_sandbox() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mode = EnvMode::Sandbox(tmp.path().to_path_buf());
+        let layout = AnvilLayout::for_env_mode(&mode).unwrap();
+        assert!(layout.root().starts_with(tmp.path()));
+        let actx = AgentContext::new(&mode, layout, tmp.path().join("anvil-unix")).unwrap();
+        let entry = actx.entry().unwrap();
+        let anvil_home = entry.env.get("ANVIL_HOME").unwrap();
+        assert!(
+            PathBuf::from(anvil_home).starts_with(tmp.path()),
+            "ANVIL_HOME leaked outside sandbox: {anvil_home}"
+        );
     }
 }

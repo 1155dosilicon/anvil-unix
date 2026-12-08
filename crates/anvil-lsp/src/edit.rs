@@ -343,8 +343,8 @@ pub fn project_roots(root: &Path) -> Vec<PathBuf> {
     roots
 }
 
-/// Case-insensitive, separator-normalized absolute form of `path` with links in its
-/// existing part resolved (so `..`, junctions, dangling symlinks, and `/` cannot sneak
+/// Canonical, separator-normalized POSIX absolute form of `path` with symlinks in its
+/// existing part resolved (so `..`, symlinks, dangling links, and `/` cannot sneak
 /// out of a root). Returns `None` (fail closed) if the path cannot be safely resolved.
 fn comparable(path: &Path) -> Option<String> {
     let abs = std::path::absolute(path).ok()?;
@@ -408,7 +408,23 @@ pub fn apply_changes(changes: &[Change], policy: &EditPolicy) -> Result<Vec<File
     for c in changes {
         match c {
             Change::Edit { file, edits } => {
-                if let Ok(text) = std::fs::read_to_string(file) {
+                let key = comparable(file);
+                let created_earlier = key.as_deref().is_some_and(|k| created.contains(k));
+                let removed_earlier = key.as_deref().is_some_and(|k| removed.contains(k));
+                if created_earlier {
+                    if let Ok(text) = std::fs::read_to_string(file) {
+                        apply_text_edits(&text, edits)?;
+                    } else {
+                        apply_text_edits("", edits)?;
+                    }
+                } else {
+                    if removed_earlier || !file.is_file() {
+                        return Err(LspError::Edit(format!(
+                            "cannot edit missing file: {} (nothing was changed)",
+                            file.display()
+                        )));
+                    }
+                    let text = std::fs::read_to_string(file)?;
                     apply_text_edits(&text, edits)?;
                 }
             }
@@ -419,6 +435,16 @@ pub fn apply_changes(changes: &[Change], policy: &EditPolicy) -> Result<Vec<File
                 }
             }
             Change::Rename { from, to, overwrite } => {
+                let from_key = comparable(from);
+                let from_present = from_key
+                    .as_deref()
+                    .is_some_and(|k| created.contains(k) || (!removed.contains(k) && from.exists()));
+                if !from_present {
+                    return Err(LspError::Edit(format!(
+                        "rename source does not exist: {} (nothing was changed)",
+                        from.display()
+                    )));
+                }
                 let to_key = comparable(to);
                 let target_present = to_key
                     .as_deref()
@@ -426,7 +452,7 @@ pub fn apply_changes(changes: &[Change], policy: &EditPolicy) -> Result<Vec<File
                 if target_present && !overwrite {
                     return Err(LspError::Edit(format!("rename target exists: {}", to.display())));
                 }
-                if let Some(k) = comparable(from) {
+                if let Some(k) = from_key {
                     created.remove(&k);
                     removed.insert(k);
                 }
@@ -692,6 +718,16 @@ mod tests {
             edits: vec![e(0, 0, 0, u32::MAX, "x")],
         }]);
         assert_eq!(max_items[0].end_col, u32::MAX);
+
+        // Editing a missing file in a multi-file change fails during pre-check without touching earlier files.
+        let missing = ws.join("src").join("nope.c");
+        let with_missing = json!({ "documentChanges": [replace(&inside), replace(&missing)] });
+        assert!(apply_workspace_edit(&with_missing, &policy).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&inside).unwrap(),
+            "int old;\n",
+            "missing file in edit plan must not partially apply earlier edits"
+        );
 
         // The same edit inside the workspace (root with trailing slash) applies.
         let trailing = PathBuf::from(format!("{}/", ws.display()));

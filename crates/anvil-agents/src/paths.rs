@@ -70,9 +70,16 @@ impl AgentPaths {
         self.home.join(".claude")
     }
 
-    /// `$XDG_CONFIG_HOME/Claude` (or `~/.config/Claude`).
+    /// `$XDG_CONFIG_HOME/Claude` on Linux/BSD, or `~/Library/Application Support/Claude` on macOS.
     pub fn claude_desktop_dir(&self) -> PathBuf {
-        self.config_home.join("Claude")
+        #[cfg(target_os = "macos")]
+        {
+            self.home.join("Library").join("Application Support").join("Claude")
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.config_home.join("Claude")
+        }
     }
 
     pub fn codex_dir(&self) -> PathBuf {
@@ -120,6 +127,12 @@ mod tests {
         ] {
             assert!(path.starts_with(root), "{}", path.display());
         }
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            p.claude_desktop_dir(),
+            root.join("home/Library/Application Support/Claude")
+        );
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(p.claude_desktop_dir(), root.join("home/.config/Claude"));
     }
 }

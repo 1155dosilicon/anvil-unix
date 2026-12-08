@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::config::{self, ConfigFormat, McpEntry};
 use crate::error::{AgentError, Result};
-use crate::fsutil::{backup, read_optional, remove_dir_if_empty, write_atomic};
+use crate::fsutil::{backup, read_optional, remove_dir_if_empty, write_atomic, write_atomic_with_mode};
 use crate::paths::AgentPaths;
 use crate::skills::{embedded, is_managed, Skill, SkillLayout};
 
@@ -533,7 +533,7 @@ fn upsert_mcp(ctx: &AgentContext, id: AgentId, target: &McpTarget, entry: &McpEn
             Some(_) => Some(backup(&ctx.backups_dir, id.as_str(), &target.path)?),
             None => None,
         };
-        write_atomic(&target.path, new.as_bytes())?;
+        write_atomic_with_mode(&target.path, new.as_bytes(), 0o600)?;
         Ok(McpFileReport {
             backup,
             ..mcp_report(
@@ -643,7 +643,7 @@ fn remove_mcp(
             return Ok(mcp_report(target, Action::Absent));
         };
         let backup = backup(&ctx.backups_dir, id.as_str(), &target.path)?;
-        write_atomic(&target.path, new.as_bytes())?;
+        write_atomic_with_mode(&target.path, new.as_bytes(), 0o600)?;
         Ok(McpFileReport {
             backup: Some(backup),
             ..mcp_report(target, Action::Removed)
@@ -748,7 +748,7 @@ impl AgentStatus {
                 out.push(format!("{}: {e}", self.id));
             } else if m.configured && !m.command_exists {
                 out.push(format!(
-                    "{}: MCP entry in {} points to a missing executable '{}' (run `anvil agents setup`)",
+                    "{}: MCP entry in {} points to a missing executable '{}' (run `anvil-unix agents setup`)",
                     self.id,
                     m.path.display(),
                     m.command.as_deref().unwrap_or("")
@@ -887,5 +887,59 @@ mod tests {
         assert!(same_path("/a/b/", Path::new("/a/b")));
         assert!(!same_path("/a/b", Path::new("/a/c")));
         assert!(!same_path("/a/B", Path::new("/a/b")));
+    }
+
+    #[test]
+    fn end_to_end_setup_detect_and_remove_in_sandbox() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sb = tmp.path().join("sandbox");
+        let exe = tmp.path().join("anvil-unix");
+        fs::write(&exe, "#!/bin/sh\n").unwrap();
+        let mode = EnvMode::Sandbox(sb.clone());
+        let layout = AnvilLayout::for_env_mode(&mode).unwrap();
+        let ctx = AgentContext::new(&mode, layout.clone(), exe.clone()).unwrap();
+
+        // Pre-seed Antigravity & Claude configs and a user-owned skill.
+        let ag_cfg = ctx.paths.gemini_config_dir().join("mcp_config.json");
+        fs::create_dir_all(ag_cfg.parent().unwrap()).unwrap();
+        fs::write(&ag_cfg, r#"{"mcpServers":{"other":{"command":"echo"}}}"#).unwrap();
+        let user_skill = ctx.paths.gemini_config_dir().join("skills/rust-systems/SKILL.md");
+        fs::create_dir_all(user_skill.parent().unwrap()).unwrap();
+        fs::write(&user_skill, "# My custom rust skill\n").unwrap();
+
+        let rep = setup_agent(&ctx, AgentId::Antigravity, SetupOptions::default());
+        assert!(rep.ok, "{rep:?}");
+        assert!(rep.mcp_configured());
+        assert!(rep.mcp[0].backup.as_ref().unwrap().starts_with(&sb));
+        assert_eq!(rep.skills[0].user_owned, vec!["rust-systems".to_string()]);
+        assert_eq!(rep.skills[0].written.len(), embedded().len() - 1);
+
+        // Idempotent second run changes nothing.
+        let rep2 = setup_agent(&ctx, AgentId::Antigravity, SetupOptions::default());
+        assert!(rep2.ok);
+        assert!(!rep2.changed());
+
+        // Detection sees configured == true and preserves user skill.
+        let status = detect_agent(&ctx, AgentId::Antigravity);
+        assert!(status.detected);
+        assert!(status.configured);
+        assert!(status.problems().is_empty(), "{:?}", status.problems());
+        assert_eq!(fs::read_to_string(&user_skill).unwrap(), "# My custom rust skill\n");
+
+        // Removal cleans only anvil's entry and managed skills, leaving `other` and user skill intact.
+        let rem = remove_agent(&ctx, AgentId::Antigravity, RemoveOptions { only_this_install: true });
+        assert!(rem.ok, "{rem:?}");
+        assert_eq!(rem.mcp[0].action, Action::Removed);
+        let after = fs::read_to_string(&ag_cfg).unwrap();
+        assert!(after.contains("\"other\"") && !after.contains("\"anvil\""), "{after}");
+        assert_eq!(fs::read_to_string(&user_skill).unwrap(), "# My custom rust skill\n");
+
+        // Corrupt JSON config is never modified and reports an error.
+        let claude_cfg = ctx.paths.claude_cli_config();
+        fs::write(&claude_cfg, "{corrupt json").unwrap();
+        let bad = setup_agent(&ctx, AgentId::Claude, SetupOptions::default());
+        assert!(!bad.ok);
+        assert!(!bad.errors.is_empty());
+        assert_eq!(fs::read_to_string(&claude_cfg).unwrap(), "{corrupt json");
     }
 }

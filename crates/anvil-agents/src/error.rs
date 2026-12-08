@@ -22,7 +22,7 @@ pub enum AgentError {
     #[error("unknown agent '{0}' (known agents: siliconflower, claude, codex, antigravity)")]
     UnknownAgent(String),
 
-    #[error("unknown skill '{0}' (run `anvil skills list`)")]
+    #[error("unknown skill '{0}' (run `anvil-unix skills list`)")]
     UnknownSkill(String),
 
     #[error("invalid skill file '{name}': {message}")]

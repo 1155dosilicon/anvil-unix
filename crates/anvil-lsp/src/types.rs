@@ -59,6 +59,30 @@ impl LanguageKind {
     }
 }
 
+/// Returns `true` if `toml_text` defines a `[workspace]` table header (ignoring comments).
+fn has_cargo_workspace_section(toml_text: &str) -> bool {
+    toml_text.lines().any(|line| {
+        let t = line.trim();
+        if t.starts_with('#') {
+            return false;
+        }
+        let code = t.split('#').next().unwrap_or("").trim();
+        code == "[workspace]" || code.starts_with("[workspace.")
+    })
+}
+
+/// Climb an unbroken chain of `CMakeLists.txt` parents (for `add_subdirectory()` projects).
+fn topmost_cmake_root(ancestor: &Path) -> PathBuf {
+    let mut best = ancestor;
+    for higher in ancestor.ancestors().skip(1) {
+        if !higher.join("CMakeLists.txt").is_file() {
+            break;
+        }
+        best = higher;
+    }
+    best.to_path_buf()
+}
+
 /// Find the best workspace root for a source file (nearest Cargo.toml / CMakeLists.txt / compile_commands.json / .git).
 pub fn discover_workspace_root(file: &Path, fallback: Option<&Path>) -> PathBuf {
     let start = if file.is_dir() {
@@ -66,43 +90,74 @@ pub fn discover_workspace_root(file: &Path, fallback: Option<&Path>) -> PathBuf 
     } else {
         file.parent().unwrap_or(file)
     };
-    let markers: &[&str] = match LanguageKind::from_path(file) {
-        Some(LanguageKind::Rust) => &["Cargo.toml", ".git"],
-        Some(LanguageKind::Cpp) => &["compile_commands.json", "CMakeLists.txt", ".clangd", ".git"],
-        None => &["Cargo.toml", "CMakeLists.txt", "compile_commands.json", ".git"],
-    };
-
-    for marker in markers {
-        for ancestor in start.ancestors() {
-            if ancestor.join(marker).exists() {
-                // For Cargo workspace: prefer the topmost ancestor with Cargo.toml that has `[workspace]`.
-                if *marker == "Cargo.toml" {
-                    let mut best = ancestor.to_path_buf();
+    match LanguageKind::from_path(file) {
+        Some(LanguageKind::Rust) => {
+            for ancestor in start.ancestors() {
+                let cargo = ancestor.join("Cargo.toml");
+                if cargo.is_file() {
+                    // If this Cargo.toml itself defines `[workspace]`, it is already a standalone workspace root.
+                    let is_own_workspace = std::fs::read_to_string(&cargo)
+                        .map(|t| has_cargo_workspace_section(&t))
+                        .unwrap_or(false);
+                    if is_own_workspace {
+                        return ancestor.to_path_buf();
+                    }
+                    // Otherwise prefer the nearest enclosing ancestor with a `[workspace]` table.
                     for higher in ancestor.ancestors().skip(1) {
-                        let cargo = higher.join("Cargo.toml");
-                        if cargo.is_file() {
-                            if let Ok(text) = std::fs::read_to_string(&cargo) {
-                                if text.contains("[workspace]") {
-                                    best = higher.to_path_buf();
+                        let higher_cargo = higher.join("Cargo.toml");
+                        if higher_cargo.is_file() {
+                            if let Ok(text) = std::fs::read_to_string(&higher_cargo) {
+                                if has_cargo_workspace_section(&text) {
+                                    return higher.to_path_buf();
                                 }
                             }
                         }
                     }
-                    return best;
+                    return ancestor.to_path_buf();
                 }
-                // `add_subdirectory()` projects: the root is the topmost directory of
-                // the unbroken chain of `CMakeLists.txt` files above the source.
-                if *marker == "CMakeLists.txt" {
-                    let mut best = ancestor;
-                    for higher in ancestor.ancestors().skip(1) {
-                        if !higher.join(marker).is_file() {
-                            break;
-                        }
-                        best = higher;
-                    }
-                    return best.to_path_buf();
+            }
+            for ancestor in start.ancestors() {
+                if ancestor.join(".git").exists() {
+                    return ancestor.to_path_buf();
                 }
-                return ancestor.to_path_buf();
+            }
+        }
+        Some(LanguageKind::Cpp) => {
+            // Ancestor-first search for project markers so a subproject's own CMakeLists.txt
+            // is never shadowed by an unrelated parent compile_commands.json.
+            for ancestor in start.ancestors() {
+                if ancestor.join("CMakeLists.txt").is_file() {
+                    return topmost_cmake_root(ancestor);
+                }
+                if ancestor.join("compile_commands.json").is_file()
+                    || ancestor.join(".clangd").is_file()
+                    || ancestor.join("build").join("compile_commands.json").is_file()
+                {
+                    return ancestor.to_path_buf();
+                }
+            }
+            for ancestor in start.ancestors() {
+                if ancestor.join(".git").exists() {
+                    return ancestor.to_path_buf();
+                }
+            }
+        }
+        None => {
+            for ancestor in start.ancestors() {
+                if ancestor.join("Cargo.toml").is_file() {
+                    return ancestor.to_path_buf();
+                }
+                if ancestor.join("CMakeLists.txt").is_file() {
+                    return topmost_cmake_root(ancestor);
+                }
+                if ancestor.join("compile_commands.json").is_file() {
+                    return ancestor.to_path_buf();
+                }
+            }
+            for ancestor in start.ancestors() {
+                if ancestor.join(".git").exists() {
+                    return ancestor.to_path_buf();
+                }
             }
         }
     }
@@ -266,5 +321,32 @@ mod tests {
         // A gap in the chain stops the climb.
         std::fs::remove_file(root.join("libs").join("CMakeLists.txt")).unwrap();
         assert_eq!(discover_workspace_root(&file, None), lib);
+    }
+
+    #[test]
+    fn workspace_root_ignores_commented_workspace_and_respects_local_cmake() {
+        // Commented `# [workspace]` in parent Cargo.toml must not hijack child crate.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "# [workspace]\n[package]\nname = \"outer\"\n").unwrap();
+        let inner = dir.path().join("inner");
+        std::fs::create_dir_all(inner.join("src")).unwrap();
+        std::fs::write(inner.join("Cargo.toml"), "[package]\nname = \"inner\"\n").unwrap();
+        let rs = inner.join("src/lib.rs");
+        std::fs::write(&rs, "pub fn x() {}\n").unwrap();
+        assert_eq!(discover_workspace_root(&rs, None), inner);
+
+        // Standalone nested workspace (`[workspace]` in inner) stops at inner.
+        std::fs::write(dir.path().join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        std::fs::write(inner.join("Cargo.toml"), "[workspace]\n[package]\nname = \"inner\"\n").unwrap();
+        assert_eq!(discover_workspace_root(&rs, None), inner);
+
+        // Unrelated parent compile_commands.json must not shadow subproject CMakeLists.txt.
+        std::fs::write(dir.path().join("compile_commands.json"), "[]").unwrap();
+        let sub_cpp = dir.path().join("sub_cpp");
+        std::fs::create_dir_all(sub_cpp.join("src")).unwrap();
+        std::fs::write(sub_cpp.join("CMakeLists.txt"), "project(sub)\n").unwrap();
+        let cpp = sub_cpp.join("src/main.cpp");
+        std::fs::write(&cpp, "int main() {}\n").unwrap();
+        assert_eq!(discover_workspace_root(&cpp, None), sub_cpp);
     }
 }
