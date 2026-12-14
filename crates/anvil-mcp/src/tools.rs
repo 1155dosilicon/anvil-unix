@@ -23,7 +23,7 @@ const DEFAULT_REFS_LIMIT: usize = 50;
 /// Default workspace symbol search results kept (ranked best first).
 const DEFAULT_WORKSPACE_SYMBOLS_LIMIT: usize = 50;
 /// Default document symbol results kept.
-const DEFAULT_DOC_SYMBOLS_LIMIT: usize = 80;
+const DEFAULT_DOC_SYMBOLS_LIMIT: usize = 50;
 /// Hard ceiling for user-supplied `limit` parameters on list-returning LSP tools.
 const MAX_LIST_LIMIT: usize = 200;
 /// Maximum characters kept for a single symbol's `detail` signature in document symbols.
@@ -551,7 +551,7 @@ impl ToolRegistry {
                         "workspace": { "type": "string", "description": "Workspace dir." },
                         "language": { "type": "string", "enum": ["rust", "c", "cpp"], "description": "Language hint." },
                         "include_external": { "type": "boolean", "description": "Include external headers/deps (false)." },
-                        "limit": { "type": "integer", "minimum": 1, "description": "Max results (80 file / 50 workspace, max 200)." }
+                        "limit": { "type": "integer", "minimum": 1, "description": "Max results (50, max 200)." }
                     }
                 }
             }),
