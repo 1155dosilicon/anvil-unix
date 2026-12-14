@@ -1230,19 +1230,29 @@ pub fn first_error_line(texts: &[&str]) -> Option<String> {
     })
 }
 
-/// Remove ANSI color escapes (`ESC[31m`).
+/// Remove ANSI color/charset escapes (`ESC[31m`, `ESC(B`).
 pub fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\u{1b}' && chars.peek() == Some(&'[') {
-            chars.next();
-            for n in chars.by_ref() {
-                if n.is_ascii_alphabetic() {
-                    break;
+        if c == '\u{1b}' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for n in chars.by_ref() {
+                        if n.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                    continue;
                 }
+                Some('(' | ')') => {
+                    chars.next();
+                    let _ = chars.next();
+                    continue;
+                }
+                _ => {}
             }
-            continue;
         }
         out.push(c);
     }
@@ -1695,6 +1705,8 @@ pub struct StraceReport {
     pub failed_syscalls: Vec<String>,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub loader_probes_omitted: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub noise_omitted: usize,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
 }
@@ -1703,7 +1715,7 @@ fn is_zero_usize(n: &usize) -> bool {
     *n == 0
 }
 
-const MAX_STRACE_FAILURES: usize = 40;
+const MAX_STRACE_FAILURES: usize = 25;
 
 fn strip_strace_pid(line: &str) -> &str {
     let t = line.trim_start();
@@ -1716,10 +1728,26 @@ fn strip_strace_pid(line: &str) -> &str {
 }
 
 fn is_loader_noise_syscall(call: &str) -> bool {
+    let is_probe_call = call.starts_with("openat(")
+        || call.starts_with("statx(")
+        || call.starts_with("newfstatat(")
+        || call.starts_with("access(");
     call.contains("/etc/ld.so.preload")
         || call.contains("/etc/ld.so.nohwcap")
         || call.contains("glibc-hwcaps/")
-        || (call.starts_with("openat(") && call.contains("/tls/") && call.contains("= -1 ENOENT"))
+        || (is_probe_call
+            && call.contains("= -1 ENOENT")
+            && (call.contains("/tls/") || call.contains(".so\"") || call.contains(".so.")))
+}
+
+/// Routine non-error Linux runtime probes and context-free `strace -f` resumed fragments.
+fn is_benign_runtime_noise(call: &str) -> bool {
+    call.starts_with("<... ")
+        || (call.starts_with("ioctl(")
+            && (call.contains("TCGETS") || call.contains("TIOCGWINSZ"))
+            && call.contains("ENOTTY"))
+        || (call.starts_with("lseek(") && call.contains("ESPIPE"))
+        || (call.starts_with("readlink(") && call.contains("EINVAL"))
 }
 
 /// Parse `strace -f` log output into syscall counts, crash/notable signals, and failed syscalls.
@@ -1741,13 +1769,18 @@ pub fn parse_strace(log: &str) -> StraceReport {
             }
             continue;
         }
-        if body.contains('(') && body.contains(" = ") {
+        let is_syscall = (body.contains('(') || body.starts_with("<... ")) && body.contains(" = ");
+        if is_syscall {
             rep.total_syscalls += 1;
             if let Some((_, rhs)) = body.rsplit_once(" = ") {
                 let rhs = rhs.trim();
                 if rhs.starts_with("-1 ") {
                     if is_loader_noise_syscall(body) {
                         rep.loader_probes_omitted += 1;
+                        continue;
+                    }
+                    if is_benign_runtime_noise(body) {
+                        rep.noise_omitted += 1;
                         continue;
                     }
                     rep.failed_count += 1;
@@ -2166,7 +2199,7 @@ mod tests {
 
     #[test]
     fn parses_rustfmt_check_diffs() {
-        let out = "Diff in /work/src/main.rs:16:\n mod tests {\n\u{1b}[31m-    fn a() { x(); }\n\u{1b}[0m\u{1b}[32m+    fn a() {\n\u{1b}[0m }\nDiff in /work/src/lib.rs at line 3:\n-x\n+y\n";
+        let out = "Diff in /work/src/main.rs:16:\n mod tests {\n\u{1b}[31m-    fn a() { x(); }\n\u{1b}[0m\u{1b}(B\u{1b}[32m+    fn a() {\n\u{1b}[0m\u{1b}(B }\nDiff in /work/src/lib.rs at line 3:\n-x\n+y\n";
         let d = parse_rustfmt_check(out);
         assert_eq!(d.len(), 2);
         assert_eq!(
@@ -2215,14 +2248,20 @@ mod tests {
             "100  execve(\"./app\", [\"./app\"], 0x0) = 0\n",
             "100  access(\"/etc/ld.so.preload\", R_OK) = -1 ENOENT (No such file)\n",
             "100  openat(AT_FDCWD, \"/usr/lib/glibc-hwcaps/x86-64-v3/libc.so.6\", O_RDONLY) = -1 ENOENT (No such file)\n",
+            "100  openat(AT_FDCWD, \"/usr/lib/llvm-19/lib/libstdc++.so.6\", O_RDONLY|O_CLOEXEC) = -1 ENOENT (No such file)\n",
+            "100  ioctl(2, TCGETS, 0x7ffc) = -1 ENOTTY (Inappropriate ioctl)\n",
+            "100  lseek(2, 0, SEEK_CUR) = -1 ESPIPE (Illegal seek)\n",
+            "100  readlink(\"/home\", 0x7ffc, 1023) = -1 EINVAL (Invalid argument)\n",
+            "100  <... openat resumed>) = -1 ENOENT (No such file)\n",
             "100  openat(AT_FDCWD, \"/etc/myapp.conf\", O_RDONLY) = -1 ENOENT (No such file)\n",
             "100  --- SIGCHLD {si_signo=SIGCHLD} ---\n",
             "100  --- SIGSEGV {si_signo=SIGSEGV, si_addr=NULL} ---\n",
             "100  +++ killed by SIGSEGV +++\n",
         );
         let parsed_st = parse_strace(st);
-        assert_eq!(parsed_st.total_syscalls, 4);
-        assert_eq!(parsed_st.loader_probes_omitted, 2);
+        assert_eq!(parsed_st.total_syscalls, 9);
+        assert_eq!(parsed_st.loader_probes_omitted, 3);
+        assert_eq!(parsed_st.noise_omitted, 4);
         assert_eq!(parsed_st.failed_count, 1);
         assert!(parsed_st.failed_syscalls[0].contains("/etc/myapp.conf"));
         assert_eq!(parsed_st.signals.len(), 1);

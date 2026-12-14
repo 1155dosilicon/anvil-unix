@@ -85,11 +85,26 @@ fn action_title(a: &Value) -> &str {
     a.get("title").and_then(Value::as_str).unwrap_or("")
 }
 
+/// Collapse multiline LSP signatures into a compact single line (max 120 chars).
+fn compact_detail(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= 120 {
+        collapsed
+    } else {
+        let head: String = collapsed.chars().take(119).collect();
+        format!("{head}…")
+    }
+}
+
 fn describe_action(index: usize, a: &Value) -> CodeActionItem {
     CodeActionItem {
         index,
         title: action_title(a).to_string(),
-        kind: a.get("kind").and_then(Value::as_str).map(str::to_string),
+        kind: a
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         preferred: a.get("isPreferred").and_then(Value::as_bool).unwrap_or(false),
         fixes: a
             .get("diagnostics")
@@ -422,7 +437,11 @@ impl LspPool {
         let Some(mut target) = parse_call_hierarchy_item(raw_item) else {
             return Ok(None);
         };
-        target.snippet = read_line_snippet(&target.file, target.line);
+        if target.detail.as_deref().is_some_and(|d| !d.trim().is_empty()) {
+            target.detail = target.detail.as_deref().map(compact_detail);
+        } else {
+            target.snippet = read_line_snippet(&target.file, target.line);
+        }
 
         let mut roots: Vec<String> = Vec::new();
         let mut push_root = |p: &Path| {
@@ -476,7 +495,11 @@ impl LspPool {
         }
         let enrich = |entries: &mut [CallHierarchyEntry]| {
             for e in entries {
-                e.item.snippet = read_line_snippet(&e.item.file, e.item.line);
+                if e.item.detail.as_deref().is_some_and(|d| !d.trim().is_empty()) {
+                    e.item.detail = e.item.detail.as_deref().map(compact_detail);
+                } else {
+                    e.item.snippet = read_line_snippet(&e.item.file, e.item.line);
+                }
                 attach_location_snippets(&mut e.call_sites);
             }
         };

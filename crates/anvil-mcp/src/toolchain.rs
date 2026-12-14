@@ -26,6 +26,7 @@ const MAX_STDERR_CHARS: usize = 16_000;
 const MAX_DIAGNOSTICS: usize = 200;
 const COMPACT_DIAG_WARNINGS: usize = 10;
 const COMPACT_PROGRAM_OUTPUT: usize = 8_000;
+const COMPACT_STRACE_PROGRAM_OUTPUT: usize = 2_000;
 
 /// Callback invoked for streaming MCP progress notifications.
 pub type ProgressCallback = Arc<dyn Fn(&str) + Send + Sync>;
@@ -59,16 +60,23 @@ impl CallContext {
     }
 }
 
-fn run_cmd(
+fn run_cmd_inner(
     cmd: &mut Command,
     timeout: Duration,
     label: &str,
     stdin: Option<&[u8]>,
     extra_env: &BTreeMap<String, String>,
+    force_c_locale: bool,
     ctx: &CallContext,
 ) -> Result<Captured, String> {
     for (k, v) in tool_env_vars() {
         cmd.env(k, v);
+    }
+    if force_c_locale {
+        // Keep compiler, linker, debugger and strace messages in English so structured
+        // parsers work on non-English locales (while preserving UTF-8 via LC_CTYPE).
+        cmd.env("LC_MESSAGES", "C");
+        cmd.env("LANGUAGE", "C");
     }
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -83,6 +91,17 @@ fn run_cmd(
         opts.on_tick = Some(&tick_cb);
     }
     run_captured(cmd, &opts).map_err(|e| format!("failed to run `{label}`: {e}"))
+}
+
+fn run_cmd(
+    cmd: &mut Command,
+    timeout: Duration,
+    label: &str,
+    stdin: Option<&[u8]>,
+    extra_env: &BTreeMap<String, String>,
+    ctx: &CallContext,
+) -> Result<Captured, String> {
+    run_cmd_inner(cmd, timeout, label, stdin, extra_env, true, ctx)
 }
 
 fn clip_line(line: &str, max: usize) -> String {
@@ -251,8 +270,13 @@ fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunReport {
         let (se, t2) = truncate_tail(&p.stderr, MAX_STDERR_CHARS);
         (so, se, t1 || t2, false)
     } else if p.keep_program_output {
-        let (so, t1) = truncate_tail(&p.stdout, COMPACT_PROGRAM_OUTPUT);
-        let (se, t2) = truncate_tail(&p.stderr, COMPACT_PROGRAM_OUTPUT);
+        let cap = if p.strace.is_some() {
+            COMPACT_STRACE_PROGRAM_OUTPUT
+        } else {
+            COMPACT_PROGRAM_OUTPUT
+        };
+        let (so, t1) = truncate_tail(&p.stdout, cap);
+        let (se, t2) = truncate_tail(&p.stderr, cap);
         (so, se, t1 || t2, false)
     } else {
         // On failure, only suppress raw stdout/stderr if structured error diagnostics
@@ -1823,6 +1847,7 @@ pub struct CcLintFormatRequest {
     pub mode: String,
     pub files: Vec<String>,
     pub build_dir: Option<String>,
+    pub extra_args: Vec<String>,
     pub timeout: Duration,
 }
 
@@ -1890,6 +1915,7 @@ pub fn run_cc_lint_format(req: &CcLintFormatRequest, ctx: &CallContext) -> Resul
             } else {
                 vec!["--dry-run".into(), "--Werror".into()]
             };
+            args.extend(req.extra_args.iter().cloned());
             args.extend(resolved_files.iter().map(|f| f.display().to_string()));
             let mut cmd = Command::new(&bin);
             cmd.args(&args).current_dir(&req.workspace);
@@ -1926,26 +1952,38 @@ pub fn run_cc_lint_format(req: &CcLintFormatRequest, ctx: &CallContext) -> Resul
         "clang-tidy" => {
             let bin = require_tool("clang-tidy")?;
             let mut args: Vec<String> = Vec::new();
+            let (tidy_extra, compiler_extra): (&[String], &[String]) =
+                match req.extra_args.iter().position(|a| a == "--") {
+                    Some(idx) => (&req.extra_args[..idx], &req.extra_args[idx + 1..]),
+                    None => (req.extra_args.as_slice(), &[]),
+                };
+            let user_set_checks = tidy_extra
+                .iter()
+                .any(|a| a == "-checks" || a == "--checks" || a.starts_with("-checks=") || a.starts_with("--checks="));
             let db_dir = find_compile_db_dir(&req.workspace, req.build_dir.as_deref());
             if let Some(db) = &db_dir {
                 args.push("-p".into());
                 args.push(db.display().to_string());
             }
-            if !has_clang_tidy_config(&resolved_files, &req.workspace) {
+            if !user_set_checks && !has_clang_tidy_config(&resolved_files, &req.workspace) {
                 args.push("-checks=clang-analyzer-*,bugprone-*,performance-*,portability-*".into());
             }
             if fix {
                 args.push("--fix".into());
                 args.push("--fix-errors".into());
             }
+            args.extend(tidy_extra.iter().cloned());
             args.extend(resolved_files.iter().map(|f| f.display().to_string()));
-            if db_dir.is_none() {
+            if db_dir.is_none() || !compiler_extra.is_empty() {
                 args.push("--".into());
-                if resolved_files.iter().any(|f| is_cpp_source(f)) {
-                    args.push("-std=c++20".into());
-                } else {
-                    args.push("-std=c17".into());
+                if db_dir.is_none() && !compiler_extra.iter().any(|a| a.starts_with("-std=")) {
+                    if resolved_files.iter().any(|f| is_cpp_source(f)) {
+                        args.push("-std=c++20".into());
+                    } else {
+                        args.push("-std=c17".into());
+                    }
                 }
+                args.extend(compiler_extra.iter().cloned());
             }
             let mut cmd = Command::new(&bin);
             cmd.args(&args).current_dir(&req.workspace);
@@ -2042,12 +2080,13 @@ pub fn run_program(req: &ProgramRequest, ctx: &CallContext) -> Result<ToolchainR
         "" | "direct" => {
             let mut cmd = Command::new(&exe);
             cmd.args(&req.args).current_dir(&req.cwd);
-            let cap = run_cmd(
+            let cap = run_cmd_inner(
                 &mut cmd,
                 req.timeout,
                 &label,
                 req.stdin.as_deref().map(str::as_bytes),
                 &req.env,
+                false,
                 ctx,
             )?;
             let stdout = clean_text(&cap.stdout);
@@ -3141,6 +3180,69 @@ mod tests {
                     .is_some_and(|p| p.display().to_string().contains("build-san")),
                 "{b:?}"
             );
+        }
+
+        // 5. Tool commands force C messages locale so linker diagnostics parse even on non-English hosts,
+        // and `cc_lint_format` forwards `extra_args`.
+        if find_tool("gcc").is_some() {
+            let tmp = tempfile::tempdir().unwrap();
+            let src = tmp.path().join("undef.c");
+            std::fs::write(&src, "extern void missing_sym(void); int main(void) { missing_sym(); return 0; }\n")
+                .unwrap();
+            let rep = run_cc_build(
+                &CcBuildRequest {
+                    workspace: tmp.path().to_path_buf(),
+                    files: vec![src],
+                    output: None,
+                    build_dir: "build".into(),
+                    build_dir_explicit: false,
+                    build_type: "Debug".into(),
+                    target: None,
+                    compiler: Some("gcc".into()),
+                    sanitizers: Vec::new(),
+                    build_system: None,
+                    static_link: None,
+                    reconfigure: false,
+                    extra_args: Vec::new(),
+                    env: BTreeMap::new(),
+                    timeout: Duration::from_secs(30),
+                },
+                &ctx,
+            )
+            .unwrap();
+            assert!(!rep.ok);
+            let link_diag = rep
+                .diagnostics
+                .iter()
+                .find(|d| d.code.as_deref() == Some("linker"))
+                .expect("expected structured linker diagnostic");
+            assert!(
+                link_diag.notes.iter().any(|n| n.contains("in function")),
+                "expected English GNU ld context note under LC_MESSAGES=C: {link_diag:?}"
+            );
+        }
+
+        if find_tool("clang-format").is_some() {
+            let tmp = tempfile::tempdir().unwrap();
+            let src = tmp.path().join("fmt.c");
+            std::fs::write(&src, "int main(void) {\n    int x = 1;\n    return x;\n}\n").unwrap();
+            let mut verbose_ctx = ctx.clone();
+            verbose_ctx.verbose = true;
+            let rep = run_cc_lint_format(
+                &CcLintFormatRequest {
+                    workspace: tmp.path().to_path_buf(),
+                    tool: "clang-format".into(),
+                    mode: "check".into(),
+                    files: vec!["fmt.c".into()],
+                    build_dir: None,
+                    extra_args: vec!["-style={BasedOnStyle: LLVM, IndentWidth: 4}".into()],
+                    timeout: Duration::from_secs(30),
+                },
+                &verbose_ctx,
+            )
+            .unwrap();
+            assert!(rep.ok, "{rep:?}");
+            assert!(rep.command.iter().any(|a| a.contains("IndentWidth: 4")), "{rep:?}");
         }
     }
 }

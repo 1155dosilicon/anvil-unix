@@ -8,7 +8,8 @@ use anvil_agents::{detect_all, skills as agent_skills, AgentContext};
 use anvil_core::doctor::run_system_doctor;
 use anvil_core::{AnvilLayout, EnvMode};
 use anvil_lsp::{
-    attach_location_snippets, clean_posix_path, resolve_symbol_column, CallDirection, LanguageKind, LspPool,
+    attach_location_snippets, clean_posix_path, resolve_symbol_column, CallDirection, CallHierarchyEntry,
+    LanguageKind, LocationItem, LspPool, SymbolItem,
 };
 use serde_json::{json, Value};
 
@@ -17,11 +18,102 @@ use crate::toolchain::{
     CcBuildRequest, CcLintFormatRequest, CcTestRequest, DebugRequest, ProgramRequest,
 };
 
-const MAX_REFS: usize = 100;
-/// Workspace symbol search results kept (ranked best first).
-const MAX_WORKSPACE_SYMBOLS: usize = 50;
+/// Default location results kept for `lsp_references` and `lsp_implementation`.
+const DEFAULT_REFS_LIMIT: usize = 50;
+/// Default workspace symbol search results kept (ranked best first).
+const DEFAULT_WORKSPACE_SYMBOLS_LIMIT: usize = 50;
+/// Default document symbol results kept.
+const DEFAULT_DOC_SYMBOLS_LIMIT: usize = 80;
+/// Hard ceiling for user-supplied `limit` parameters on list-returning LSP tools.
+const MAX_LIST_LIMIT: usize = 200;
+/// Maximum characters kept for a single symbol's `detail` signature in document symbols.
+const MAX_SYMBOL_DETAIL_CHARS: usize = 100;
 /// Default byte cap on `rust-analyzer/expandMacro` output (full output with `verbose: true`).
 const MAX_MACRO_EXPANSION_BYTES: usize = 16_000;
+
+/// Serialize a [`LocationItem`] compactly: omit `end_line`/`end_col` on single-line spans
+/// and optionally omit `file` when it duplicates the enclosing parent's file.
+fn compact_location(loc: &LocationItem, omit_file: Option<&Path>) -> Value {
+    let mut obj = serde_json::Map::new();
+    let same_file = omit_file.is_some_and(|parent| path_key(parent) == path_key(&loc.file));
+    if !same_file {
+        obj.insert("file".into(), json!(loc.file));
+    }
+    obj.insert("line".into(), json!(loc.line));
+    obj.insert("col".into(), json!(loc.col));
+    if loc.end_line != loc.line {
+        obj.insert("end_line".into(), json!(loc.end_line));
+        obj.insert("end_col".into(), json!(loc.end_col));
+    }
+    if let Some(snip) = &loc.snippet {
+        obj.insert("snippet".into(), json!(snip));
+    }
+    Value::Object(obj)
+}
+
+fn compact_locations(locations: &[LocationItem]) -> Vec<Value> {
+    locations.iter().map(|l| compact_location(l, None)).collect()
+}
+
+fn compact_call_hierarchy_entry(entry: &CallHierarchyEntry, enclosing_file: &Path) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("item".into(), json!(entry.item));
+    if !entry.call_sites.is_empty() {
+        let sites: Vec<Value> = entry
+            .call_sites
+            .iter()
+            .map(|s| compact_location(s, Some(enclosing_file)))
+            .collect();
+        obj.insert("call_sites".into(), Value::Array(sites));
+    }
+    Value::Object(obj)
+}
+
+fn compact_doc_symbol(sym: &mut SymbolItem) {
+    // Top-level payload already reports `file` for document symbols.
+    sym.file = None;
+    if let Some(detail) = &mut sym.detail {
+        let collapsed = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.chars().count() <= MAX_SYMBOL_DETAIL_CHARS {
+            *detail = collapsed;
+        } else {
+            let head: String = collapsed.chars().take(MAX_SYMBOL_DETAIL_CHARS - 1).collect();
+            *detail = format!("{head}…");
+        }
+    }
+}
+
+/// Filter and rank document symbols against a user `query` (exact > prefix > substring on name/container).
+fn filter_doc_symbols(symbols: Vec<SymbolItem>, query: &str) -> Vec<SymbolItem> {
+    let q = query
+        .trim()
+        .trim_matches(|c| c == '#' || c == '*')
+        .to_lowercase();
+    if q.is_empty() {
+        return symbols;
+    }
+    let mut matched: Vec<(u8, SymbolItem)> = symbols
+        .into_iter()
+        .filter_map(|s| {
+            let n = s.name.to_lowercase();
+            let c = s.container.as_deref().unwrap_or("").to_lowercase();
+            let rank = if n == q {
+                0
+            } else if n.starts_with(&q) {
+                1
+            } else if n.contains(&q) {
+                2
+            } else if c.contains(&q) {
+                3
+            } else {
+                return None;
+            };
+            Some((rank, s))
+        })
+        .collect();
+    matched.sort_by_key(|(rank, _)| *rank);
+    matched.into_iter().map(|(_, s)| s).collect()
+}
 
 struct RankedSymbols {
     symbols: Vec<anvil_lsp::SymbolItem>,
@@ -64,7 +156,12 @@ fn rank_workspace_symbols(
     if let Ok(canon) = std::fs::canonicalize(workspace) {
         push_prefix(&canon);
     }
-    let q = query.to_lowercase();
+    // Strip rust-analyzer workspace-symbol modifiers (`#` for all symbols, `*` for deps)
+    // so ranking still prefers exact/prefix/substring matches on the actual identifier.
+    let q = query
+        .trim()
+        .trim_matches(|c| c == '#' || c == '*')
+        .to_lowercase();
     let in_ws = |s: &anvil_lsp::SymbolItem| {
         s.file.as_deref().is_some_and(|f| {
             let fk = path_key(f);
@@ -208,7 +305,11 @@ impl ToolRegistry {
             | "skill_list"
             | "skill_read" => true,
             "lsp_rename" => bool_arg(args, "apply") == Some(false),
-            "lsp_code_actions" => args.get("apply").is_none_or(Value::is_null) && str_arg(args, "title").is_none(),
+            "lsp_code_actions" => {
+                args.get("action_index").is_none_or(Value::is_null)
+                    && args.get("apply").is_none_or(Value::is_null)
+                    && str_arg(args, "title").is_none()
+            }
             _ => false,
         }
     }
@@ -243,7 +344,7 @@ impl ToolRegistry {
                         "workspace": { "type": "string", "description": "Dir with Cargo.toml." },
                         "release": { "type": "boolean", "description": "Pass --release." },
                         "package": { "type": "string", "description": "-p <package>." },
-                        "test_filter": { "type": "string", "description": "Test filter." },
+                        "test_filter": { "type": "string", "description": "Test filter (alias: `filter`)." },
                         "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra args." },
                         "env": env_prop(),
                         "timeout_secs": { "type": "integer", "description": "Timeout s (180)." },
@@ -291,7 +392,7 @@ impl ToolRegistry {
                         "sanitizers": { "type": "array", "items": { "type": "string" }, "description": "Sanitizers (address, undefined, leak, thread, memory)." },
                         "build_dir": { "type": "string", "description": "Build dir ('build', or 'build-san' with sanitizers)." },
                         "build_type": { "type": "string", "description": "Build type ('Debug')." },
-                        "filter": { "type": "string", "description": "Test filter regex/name." },
+                        "filter": { "type": "string", "description": "Test filter regex/name (alias: `test_filter`)." },
                         "build": { "type": "boolean", "description": "Build first (true)." },
                         "static_link": { "type": "boolean", "description": "Same as cc_build." },
                         "reconfigure": { "type": "boolean", "description": "Force reconfigure (false)." },
@@ -315,6 +416,7 @@ impl ToolRegistry {
                         "file": { "type": "string", "description": "Single source (alias)." },
                         "workspace": { "type": "string", "description": "Working dir." },
                         "build_dir": { "type": "string", "description": "Dir with compile_commands.json." },
+                        "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra flags (e.g. -checks=..., -style=...)." },
                         "timeout_secs": { "type": "integer", "description": "Timeout s (120)." },
                         "verbose": { "type": "boolean", "description": VERBOSE_PROP }
                     },
@@ -397,7 +499,13 @@ impl ToolRegistry {
                 "name": "lsp_implementation",
                 "description": "Find concrete trait/virtual implementations at 1-based (line, col or symbol) with snippets.",
                 "annotations": annotations("LSP implementations", true, false, true),
-                "inputSchema": { "type": "object", "properties": position_props(), "required": ["file", "line"] }
+                "inputSchema": {
+                    "type": "object",
+                    "properties": with_props(position_props(), json!({
+                        "limit": { "type": "integer", "minimum": 1, "description": "Max results (50, max 200)." }
+                    })),
+                    "required": ["file", "line"]
+                }
             }),
             json!({
                 "name": "lsp_type_definition",
@@ -412,7 +520,8 @@ impl ToolRegistry {
                 "inputSchema": {
                     "type": "object",
                     "properties": with_props(position_props(), json!({
-                        "include_declaration": { "type": "boolean", "description": "Include declaration (true)." }
+                        "include_declaration": { "type": "boolean", "description": "Include declaration (true)." },
+                        "limit": { "type": "integer", "minimum": 1, "description": "Max results (50, max 200)." }
                     })),
                     "required": ["file", "line"]
                 }
@@ -432,16 +541,17 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "lsp_symbols",
-                "description": "Document symbols (`file`) or workspace search (`query`; project ranked first, externals omitted unless `include_external: true`).",
+                "description": "Document symbols (`file`, optionally filtered by `query`) or workspace search (`query`; project ranked first, externals omitted unless `include_external: true`).",
                 "annotations": annotations("LSP symbols", true, false, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "file": { "type": "string", "description": "File for document symbols." },
-                        "query": { "type": "string", "description": "Workspace symbol query." },
+                        "query": { "type": "string", "description": "Workspace query, or filter when `file` is set." },
                         "workspace": { "type": "string", "description": "Workspace dir." },
                         "language": { "type": "string", "enum": ["rust", "c", "cpp"], "description": "Language hint." },
-                        "include_external": { "type": "boolean", "description": "Include external headers/deps (false)." }
+                        "include_external": { "type": "boolean", "description": "Include external headers/deps (false)." },
+                        "limit": { "type": "integer", "minimum": 1, "description": "Max results (80 file / 50 workspace, max 200)." }
                     }
                 }
             }),
@@ -461,14 +571,14 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "lsp_code_actions",
-                "description": "List quick fixes/refactorings at 1-based (line, col or symbol) / range; pass `apply` (index) or `title` to apply.",
+                "description": "List quick fixes/refactorings at 1-based (line, col or symbol) / range; pass `action_index` or `title` to apply.",
                 "annotations": annotations("LSP code actions", false, false, false),
                 "inputSchema": {
                     "type": "object",
                     "properties": with_props(position_props(), json!({
                         "end_line": { "type": "integer", "minimum": 1, "description": "1-based end line." },
                         "end_col": { "type": "integer", "minimum": 1, "description": "1-based end col (exclusive)." },
-                        "apply": { "type": "integer", "minimum": 0, "description": "Action index." },
+                        "action_index": { "type": "integer", "minimum": 0, "description": "0-based action index to apply (alias: `apply`)." },
                         "title": { "type": "string", "description": "Action title (exact or substring)." }
                     })),
                     "required": ["file", "line"]
@@ -609,7 +719,9 @@ impl ToolRegistry {
             workspace: self.resolve_workspace(args),
             release: bool_arg(args, "release").unwrap_or(false),
             package: str_arg(args, "package").map(str::to_string),
-            test_filter: str_arg(args, "test_filter").map(str::to_string),
+            test_filter: str_arg(args, "test_filter")
+                .or_else(|| str_arg(args, "filter"))
+                .map(str::to_string),
             extra_args,
             env,
             timeout: timeout_arg(args, 180),
@@ -688,7 +800,9 @@ impl ToolRegistry {
         let req = CcTestRequest {
             build,
             build_first: bool_arg(args, "build").unwrap_or(true),
-            filter: str_arg(args, "filter").map(str::to_string),
+            filter: str_arg(args, "filter")
+                .or_else(|| str_arg(args, "test_filter"))
+                .map(str::to_string),
         };
         match run_cc_test(&req, ctx) {
             Ok(report) => {
@@ -718,6 +832,10 @@ impl ToolRegistry {
         if files.is_empty() {
             return ToolCallOutcome::err("missing required parameter `files` (or `file`)");
         }
+        let extra_args = match string_vec_checked(args, "extra_args") {
+            Ok(v) => v,
+            Err(e) => return ToolCallOutcome::err(e),
+        };
         let anchor = files.first().map(PathBuf::from);
         let req = CcLintFormatRequest {
             workspace: self.workspace_near(args, anchor.as_deref()),
@@ -725,6 +843,7 @@ impl ToolRegistry {
             mode: str_arg(args, "mode").unwrap_or("check").to_string(),
             files,
             build_dir: str_arg(args, "build_dir").map(str::to_string),
+            extra_args,
             timeout: timeout_arg(args, 120),
         };
         match run_cc_lint_format(&req, ctx) {
@@ -925,9 +1044,16 @@ impl ToolRegistry {
         match self.lsp.definition_with_cancel(&path, line, col, Some(&ctx.cancel)) {
             Ok(mut locations) => {
                 attach_location_snippets(&mut locations);
-                let empty = locations.is_empty();
-                let payload = json!({ "ok": true, "line": line, "col": col, "count": locations.len(), "locations": locations });
-                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
+                let total = locations.len();
+                let payload = json!({
+                    "ok": true,
+                    "file": path,
+                    "line": line,
+                    "col": col,
+                    "total": total,
+                    "locations": compact_locations(&locations)
+                });
+                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), total == 0))
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
         }
@@ -938,19 +1064,21 @@ impl ToolRegistry {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
+        let limit = limit_arg(args, DEFAULT_REFS_LIMIT);
         match self.lsp.implementation_with_cancel(&path, line, col, Some(&ctx.cancel)) {
             Ok(mut locations) => {
                 let total = locations.len();
-                let truncated = total > MAX_REFS;
-                locations.truncate(MAX_REFS);
+                let truncated = total > limit;
+                locations.truncate(limit);
                 attach_location_snippets(&mut locations);
                 let payload = json!({
                     "ok": true,
+                    "file": path,
                     "line": line,
                     "col": col,
                     "total": total,
                     "truncated": truncated,
-                    "locations": locations
+                    "locations": compact_locations(&locations)
                 });
                 ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), total == 0))
             }
@@ -966,9 +1094,16 @@ impl ToolRegistry {
         match self.lsp.type_definition_with_cancel(&path, line, col, Some(&ctx.cancel)) {
             Ok(mut locations) => {
                 attach_location_snippets(&mut locations);
-                let empty = locations.is_empty();
-                let payload = json!({ "ok": true, "line": line, "col": col, "count": locations.len(), "locations": locations });
-                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
+                let total = locations.len();
+                let payload = json!({
+                    "ok": true,
+                    "file": path,
+                    "line": line,
+                    "col": col,
+                    "total": total,
+                    "locations": compact_locations(&locations)
+                });
+                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), total == 0))
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
         }
@@ -980,22 +1115,24 @@ impl ToolRegistry {
             Err(e) => return ToolCallOutcome::err(e),
         };
         let include_decl = bool_arg(args, "include_declaration").unwrap_or(true);
+        let limit = limit_arg(args, DEFAULT_REFS_LIMIT);
         match self
             .lsp
             .references_with_cancel(&path, line, col, include_decl, Some(&ctx.cancel))
         {
             Ok(mut locations) => {
                 let total = locations.len();
-                let truncated = total > MAX_REFS;
-                locations.truncate(MAX_REFS);
+                let truncated = total > limit;
+                locations.truncate(limit);
                 attach_location_snippets(&mut locations);
                 let payload = json!({
                     "ok": true,
+                    "file": path,
                     "line": line,
                     "col": col,
                     "total": total,
                     "truncated": truncated,
-                    "locations": locations
+                    "locations": compact_locations(&locations)
                 });
                 ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), total == 0))
             }
@@ -1021,14 +1158,37 @@ impl ToolRegistry {
         {
             Ok(Some(res)) => {
                 let empty = res.incoming.is_empty() && res.outgoing.is_empty() && res.external_omitted == 0;
-                let external_omitted = res.external_omitted;
-                let mut payload = serde_json::to_value(&res).expect("call hierarchy serializes");
-                payload["ok"] = json!(true);
-                payload["line"] = json!(line);
-                payload["col"] = json!(col);
-                if external_omitted > 0 {
+                let mut payload = json!({
+                    "ok": true,
+                    "file": path,
+                    "line": line,
+                    "col": col,
+                    "target": res.target,
+                });
+                if !res.incoming.is_empty() {
+                    let incoming: Vec<Value> = res
+                        .incoming
+                        .iter()
+                        .map(|e| compact_call_hierarchy_entry(e, &e.item.file))
+                        .collect();
+                    payload["incoming"] = Value::Array(incoming);
+                }
+                if !res.outgoing.is_empty() {
+                    let outgoing: Vec<Value> = res
+                        .outgoing
+                        .iter()
+                        .map(|e| compact_call_hierarchy_entry(e, &res.target.file))
+                        .collect();
+                    payload["outgoing"] = Value::Array(outgoing);
+                }
+                if res.truncated {
+                    payload["truncated"] = json!(true);
+                }
+                if res.external_omitted > 0 {
+                    payload["external_omitted"] = json!(res.external_omitted);
                     payload["note"] = json!(format!(
-                        "{external_omitted} external call(s) (stdlib/deps) omitted; pass include_external: true to list them"
+                        "{} external call(s) (stdlib/deps) omitted; pass include_external: true to list them",
+                        res.external_omitted
                     ));
                 }
                 ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
@@ -1052,17 +1212,31 @@ impl ToolRegistry {
     fn call_lsp_symbols(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
         if let Some(file) = str_arg(args, "file") {
             let path = self.absolute(file);
+            let query = str_arg(args, "query");
+            let limit = limit_arg(args, DEFAULT_DOC_SYMBOLS_LIMIT);
             return match self.lsp.document_symbols_with_cancel(&path, Some(&ctx.cancel)) {
-                Ok(symbols) => {
-                    let empty = symbols.is_empty();
-                    let payload = json!({
+                Ok(mut symbols) => {
+                    if let Some(q) = query {
+                        symbols = filter_doc_symbols(symbols, q);
+                    }
+                    let total = symbols.len();
+                    let truncated = total > limit;
+                    symbols.truncate(limit);
+                    for sym in &mut symbols {
+                        compact_doc_symbol(sym);
+                    }
+                    let mut payload = json!({
                         "ok": true,
                         "scope": "document",
                         "file": path,
-                        "count": symbols.len(),
+                        "total": total,
+                        "truncated": truncated,
                         "symbols": symbols
                     });
-                    ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
+                    if let Some(q) = query {
+                        payload["query"] = json!(q);
+                    }
+                    ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), total == 0))
                 }
                 Err(e) => ToolCallOutcome::err(e.to_string()),
             };
@@ -1075,6 +1249,7 @@ impl ToolRegistry {
         let ws = self.resolve_workspace(args);
         let hint = str_arg(args, "language").and_then(LanguageKind::parse_hint);
         let include_external = bool_arg(args, "include_external").unwrap_or(false);
+        let limit = limit_arg(args, DEFAULT_WORKSPACE_SYMBOLS_LIMIT);
         match self
             .lsp
             .workspace_symbols_with_cancel(query, Some(&ws), hint, Some(&ctx.cancel))
@@ -1083,8 +1258,8 @@ impl ToolRegistry {
                 let ranked = rank_workspace_symbols(symbols, query, &ws, include_external);
                 let total = ranked.symbols.len();
                 let mut symbols = ranked.symbols;
-                let truncated = total > MAX_WORKSPACE_SYMBOLS;
-                symbols.truncate(MAX_WORKSPACE_SYMBOLS);
+                let truncated = total > limit;
+                symbols.truncate(limit);
                 let mut payload = json!({
                     "ok": true,
                     "scope": "workspace",
@@ -1161,14 +1336,27 @@ impl ToolRegistry {
         } else {
             raw_end_col
         };
-        let index = match args.get("apply") {
-            None | Some(Value::Null) => None,
-            Some(v) => match v.as_u64() {
+        let raw_index = match (
+            args.get("action_index").filter(|v| !v.is_null()),
+            args.get("apply").filter(|v| !v.is_null()),
+        ) {
+            (Some(_), Some(_)) => {
+                return ToolCallOutcome::err(
+                    "pass either `action_index` or its alias `apply`, not both",
+                );
+            }
+            (Some(v), None) => Some(("action_index", v)),
+            (None, Some(v)) => Some(("apply", v)),
+            (None, None) => None,
+        };
+        let index = match raw_index {
+            None => None,
+            Some((key, v)) => match v.as_u64() {
                 Some(i) => Some(i as usize),
                 None => {
-                    return ToolCallOutcome::err(
-                        "invalid parameter `apply`: expected a 0-based action index integer (omit `apply` to list actions)",
-                    );
+                    return ToolCallOutcome::err(format!(
+                        "invalid parameter `{key}`: expected a 0-based action index integer (omit to list actions)"
+                    ));
                 }
             },
         };
@@ -1186,7 +1374,7 @@ impl ToolRegistry {
                         "actions": actions
                     });
                     if !empty {
-                        payload["hint"] = json!("call again with `apply: <index>` to apply one");
+                        payload["hint"] = json!("call again with `action_index: <index>` (or `title`) to apply one");
                     }
                     ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
                 }
@@ -1317,6 +1505,13 @@ fn u32_arg(args: &Value, key: &str) -> Option<u32> {
         .and_then(|n| u32::try_from(n).ok())
 }
 
+fn limit_arg(args: &Value, default: usize) -> usize {
+    args.get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, MAX_LIST_LIMIT))
+        .unwrap_or(default)
+}
+
 fn timeout_arg(args: &Value, default_secs: u64) -> Duration {
     Duration::from_secs(
         args.get("timeout_secs")
@@ -1434,6 +1629,83 @@ mod tests {
 
         let libs = rank_workspace_symbols(symbols[..1].to_vec(), "mul", ws, false);
         assert_eq!((libs.symbols.len(), libs.external_omitted), (1, 0));
+
+        // rust-analyzer query modifiers (`#`, `*`) must not break exact/prefix ranking.
+        let mod_rank = rank_workspace_symbols(symbols, "mul#", ws, false);
+        let mod_names: Vec<&str> = mod_rank.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(mod_names, ["mul", "multiply_all"]);
+    }
+
+    #[test]
+    fn compact_lsp_helpers_filter_strip_and_shrink_payloads() {
+        let mut docs = vec![
+            SymbolItem {
+                name: "helper_alpha".into(),
+                kind: "function".into(),
+                detail: Some("fn(\n    a: usize,\n    b: usize,\n) -> usize".into()),
+                container: Some("impl Widget".into()),
+                file: Some(PathBuf::from("/work/src/a.rs")),
+                line: 10,
+                col: 4,
+            },
+            SymbolItem {
+                name: "alpha".into(),
+                kind: "function".into(),
+                detail: Some(format!("fn({})", "x: i32, ".repeat(30))),
+                container: None,
+                file: Some(PathBuf::from("/work/src/a.rs")),
+                line: 1,
+                col: 4,
+            },
+            SymbolItem {
+                name: "unrelated".into(),
+                kind: "field".into(),
+                detail: None,
+                container: Some("AlphaBox".into()),
+                file: Some(PathBuf::from("/work/src/a.rs")),
+                line: 20,
+                col: 5,
+            },
+        ];
+        let filtered = filter_doc_symbols(docs.clone(), "alpha");
+        let names: Vec<&str> = filtered.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["alpha", "helper_alpha", "unrelated"]);
+
+        for sym in &mut docs {
+            compact_doc_symbol(sym);
+            assert!(sym.file.is_none(), "document symbols must omit redundant file");
+        }
+        assert_eq!(
+            docs[0].detail.as_deref(),
+            Some("fn( a: usize, b: usize, ) -> usize")
+        );
+        let clipped = docs[1].detail.as_deref().unwrap();
+        assert!(clipped.ends_with('…') && clipped.chars().count() == MAX_SYMBOL_DETAIL_CHARS);
+
+        // Single-line locations omit end_line/end_col; matching parent file omits `file`.
+        let single = LocationItem {
+            file: PathBuf::from("/work/src/a.rs"),
+            line: 5,
+            col: 2,
+            end_line: 5,
+            end_col: 9,
+            snippet: Some("foo();".into()),
+        };
+        let v_same = compact_location(&single, Some(Path::new("/work/src/a.rs")));
+        assert!(v_same.get("file").is_none());
+        assert!(v_same.get("end_line").is_none());
+        assert!(v_same.get("end_col").is_none());
+        assert_eq!(v_same["line"], 5);
+
+        let multi = LocationItem {
+            end_line: 8,
+            end_col: 1,
+            ..single
+        };
+        let v_multi = compact_location(&multi, None);
+        assert_eq!(v_multi["file"], "/work/src/a.rs");
+        assert_eq!(v_multi["end_line"], 8);
+        assert_eq!(v_multi["end_col"], 1);
     }
 
     #[test]
@@ -1462,6 +1734,13 @@ mod tests {
         );
         assert!(bad_apply.is_error);
         assert!(bad_apply.payload["error"].as_str().unwrap().contains("index integer"));
+
+        let both_idx = registry.call_tool(
+            "lsp_code_actions",
+            &json!({ "file": "main.rs", "line": 1, "col": 1, "action_index": 0, "apply": 0 }),
+        );
+        assert!(both_idx.is_error);
+        assert!(both_idx.payload["error"].as_str().unwrap().contains("not both"));
 
         let bad_extra = registry.call_tool(
             "rust_cargo",
@@ -1543,6 +1822,14 @@ mod tests {
         assert!(tool("cc_build")["inputSchema"]["properties"]["sanitizers"].is_object());
         assert!(tool("cc_build")["inputSchema"]["properties"]["compiler"].is_object());
         assert!(tool("cc_build")["inputSchema"]["properties"]["build_system"].is_object());
+        assert!(tool("cc_lint_format")["inputSchema"]["properties"]["extra_args"].is_object());
+        assert!(tool("lsp_code_actions")["inputSchema"]["properties"]["action_index"].is_object());
+        for name in ["lsp_references", "lsp_implementation", "lsp_symbols"] {
+            assert!(
+                tool(name)["inputSchema"]["properties"]["limit"].is_object(),
+                "{name} must declare limit"
+            );
+        }
         assert!(
             tool("rust_cargo")["inputSchema"]["properties"]["action"]["enum"]
                 .as_array()
@@ -1581,6 +1868,7 @@ mod tests {
         assert!(!registry.is_concurrent_read_only("lsp_rename", &json!({ "apply": true })));
         assert!(registry.is_concurrent_read_only("lsp_code_actions", &json!({})));
         assert!(!registry.is_concurrent_read_only("lsp_code_actions", &json!({ "apply": 0 })));
+        assert!(!registry.is_concurrent_read_only("lsp_code_actions", &json!({ "action_index": 0 })));
         assert!(!registry.is_concurrent_read_only("cc_build", &json!({})));
 
         // Keep `tools/list` lean so every agent turn spends fewer prompt tokens.
@@ -1680,19 +1968,74 @@ mod tests {
             imp.payload
         );
 
-        // 7. `lsp_call_hierarchy` incoming on `call_it` finds `main`.
+        // 7. `lsp_call_hierarchy` incoming on `call_it` finds `main` without redundant call_site file.
         let ch = registry.call_tool(
             "lsp_call_hierarchy",
             &json!({ "file": "src/main.cpp", "line": 2, "symbol": "call_it", "direction": "incoming" }),
         );
         assert!(!ch.is_error, "{}", ch.payload);
         let inc = ch.payload["incoming"].as_array().unwrap();
+        let main_entry = inc.iter().find(|e| e["item"]["name"] == "main").unwrap();
         assert!(
-            inc.iter().any(|e| e["item"]["name"] == "main"),
-            "{}",
+            main_entry["call_sites"][0].get("file").is_none(),
+            "incoming call_site in caller's own file should omit duplicate file: {}",
             ch.payload
         );
 
+        // 8. `lsp_symbols` with `file` + `query` filters document symbols and omits per-item `file`.
+        let doc_syms = registry.call_tool(
+            "lsp_symbols",
+            &json!({ "file": "src/main.cpp", "query": "call_it" }),
+        );
+        assert!(!doc_syms.is_error, "{}", doc_syms.payload);
+        let syms = doc_syms.payload["symbols"].as_array().unwrap();
+        assert_eq!(syms.len(), 1, "{}", doc_syms.payload);
+        assert_eq!(syms[0]["name"], "call_it");
+        assert!(syms[0].get("file").is_none(), "{}", doc_syms.payload);
+
+        registry.shutdown();
+    }
+
+    #[test]
+    fn live_rust_analyzer_workspace_symbols_includes_functions() {
+        if anvil_core::tools::find_tool("rust-analyzer").is_none()
+            || anvil_core::tools::find_tool("cargo").is_none()
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("rs_sym");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"rs_sym\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("src/lib.rs"),
+            "pub struct AlphaData;\npub fn alpha() -> AlphaData { AlphaData }\n",
+        )
+        .unwrap();
+
+        let registry = ToolRegistry::new(
+            AnvilLayout::new(tmp.path().join("anvil")),
+            tmp.path().join("anvil-unix"),
+            ws.clone(),
+            EnvMode::Sandbox(tmp.path().join("sandbox")),
+        );
+
+        // Query without `#` or `_` must return both function `alpha` and struct `AlphaData`.
+        let res = registry.call_tool(
+            "lsp_symbols",
+            &json!({ "query": "alpha", "workspace": ws.display().to_string(), "language": "rust" }),
+        );
+        assert!(!res.is_error, "{}", res.payload);
+        let syms = res.payload["symbols"].as_array().unwrap();
+        assert!(
+            syms.iter().any(|s| s["name"] == "alpha" && s["kind"] == "function"),
+            "rust-analyzer workspace symbols must search functions by default: {}",
+            res.payload
+        );
         registry.shutdown();
     }
 }

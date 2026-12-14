@@ -224,7 +224,7 @@ impl LspClient {
         };
 
         let root_uri = path_to_uri(&workspace_root)?;
-        let init_params = json!({
+        let mut init_params = json!({
             "processId": std::process::id(),
             "rootUri": root_uri,
             "workspaceFolders": [{
@@ -278,6 +278,18 @@ impl LspClient {
                 "version": anvil_core::ANVIL_VERSION
             }
         });
+        if kind == LanguageKind::Rust {
+            // By default rust-analyzer searches only types in `workspace/symbol` unless `#` is appended.
+            init_params["initializationOptions"] = json!({
+                "workspace": {
+                    "symbol": {
+                        "search": {
+                            "kind": "all_symbols"
+                        }
+                    }
+                }
+            });
+        }
 
         let init_result = client.request("initialize", init_params, init_timeout)?;
         let server_name = init_result
