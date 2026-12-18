@@ -1216,6 +1216,68 @@ pub fn sanitizer_summary(stderr: &str) -> Option<String> {
     summaries.last().map(|(_, rest)| clip(&native_path(rest), 300))
 }
 
+/// Drop the bulky, low-value parts of ASan/LSan/TSan/MSan reports: the shadow-memory dump and its
+/// legend, `=====` rulers, libc startup frames and `(BuildId: ...)` suffixes. The error, the
+/// project's stack frames, allocation sites and the program's own output are kept.
+/// `None` when `text` has no sanitizer report or nothing was dropped.
+pub fn compact_sanitizer_report(text: &str) -> Option<String> {
+    if !text.lines().any(|l| l.contains("Sanitizer: ")) {
+        return None;
+    }
+    #[derive(PartialEq)]
+    enum Block {
+        None,
+        Shadow,
+        Legend,
+    }
+    let mut block = Block::None;
+    let mut dropped = false;
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        if line.starts_with("Shadow bytes around the buggy address") {
+            block = Block::Shadow;
+            dropped = true;
+            continue;
+        }
+        if line.starts_with("Shadow byte legend") {
+            block = Block::Legend;
+            dropped = true;
+            continue;
+        }
+        let in_block = match block {
+            Block::None => false,
+            Block::Shadow => line.starts_with("  0x") || line.starts_with("=>0x"),
+            Block::Legend => line.starts_with("  "),
+        };
+        if in_block {
+            dropped = true;
+            continue;
+        }
+        block = Block::None;
+
+        let t = line.trim();
+        let ruler = t.len() >= 60 && t.bytes().all(|b| b == b'=');
+        let is_frame = t.starts_with('#') && t.contains(" 0x");
+        let startup_frame = is_frame
+            && [" in __libc_start_call_main", " in __libc_start_main", " in _start "]
+                .iter()
+                .any(|f| t.contains(f));
+        if ruler || startup_frame {
+            dropped = true;
+            continue;
+        }
+        match line.rfind(" (BuildId: ") {
+            Some(at) if is_frame => {
+                dropped = true;
+                out.push_str(&line[..at]);
+            }
+            _ => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    dropped.then_some(out)
+}
+
 /// First line of `texts` that reports an error (`Error: no checks enabled.`,
 /// `error: ...`, `fatal ...`), for summaries of failures nothing else explains.
 pub fn first_error_line(texts: &[&str]) -> Option<String> {
@@ -2300,5 +2362,49 @@ mod tests {
         let gdb_bp = "Function \"ghost_fn\" not defined.\n[Inferior 1 (process 2) exited normally]\n";
         let go = parse_gdb(gdb_bp);
         assert_eq!(go.unresolved_breakpoints, vec!["Function \"ghost_fn\" not defined.".to_string()]);
+    }
+
+    #[test]
+    fn compacts_sanitizer_reports_but_keeps_the_useful_parts() {
+        let asan = concat!(
+            "program says hi\n",
+            "=================================================================\n",
+            "==3566==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x502000000020\n",
+            "WRITE of size 4 at 0x502000000020 thread T0\n",
+            "    #0 0x55b84eee78f1 in main /p/bug.c:6:14\n",
+            "    #1 0x7f3705e46ca7 in __libc_start_call_main csu/libc_start_call_main.h:58:16\n",
+            "    #2 0x55b84ee06350 in _start (/p/bug+0x2c350) (BuildId: 5fc4)\n",
+            "\n",
+            "allocated by thread T0 here:\n",
+            "    #0 0x55b84eea6183 in malloc (/p/bug+0xcc183) (BuildId: 5fc4)\n",
+            "    #1 0x55b84eee7898 in main /p/bug.c:4:14\n",
+            "\n",
+            "SUMMARY: AddressSanitizer: heap-buffer-overflow /p/bug.c:6:14 in main\n",
+            "Shadow bytes around the buggy address:\n",
+            "  0x501ffffffd80: 00 00 00 00\n",
+            "=>0x502000000000: fa fa 00 00[fa]fa\n",
+            "Shadow byte legend (one shadow byte represents 8 application bytes):\n",
+            "  Addressable:           00\n",
+            "  Right alloca redzone:    cb\n",
+            "==3566==ABORTING\n",
+            "  0x10: program output after the report\n",
+        );
+        let expected = concat!(
+            "program says hi\n",
+            "==3566==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x502000000020\n",
+            "WRITE of size 4 at 0x502000000020 thread T0\n",
+            "    #0 0x55b84eee78f1 in main /p/bug.c:6:14\n",
+            "\n",
+            "allocated by thread T0 here:\n",
+            "    #0 0x55b84eea6183 in malloc (/p/bug+0xcc183)\n",
+            "    #1 0x55b84eee7898 in main /p/bug.c:4:14\n",
+            "\n",
+            "SUMMARY: AddressSanitizer: heap-buffer-overflow /p/bug.c:6:14 in main\n",
+            "==3566==ABORTING\n",
+            "  0x10: program output after the report\n",
+        );
+        assert_eq!(compact_sanitizer_report(asan).as_deref(), Some(expected));
+        // Ordinary program output is never touched.
+        assert_eq!(compact_sanitizer_report("Shadow bytes around the buggy address:\n  0x1: 00\n"), None);
     }
 }

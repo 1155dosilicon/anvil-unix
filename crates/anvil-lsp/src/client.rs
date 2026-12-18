@@ -289,6 +289,12 @@ impl LspClient {
                     }
                 }
             });
+        } else if kind == LanguageKind::Cpp {
+            // Applied by clangd only when no compile_commands.json / compile_flags.txt covers a file,
+            // matching cc_build's default warning flags.
+            init_params["initializationOptions"] = json!({
+                "fallbackFlags": ["-Wall", "-Wextra"]
+            });
         }
 
         let init_result = client.request("initialize", init_params, init_timeout)?;

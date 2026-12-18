@@ -246,6 +246,15 @@ impl LspPool {
         self.existing_client(kind, &root)?.busy()
     }
 
+    /// True when the resolved workspace is C/C++ (`clangd`) and has no `compile_commands.json`
+    /// (so workspace-wide symbol indexing has no compilation database).
+    pub fn missing_compile_db_workspace(&self, workspace: Option<&Path>, language_hint: Option<LanguageKind>) -> bool {
+        let Ok((kind, root)) = self.workspace_target(workspace, language_hint) else {
+            return false;
+        };
+        kind == LanguageKind::Cpp && find_compile_commands_dir(&root).is_none()
+    }
+
     /// Wait (bounded) for the server to finish loading before position queries, so a
     /// cold rust-analyzer does not answer `null`.
     fn settle(&self, client: &LspClient, cross_file: bool, cancel: Option<&AtomicBool>) -> Result<()> {
@@ -473,16 +482,52 @@ impl LspPool {
         };
 
         let mut truncated = false;
+        let mut unsupported: Vec<&str> = Vec::new();
         let mut incoming = if matches!(direction, CallDirection::Incoming | CallDirection::Both) {
-            client.incoming_calls_with_cancel(raw_item, self.req_timeout, cancel)?
+            match client.incoming_calls_with_cancel(raw_item, self.req_timeout, cancel) {
+                Ok(v) => v,
+                Err(LspError::Rpc { code: -32601, .. }) if direction == CallDirection::Both => {
+                    unsupported.push("callHierarchy/incomingCalls");
+                    Vec::new()
+                }
+                Err(LspError::Rpc { code: -32601, .. }) => {
+                    return Err(LspError::Invalid(
+                        "LSP server does not support callHierarchy/incomingCalls".into(),
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
         } else {
             Vec::new()
         };
         let mut outgoing = if matches!(direction, CallDirection::Outgoing | CallDirection::Both) {
-            client.outgoing_calls_with_cancel(raw_item, self.req_timeout, cancel)?
+            match client.outgoing_calls_with_cancel(raw_item, self.req_timeout, cancel) {
+                Ok(v) => v,
+                Err(LspError::Rpc { code: -32601, .. }) if direction == CallDirection::Both => {
+                    unsupported.push("callHierarchy/outgoingCalls");
+                    Vec::new()
+                }
+                Err(LspError::Rpc { code: -32601, .. }) => {
+                    return Err(LspError::Invalid(
+                        "LSP server does not support callHierarchy/outgoingCalls (clangd only supports direction: \"incoming\")".into(),
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
         } else {
             Vec::new()
         };
+        if direction == CallDirection::Both && unsupported.len() == 2 {
+            return Err(LspError::Invalid(
+                "LSP server does not support callHierarchy/incomingCalls or callHierarchy/outgoingCalls".into(),
+            ));
+        }
+        let note = (!unsupported.is_empty()).then(|| {
+            format!(
+                "LSP server does not support {}; returning only the supported direction",
+                unsupported.join(", ")
+            )
+        });
         filter_external(&mut incoming);
         filter_external(&mut outgoing);
         if incoming.len() > MAX_CALL_HIERARCHY_ENTRIES {
@@ -511,6 +556,7 @@ impl LspPool {
             outgoing,
             external_omitted,
             truncated,
+            note,
         }))
     }
 
@@ -652,6 +698,11 @@ impl LspPool {
         check_cancel(cancel)?;
         let (abs, client) = self.file_client(file)?;
         self.settle(&client, false, cancel)?;
+        if client.kind() == LanguageKind::Cpp {
+            // clangd attaches quickfixes to published diagnostics; wait for initial/updated parse
+            // so cold-start `lsp_code_actions` sees diagnostics in `context.diagnostics`.
+            let _ = client.diagnostics_with_cancel(&abs, DEFAULT_DIAG_WAIT, cancel)?;
+        }
         let actions = client.code_actions_with_cancel(&abs, start, end, self.req_timeout, cancel)?;
         Ok(actions.iter().enumerate().map(|(i, a)| describe_action(i, a)).collect())
     }
@@ -680,6 +731,9 @@ impl LspPool {
         check_cancel(cancel)?;
         let (abs, client) = self.file_client(file)?;
         self.settle(&client, false, cancel)?;
+        if client.kind() == LanguageKind::Cpp {
+            let _ = client.diagnostics_with_cancel(&abs, DEFAULT_DIAG_WAIT, cancel)?;
+        }
         let actions = client.code_actions_with_cancel(&abs, start, end, self.req_timeout, cancel)?;
         let picked = match (index, title) {
             (Some(i), _) => actions.get(i),

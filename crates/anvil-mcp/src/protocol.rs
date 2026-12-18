@@ -12,7 +12,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -27,6 +27,8 @@ const SKILL_URI_PREFIX: &str = "anvil://skills/";
 const MAX_LINE_BYTES: usize = 64 << 20;
 /// Maximum concurrent read-only `tools/call` executions allowed in flight.
 const MAX_CONCURRENT_READS: usize = 8;
+/// How often the idle stdio loop wakes up to evict expired LSP servers.
+const LSP_EVICT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Sent in `initialize`: how an agent should drive this server.
 pub const INSTRUCTIONS: &str = "Anvil Unix: native Linux/Unix MCP server over system toolchains (Clang/LLVM, GCC, Rust, CMake/Ninja/CTest, Meson, Make, NASM, LLDB/rust-lldb/GDB, Valgrind, strace, clangd, rust-analyzer). \
@@ -157,6 +159,7 @@ pub fn serve_stdio<R: BufRead + Send, W: Write + Send>(
         let mut queue: VecDeque<Incoming> = VecDeque::new();
         let mut in_flight: Vec<InFlightCall> = Vec::new();
         let mut stdin_open = true;
+        let mut last_lsp_evict = Instant::now();
 
         let handle_incoming_fast = |item: Incoming,
                                     in_flight: &[InFlightCall],
@@ -297,10 +300,19 @@ pub fn serve_stdio<R: BufRead + Send, W: Write + Send>(
                 break;
             }
 
+            // Idle LSP servers must expire even without new traffic: the pool's
+            // eviction is lazy (it only runs on the next LSP request), so reap
+            // here periodically while no tool call is in flight.
+            if in_flight.is_empty() && last_lsp_evict.elapsed() >= LSP_EVICT_INTERVAL {
+                registry.evict_idle_lsp();
+                last_lsp_evict = Instant::now();
+            }
+
             if in_flight.is_empty() && stdin_open {
-                match line_rx.recv() {
+                match line_rx.recv_timeout(LSP_EVICT_INTERVAL) {
                     Ok(item) => handle_incoming_fast(item, &in_flight, &mut queue, &writer)?,
-                    Err(_) => stdin_open = false,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => stdin_open = false,
                 }
             } else if stdin_open {
                 match line_rx.recv_timeout(Duration::from_millis(15)) {

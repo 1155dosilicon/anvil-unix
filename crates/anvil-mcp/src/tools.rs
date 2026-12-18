@@ -289,6 +289,13 @@ impl ToolRegistry {
         self.lsp.shutdown_all();
     }
 
+    /// Evict language servers idle past the pool's timeout. Called periodically
+    /// by the stdio loop so idle servers exit even when no new LSP request
+    /// arrives (the pool's own eviction only runs on the next request).
+    pub fn evict_idle_lsp(&self) {
+        self.lsp.evict_stale();
+    }
+
     /// True when this tool call is pure read-only and safe to execute concurrently
     /// with other read-only calls on the MCP transport.
     pub fn is_concurrent_read_only(&self, name: &str, args: &Value) -> bool {
@@ -1184,12 +1191,19 @@ impl ToolRegistry {
                 if res.truncated {
                     payload["truncated"] = json!(true);
                 }
+                let mut notes: Vec<String> = Vec::new();
+                if let Some(n) = res.note {
+                    notes.push(n);
+                }
                 if res.external_omitted > 0 {
                     payload["external_omitted"] = json!(res.external_omitted);
-                    payload["note"] = json!(format!(
+                    notes.push(format!(
                         "{} external call(s) (stdlib/deps) omitted; pass include_external: true to list them",
                         res.external_omitted
                     ));
+                }
+                if !notes.is_empty() {
+                    payload["note"] = json!(notes.join("; "));
                 }
                 ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
             }
@@ -1274,6 +1288,10 @@ impl ToolRegistry {
                         "{} match(es) outside the workspace (system/library headers, dependencies) left out; pass include_external: true to list them",
                         ranked.external_omitted
                     ));
+                } else if total == 0 && self.lsp.missing_compile_db_workspace(Some(&ws), hint) {
+                    payload["note"] = json!(
+                        "no compile_commands.json found in workspace: clangd cannot index project symbols without a compilation database (pass `file` for document symbols, or build with CMake/Meson/bear)"
+                    );
                 }
                 ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy_workspace(Some(&ws), hint), total == 0))
             }
@@ -1982,6 +2000,23 @@ mod tests {
             ch.payload
         );
 
+        // 7b. `lsp_call_hierarchy` with `direction: "both"` on clangd gracefully degrades to incoming + note.
+        let ch_both = registry.call_tool(
+            "lsp_call_hierarchy",
+            &json!({ "file": "src/main.cpp", "line": 2, "symbol": "call_it", "direction": "both" }),
+        );
+        assert!(!ch_both.is_error, "{}", ch_both.payload);
+        assert!(
+            ch_both.payload["incoming"].as_array().is_some_and(|a| !a.is_empty()),
+            "{}",
+            ch_both.payload
+        );
+        assert!(
+            ch_both.payload["note"].as_str().unwrap_or("").contains("outgoingCalls"),
+            "{}",
+            ch_both.payload
+        );
+
         // 8. `lsp_symbols` with `file` + `query` filters document symbols and omits per-item `file`.
         let doc_syms = registry.call_tool(
             "lsp_symbols",
@@ -2036,6 +2071,62 @@ mod tests {
             "rust-analyzer workspace symbols must search functions by default: {}",
             res.payload
         );
+        registry.shutdown();
+    }
+
+    #[test]
+    fn live_clangd_fallback_flags_missing_db_note_and_cold_code_actions() {
+        if anvil_core::tools::find_tool("clangd").is_none() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("loose_c");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("warn.c"), "int main(void) {\n    int unused = 42;\n    return 0;\n}\n").unwrap();
+        std::fs::write(ws.join("missing.c"), "int main(void) {\n    printf(\"hi\\n\");\n    return 0;\n}\n").unwrap();
+
+        let registry = ToolRegistry::new(
+            AnvilLayout::new(tmp.path().join("anvil")),
+            tmp.path().join("anvil-unix"),
+            ws.clone(),
+            EnvMode::Sandbox(tmp.path().join("sandbox")),
+        );
+
+        // 1. Cold-start `lsp_code_actions` on `missing.c` (without prior `lsp_diagnostics`) returns quickfix.
+        let actions = registry.call_tool(
+            "lsp_code_actions",
+            &json!({ "file": "missing.c", "line": 2, "symbol": "printf" }),
+        );
+        assert!(!actions.is_error, "{}", actions.payload);
+        assert!(
+            actions.payload["count"].as_u64().unwrap_or(0) >= 1,
+            "cold-start clangd lsp_code_actions should wait for diagnostics and return quickfix: {}",
+            actions.payload
+        );
+
+        // 2. `fallbackFlags: ["-Wall", "-Wextra"]` reports unused variable even without compile_commands.json.
+        let diags = registry.call_tool("lsp_diagnostics", &json!({ "file": "warn.c" }));
+        assert!(!diags.is_error, "{}", diags.payload);
+        assert!(
+            diags.payload["warning_count"].as_u64().unwrap_or(0) >= 1,
+            "clangd fallbackFlags should report -Wunused-variable: {}",
+            diags.payload
+        );
+
+        // 3. `lsp_symbols` on workspace without compile_commands.json includes a clear note when total == 0.
+        let syms = registry.call_tool(
+            "lsp_symbols",
+            &json!({ "query": "main", "workspace": ws.display().to_string(), "language": "c" }),
+        );
+        assert!(!syms.is_error, "{}", syms.payload);
+        if syms.payload["total"].as_u64() == Some(0) {
+            assert!(
+                syms.payload["note"].as_str().unwrap_or("").contains("compile_commands.json"),
+                "{}",
+                syms.payload
+            );
+        }
+
         registry.shutdown();
     }
 }

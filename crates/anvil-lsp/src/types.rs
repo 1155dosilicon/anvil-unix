@@ -281,6 +281,8 @@ pub struct CallHierarchyResult {
     pub external_omitted: usize,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 fn is_zero_usize(n: &usize) -> bool {

@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::diag::{
     absolutize_diagnostics, first_error_line, parse_cargo_json_diagnostics, parse_clang_diagnostics, parse_ctest,
     parse_gdb, parse_libtest, parse_lldb, parse_meson_test, parse_rustfmt_check, parse_strace, parse_valgrind,
-    sanitizer_summary, strip_ansi, CompilerDiagnostic, Frame, LldbOutcome, StraceReport, TestSummary, GDB_VARS_BEGIN,
+    compact_sanitizer_report, sanitizer_summary, strip_ansi, CompilerDiagnostic, Frame, LldbOutcome, StraceReport, TestSummary, GDB_VARS_BEGIN,
     GDB_VARS_END,
 };
 
@@ -129,6 +129,8 @@ pub struct ToolchainRunReport {
     pub tool: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -265,6 +267,18 @@ fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunReport {
 
     let summary = build_summary(&p, ok, errors, total_warnings, crash.as_deref(), san.as_deref());
 
+    // The shadow-memory dump dwarfs the useful part of a sanitizer report. Compact before
+    // truncating, so the error at the top is not what gets cut.
+    let mut report_compacted = false;
+    if !ctx.verbose {
+        for text in [&mut p.stdout, &mut p.stderr] {
+            if let Some(short) = compact_sanitizer_report(text) {
+                *text = short;
+                report_compacted = true;
+            }
+        }
+    }
+
     let (stdout, stderr, truncated, output_omitted) = if ctx.verbose {
         let (so, t1) = truncate_tail(&p.stdout, MAX_STDOUT_CHARS);
         let (se, t2) = truncate_tail(&p.stderr, MAX_STDERR_CHARS);
@@ -277,7 +291,7 @@ fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunReport {
         };
         let (so, t1) = truncate_tail(&p.stdout, cap);
         let (se, t2) = truncate_tail(&p.stderr, cap);
-        (so, se, t1 || t2, false)
+        (so, se, t1 || t2, report_compacted)
     } else {
         // On failure, only suppress raw stdout/stderr if structured error diagnostics
         // or test failures actually explain why the command failed.
@@ -288,7 +302,7 @@ fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunReport {
         } else {
             let (so, t1) = truncate_tail(&p.stdout, 4_000);
             let (se, t2) = truncate_tail(&p.stderr, 4_000);
-            (so, se, t1 || t2, false)
+            (so, se, t1 || t2, report_compacted)
         }
     };
 
@@ -297,6 +311,7 @@ fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunReport {
         summary,
         tool: p.tool,
         command: if ctx.verbose { p.command } else { Vec::new() },
+        commands: Vec::new(),
         cwd: if ctx.verbose { Some(p.cwd) } else { None },
         exit_code,
         signal,
@@ -795,6 +810,7 @@ fn compile_nasm_files(
     let mut combined_stderr = String::new();
     let mut diagnostics = Vec::new();
     let mut last_cmd = Vec::new();
+    let mut all_cmds: Vec<Vec<String>> = Vec::with_capacity(nasm_files.len() + 1);
 
     for (idx, asm) in nasm_files.iter().enumerate() {
         let obj = if let Some(tmp) = &_obj_tmp {
@@ -835,6 +851,7 @@ fn compile_nasm_files(
             obj.display().to_string(),
         ]);
         last_cmd = full_command(&nasm, &nasm_args);
+        all_cmds.push(last_cmd.clone());
         let mut cmd = Command::new(&nasm);
         cmd.args(&nasm_args).current_dir(&req.workspace);
         let cap = run_cmd(&mut cmd, req.timeout, "nasm", None, &req.env, ctx)?;
@@ -987,7 +1004,8 @@ fn compile_nasm_files(
     };
 
     link_args.insert(0, linker.display().to_string());
-    Ok(finish_report(
+    all_cmds.push(link_args.clone());
+    let mut report = finish_report(
         ctx,
         RunParts {
             tool: format!("nasm+{tool_name}"),
@@ -1009,7 +1027,11 @@ fn compile_nasm_files(
             issue_override: None,
             refresh_clangd: false,
         },
-    ))
+    );
+    if ctx.verbose && all_cmds.len() > 1 {
+        report.commands = all_cmds;
+    }
+    Ok(report)
 }
 
 fn compile_cc_files(req: &CcBuildRequest, ctx: &CallContext) -> Result<ToolchainRunReport, String> {
@@ -3060,6 +3082,10 @@ mod tests {
                 "section .data\nmsg db \"nasm-mcp-ok\", 10\nlen equ $ - msg\nsection .text\nglobal _start\n_start:\n  mov rax, 1\n  mov rdi, 1\n  mov rsi, msg\n  mov rdx, len\n  syscall\n  mov rax, 60\n  xor rdi, rdi\n  syscall\n",
             )
             .unwrap();
+            let verbose_ctx = CallContext {
+                verbose: true,
+                ..CallContext::default()
+            };
             let b = run_cc_build(
                 &CcBuildRequest {
                     workspace: tmp.path().to_path_buf(),
@@ -3078,10 +3104,12 @@ mod tests {
                     env: BTreeMap::new(),
                     timeout: Duration::from_secs(30),
                 },
-                &ctx,
+                &verbose_ctx,
             )
             .unwrap();
             assert!(b.ok, "{b:?}");
+            assert_eq!(b.commands.len(), 2, "verbose NASM build should include assemble + link commands: {b:?}");
+            assert!(b.commands[0][0].contains("nasm"), "{b:?}");
             let r = run_program(
                 &ProgramRequest {
                     program: b.output.unwrap(),
