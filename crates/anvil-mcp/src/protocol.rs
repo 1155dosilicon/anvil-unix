@@ -30,6 +30,10 @@ const MAX_CONCURRENT_READS: usize = 8;
 /// How often the idle stdio loop wakes up to evict expired LSP servers.
 const LSP_EVICT_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Once the client closes stdin, how long calls already received may still run. Closing
+/// stdin is how MCP clients disconnect: nobody is left to read a 30-minute build.
+const DISCONNECT_GRACE: Duration = Duration::from_secs(10);
+
 /// Sent in `initialize`: how an agent should drive this server.
 pub const INSTRUCTIONS: &str = "Anvil Unix: native Linux/Unix MCP server over system toolchains (Clang/LLVM, GCC, Rust, CMake/Ninja/CTest, Meson, Make, NASM, LLDB/rust-lldb/GDB, Valgrind, strace, clangd, rust-analyzer). \
 All line/col numbers are 1-based; returned paths are absolute; relative input paths resolve against the workspace. \
@@ -127,6 +131,15 @@ pub fn serve_stdio<R: BufRead + Send, W: Write + Send>(
     writer: &mut W,
     registry: &ToolRegistry,
 ) -> io::Result<()> {
+    serve_stdio_with_grace(reader, writer, registry, DISCONNECT_GRACE)
+}
+
+fn serve_stdio_with_grace<R: BufRead + Send, W: Write + Send>(
+    reader: &mut R,
+    writer: &mut W,
+    registry: &ToolRegistry,
+    disconnect_grace: Duration,
+) -> io::Result<()> {
     let writer: Shared<'_, W> = Arc::new(Mutex::new(writer));
     let (line_tx, line_rx) = mpsc::channel::<Incoming>();
 
@@ -160,6 +173,7 @@ pub fn serve_stdio<R: BufRead + Send, W: Write + Send>(
         let mut in_flight: Vec<InFlightCall> = Vec::new();
         let mut stdin_open = true;
         let mut last_lsp_evict = Instant::now();
+        let mut disconnected_at: Option<Instant> = None;
 
         let handle_incoming_fast = |item: Incoming,
                                     in_flight: &[InFlightCall],
@@ -239,6 +253,11 @@ pub fn serve_stdio<R: BufRead + Send, W: Write + Send>(
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => stdin_open = false,
                 }
+            }
+
+            if !stdin_open && disconnected_at.get_or_insert_with(Instant::now).elapsed() >= disconnect_grace {
+                queue.clear();
+                cancel_all(&in_flight);
             }
 
             // Dispatch queued requests in FIFO order, running consecutive read-only tool calls in parallel.
@@ -669,6 +688,22 @@ mod tests {
         assert!(lines.iter().any(|m| m["id"] == 11), "{lines:?}");
         assert!(lines.iter().any(|m| m["error"]["code"] == -32700), "{lines:?}");
         assert!(lines.iter().any(|m| m["id"] == 12), "{lines:?}");
+    }
+
+    #[test]
+    fn serve_stdio_cancels_running_and_queued_calls_after_client_disconnects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = test_registry(&tmp);
+        let call = |id: u32| {
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"run_program\",\"arguments\":{{\"program\":\"sleep\",\"args\":[\"20\"]}}}}}}\n"
+            )
+        };
+        let mut reader = Cursor::new(format!("{}{}", call(1), call(2)).into_bytes());
+        let mut out = Vec::new();
+        let started = Instant::now();
+        serve_stdio_with_grace(&mut reader, &mut out, &reg, Duration::from_millis(200)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
     }
 
     #[test]

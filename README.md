@@ -36,7 +36,7 @@ crates/
 ├── anvil-core/    # System tool discovery, POSIX process groups, signal decoding, doctor + smoke tests
 ├── anvil-agents/  # Unix/Linux agent adapters (Antigravity, Claude, Codex, SiliconFlower) + embedded skills
 ├── anvil-lsp/     # Lazy LSP client pool (rust-analyzer + clangd), POSIX file:// URIs, UTF-16 WorkspaceEdit
-├── anvil-mcp/     # Unified MCP stdio server (16 tools, structured diagnostics, progress & cancellation)
+├── anvil-mcp/     # Unified MCP stdio server (19 tools, structured diagnostics, progress & cancellation)
 └── anvil-cli/     # Single binary `anvil-unix`
 skills/            # 5 Linux/Unix-adapted Markdown skills embedded in the binary
 ```

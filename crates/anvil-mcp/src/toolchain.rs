@@ -1168,6 +1168,42 @@ fn read_cmake_cache_value(build_dir: &Path, name: &str) -> Option<String> {
     None
 }
 
+/// Build type already configured in the build dir `req` resolves to, so a call without an
+/// explicit `build_type` does not silently turn a Release tree into a Debug one.
+pub fn configured_cmake_build_type(req: &CcBuildRequest) -> Option<String> {
+    let sanitizers = normalize_sanitizers(&req.sanitizers).ok()?;
+    read_cmake_cache_value(&effective_build_dir(req, &sanitizers), "CMAKE_BUILD_TYPE").filter(|t| !t.is_empty())
+}
+
+/// `-DNAME:TYPE=VALUE` for the options a user set in an existing cache, to carry them over
+/// when the cache has to be deleted. Compilers, flags and detected paths are left out: they
+/// belong to the old toolchain and CMake finds them again.
+fn cmake_user_options(build_dir: &Path) -> Vec<String> {
+    const KEPT_CMAKE_VARS: [&str; 4] = [
+        "CMAKE_INSTALL_PREFIX",
+        "CMAKE_PREFIX_PATH",
+        "CMAKE_MODULE_PATH",
+        "CMAKE_TOOLCHAIN_FILE",
+    ];
+    let Ok(content) = std::fs::read_to_string(build_dir.join("CMakeCache.txt")) else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .filter(|l| !l.starts_with(['#', '/']))
+        .filter_map(|l| {
+            let (key, value) = l.split_once('=')?;
+            let (name, kind) = key.rsplit_once(':')?;
+            let keep = if name.starts_with("CMAKE_") {
+                KEPT_CMAKE_VARS.contains(&name)
+            } else {
+                matches!(kind, "BOOL" | "STRING" | "UNINITIALIZED")
+            };
+            (keep && !name.starts_with('"')).then(|| format!("-D{name}:{kind}={value}"))
+        })
+        .collect()
+}
+
 fn has_static_flag(flags: &str) -> bool {
     flags.split_whitespace().any(|t| t == "-static")
 }
@@ -1293,11 +1329,23 @@ fn build_cmake_project(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolch
             None
         };
         // Avoid CMake generator/compiler/sanitizer cache mismatch errors when reconfiguring.
-        let compiler_changed = req.compiler.as_deref().is_some_and(|comp| {
-            let cached_c = read_cmake_cache_value(&build_path, "CMAKE_C_COMPILER").unwrap_or_default();
-            !cached_c.is_empty() && !compiler_matches_cache(&cached_c, comp)
+        let cached_compiler = |name: &str| {
+            read_cmake_cache_value(&build_path, name)
+                .filter(|v| !v.is_empty() && !v.ends_with("-NOTFOUND"))
+                .map(PathBuf::from)
+        };
+        let cached_c = cached_compiler("CMAKE_C_COMPILER");
+        let cached_cxx = cached_compiler("CMAKE_CXX_COMPILER");
+        let requested_compiler = req.compiler.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let compiler_changed = requested_compiler.is_some_and(|comp| {
+            [&cached_c, &cached_cxx]
+                .into_iter()
+                .flatten()
+                .any(|c| !compiler_matches_cache(&c.to_string_lossy(), comp))
         });
         let clearing_sanitizers = sanitizers.is_empty() && cached_linker_flags.contains("-fsanitize=");
+        let mut kept_options = Vec::new();
+        let mut cache_kept = build_path.join("CMakeCache.txt").is_file();
         if compiler_changed
             || clearing_sanitizers
             || cached_generator
@@ -1305,7 +1353,9 @@ fn build_cmake_project(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolch
                 .zip(desired_generator)
                 .is_some_and(|(cached, desired)| cached != desired && req.reconfigure)
         {
+            kept_options = cmake_user_options(&build_path);
             let _ = std::fs::remove_file(build_path.join("CMakeCache.txt"));
+            cache_kept = false;
         }
         let mut cfg_args: Vec<String> = vec![
             "-S".into(),
@@ -1321,7 +1371,13 @@ fn build_cmake_project(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolch
                 cfg_args.extend(["-G".into(), gen.into()]);
             }
         }
-        let (cc_tool, cxx_tool) = match req.compiler.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cfg_args.extend(kept_options);
+        // Passing a compiler other than the cached one makes CMake throw the whole cache away
+        // (user options and build type included), so an existing choice is left alone.
+        let has_cached_compiler = cached_c.is_some() || cached_cxx.is_some();
+        let (cc_tool, cxx_tool) = match requested_compiler {
+            Some("gcc" | "g++" | "clang" | "clang++") | None if has_cached_compiler && cache_kept => (None, None),
+            None if has_cached_compiler => (cached_c, cached_cxx),
             Some("gcc") | Some("g++") => (Some(require_tool("gcc")?), find_tool("g++")),
             Some("clang") | Some("clang++") => (Some(require_tool("clang")?), find_tool("clang++")),
             Some(other) => return Err(format!("unsupported compiler `{other}` (use `clang` or `gcc`)")),
@@ -2805,6 +2861,65 @@ mod tests {
             .unwrap();
             assert!(!bad_rep.ok, "{dbg_name} must fail on non-ELF: {bad_rep:?}");
         }
+    }
+
+    #[test]
+    fn cmake_reconfigure_keeps_user_compiler_options_and_build_type() {
+        let (Some(gcc), Some(_), Some(cmake)) = (find_tool("gcc"), find_tool("clang"), find_tool("cmake")) else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().to_path_buf();
+        std::fs::write(
+            ws.join("CMakeLists.txt"),
+            "cmake_minimum_required(VERSION 3.16)\nproject(p C)\noption(FOO \"foo\" OFF)\nadd_executable(p m.c)\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("m.c"), "int main(void) { return 0; }\n").unwrap();
+        let build = ws.join("build");
+        let configured = Command::new(cmake)
+            .arg("-S")
+            .arg(&ws)
+            .arg("-B")
+            .arg(&build)
+            .arg(format!("-DCMAKE_C_COMPILER={}", gcc.display()))
+            .args(["-DFOO=ON", "-DCMAKE_BUILD_TYPE=Debug"])
+            .output()
+            .unwrap();
+        assert!(configured.status.success(), "{configured:?}");
+
+        let mut req = CcBuildRequest {
+            workspace: ws,
+            files: Vec::new(),
+            output: None,
+            build_dir: "build".into(),
+            build_dir_explicit: false,
+            build_type: "Release".into(),
+            target: None,
+            compiler: None,
+            sanitizers: Vec::new(),
+            build_system: None,
+            static_link: None,
+            reconfigure: false,
+            extra_args: Vec::new(),
+            env: BTreeMap::new(),
+            timeout: Duration::from_secs(120),
+        };
+        let cached = |name: &str| read_cmake_cache_value(&build, name).unwrap_or_default();
+
+        // Only the build type changes: the gcc tree and FOO=ON stay.
+        let rep = run_cc_build(&req, &CallContext::default()).unwrap();
+        assert!(rep.ok, "{}", rep.summary);
+        assert!(compiler_matches_cache(&cached("CMAKE_C_COMPILER"), "gcc"));
+        assert_eq!((cached("FOO").as_str(), cached("CMAKE_BUILD_TYPE").as_str()), ("ON", "Release"));
+        assert_eq!(configured_cmake_build_type(&req).as_deref(), Some("Release"));
+
+        // An explicit compiler switch needs a new cache, but keeps the user's options.
+        req.compiler = Some("clang".into());
+        let rep = run_cc_build(&req, &CallContext::default()).unwrap();
+        assert!(rep.ok, "{}", rep.summary);
+        assert!(compiler_matches_cache(&cached("CMAKE_C_COMPILER"), "clang"));
+        assert_eq!((cached("FOO").as_str(), cached("CMAKE_BUILD_TYPE").as_str()), ("ON", "Release"));
     }
 
     #[test]

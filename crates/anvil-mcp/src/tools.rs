@@ -14,7 +14,7 @@ use anvil_lsp::{
 use serde_json::{json, Value};
 
 use crate::toolchain::{
-    run_cargo, run_cc_build, run_cc_lint_format, run_cc_test, run_debug, run_program, CallContext, CargoRequest,
+    configured_cmake_build_type, run_cargo, run_cc_build, run_cc_lint_format, run_cc_test, run_debug, run_program, CallContext, CargoRequest,
     CcBuildRequest, CcLintFormatRequest, CcTestRequest, DebugRequest, ProgramRequest,
 };
 
@@ -375,7 +375,7 @@ impl ToolRegistry {
                         "compiler": { "type": "string", "enum": ["clang", "gcc"], "description": "Compiler preference (auto: clang)." },
                         "sanitizers": { "type": "array", "items": { "type": "string" }, "description": "Sanitizers (address, undefined, leak, thread, memory); defaults to build-san/." },
                         "build_dir": { "type": "string", "description": "Build dir ('build', or 'build-san' with sanitizers)." },
-                        "build_type": { "type": "string", "description": "Build type ('Debug')." },
+                        "build_type": { "type": "string", "description": "Build type (current one, else 'Debug')." },
                         "target": { "type": "string", "description": "Build target." },
                         "static_link": { "type": "boolean", "description": "Pass -static (ignored with sanitizers)." },
                         "reconfigure": { "type": "boolean", "description": "Force CMake/Meson reconfigure (false)." },
@@ -398,7 +398,7 @@ impl ToolRegistry {
                         "compiler": { "type": "string", "enum": ["clang", "gcc"], "description": "Compiler preference." },
                         "sanitizers": { "type": "array", "items": { "type": "string" }, "description": "Sanitizers (address, undefined, leak, thread, memory)." },
                         "build_dir": { "type": "string", "description": "Build dir ('build', or 'build-san' with sanitizers)." },
-                        "build_type": { "type": "string", "description": "Build type ('Debug')." },
+                        "build_type": { "type": "string", "description": "Build type (current one, else 'Debug')." },
                         "filter": { "type": "string", "description": "Test filter regex/name (alias: `test_filter`)." },
                         "build": { "type": "boolean", "description": "Build first (true)." },
                         "static_link": { "type": "boolean", "description": "Same as cc_build." },
@@ -741,7 +741,7 @@ impl ToolRegistry {
 
     fn cc_build_request(&self, args: &Value, files: Vec<PathBuf>) -> Result<CcBuildRequest, String> {
         let explicit_dir = str_arg(args, "build_dir");
-        Ok(CcBuildRequest {
+        let mut req = CcBuildRequest {
             workspace: self.workspace_near(args, files.first().map(PathBuf::as_path)),
             files,
             output: str_arg(args, "output").map(PathBuf::from),
@@ -757,7 +757,13 @@ impl ToolRegistry {
             extra_args: string_vec_checked(args, "extra_args")?,
             env: env_map_checked(args, "env")?,
             timeout: timeout_arg(args, 180),
-        })
+        };
+        if str_arg(args, "build_type").is_none() {
+            if let Some(current) = configured_cmake_build_type(&req) {
+                req.build_type = current;
+            }
+        }
+        Ok(req)
     }
 
     fn call_cc_build(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
