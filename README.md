@@ -1,6 +1,6 @@
 # Anvil Unix (`anvil-unix`)
 
-Native Linux/Unix MCP server, LSP bridge, system toolchain doctor, and AI agent configurator — derived from [`anvil-ai`](https://github.com/1155dosilicon/anvil-ai) with zero Windows/USB baggage, running directly on top of your host Unix compilers and tools.
+Native Linux/Unix MCP server, LSP bridge, system toolchain doctor, and AI agent configurator — derived from [`anvil-win`](https://github.com/1155dosilicon/anvil-win) with zero Windows/USB baggage, running directly on top of your host Unix compilers and tools.
 
 ## What It Provides for AI Agents
 
