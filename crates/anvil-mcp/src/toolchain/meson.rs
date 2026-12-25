@@ -11,6 +11,52 @@ pub(super) fn meson_buildtype(build_type: &str) -> &'static str {
     }
 }
 
+/// Value of an option in an existing build dir; lists are joined with commas.
+fn meson_option(build_dir: &Path, name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(build_dir.join("meson-info/intro-buildoptions.json")).ok()?;
+    let options: Vec<Value> = serde_json::from_str(&text).ok()?;
+    let value = &options.iter().find(|o| o["name"] == name)?["value"];
+    match value {
+        Value::Array(items) => Some(items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")),
+        other => other.as_str().map(str::to_string),
+    }
+}
+
+/// `b_sanitize` as a sorted list (`none` and an empty value mean no sanitizer).
+fn sanitizer_set(value: &str) -> Vec<&str> {
+    let mut set: Vec<&str> = value.split(',').map(str::trim).collect();
+    set.retain(|s| !s.is_empty() && *s != "none");
+    set.sort_unstable();
+    set
+}
+
+/// Whether the build dir was configured with the C/C++ compiler `requested` (`gcc`/`clang`).
+/// `None` when Meson does not say.
+fn meson_compiler_matches(build_dir: &Path, requested: &str) -> Option<bool> {
+    let text = std::fs::read_to_string(build_dir.join("meson-info/intro-compilers.json")).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let ids: Vec<&str> = ["c", "cpp"]
+        .iter()
+        .filter_map(|l| v["host"][l]["id"].as_str())
+        .collect();
+    let family = if requested.starts_with("clang") { "clang" } else { "gcc" };
+    (!ids.is_empty()).then(|| ids.iter().all(|id| *id == family))
+}
+
+/// Present when the sanitizers of this build dir came from a `sanitizers` parameter.
+fn sanitizer_marker(build_dir: &Path) -> PathBuf {
+    build_dir.join("meson-private").join("anvil-sanitizers.txt")
+}
+
+fn parse_meson_warnings(stdout: &str) -> Vec<CompilerDiagnostic> {
+    let text: String = stdout
+        .lines()
+        .filter(|l| l.contains(": WARNING: "))
+        .map(|l| l.replacen(": WARNING: ", ": warning: ", 1) + "\n")
+        .collect();
+    parse_clang_diagnostics(&text)
+}
+
 pub(super) fn build_meson_project(req: &CcBuildRequest, ctx: &CallContext) -> Result<ToolchainRunReport, String> {
     if !req.workspace.join("meson.build").is_file() {
         return Err(format!("no meson.build in {}", req.workspace.display()));
@@ -27,36 +73,75 @@ pub(super) fn build_meson_project(req: &CcBuildRequest, ctx: &CallContext) -> Re
     let mut did_configure = false;
 
     let already_init = build_path.join("meson-private").is_dir();
-    let needs_setup = !build_path.join("build.ninja").is_file() || req.reconfigure || !req.extra_args.is_empty();
+    let mut env = req.env.clone();
+    let compiler = req.compiler.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let compilers = match compiler {
+        None => None,
+        Some("clang" | "clang++") => Some(("clang", "clang++")),
+        Some("gcc" | "g++") => Some(("gcc", "g++")),
+        Some(other) => return Err(format!("unsupported compiler `{other}` (use `clang` or `gcc`)")),
+    };
+    if let Some((cc, cxx)) = compilers {
+        env.entry("CC".into()).or_insert_with(|| cc.into());
+        env.entry("CXX".into()).or_insert_with(|| cxx.into());
+    }
+
+    let mut unused = Vec::new();
+    if req.output.is_some() {
+        unused.push("output");
+    }
+    warnings.extend(ignored_params(&unused, "project builds"));
+    if req.static_link.is_some() {
+        warnings.extend(ignored_params(
+            &["static_link"],
+            "Meson builds; use extra_args such as `-Dprefer_static=true` or `-Dc_link_args=-static`",
+        ));
+    }
+
+    // Options that differ from the existing configuration: Meson ignores them unless told
+    // to reconfigure.
+    let mut options: Vec<String> = Vec::new();
+    if !req.build_type.is_empty() {
+        let wanted = meson_buildtype(&req.build_type);
+        if !already_init || meson_option(&build_path, "buildtype").as_deref() != Some(wanted) {
+            options.push(format!("--buildtype={wanted}"));
+        }
+    }
+    let marker = sanitizer_marker(&build_path);
+    let current = meson_option(&build_path, "b_sanitize").unwrap_or_default();
+    if !sanitizers.is_empty() {
+        let wanted = sanitizers.join(",");
+        if !already_init || sanitizer_set(&current) != sanitizer_set(&wanted) {
+            options.push(format!("-Db_sanitize={wanted}"));
+        }
+    } else if marker.is_file() && !sanitizer_set(&current).is_empty() {
+        options.push("-Db_sanitize=none".into());
+        warnings.push("removed the sanitizers an earlier Anvil call enabled in this build dir".into());
+    }
+    let switch_compiler =
+        already_init && compiler.is_some_and(|c| meson_compiler_matches(&build_path, c) == Some(false));
+    let needs_setup = !build_path.join("build.ninja").is_file()
+        || req.reconfigure
+        || !req.extra_args.is_empty()
+        || !options.is_empty()
+        || switch_compiler;
     if needs_setup {
         did_configure = true;
         let mut setup_args = vec!["setup".into(), build_path.display().to_string()];
-        if already_init {
+        if switch_compiler {
+            // Meson cannot change the compiler of a build dir; `--wipe` starts it over with
+            // the options it was created with.
+            setup_args.push("--wipe".into());
+            warnings.push(format!(
+                "recreated {} for `{}`; its Meson options were carried over",
+                build_path.display(),
+                compiler.unwrap_or_default()
+            ));
+        } else if already_init {
             setup_args.push("--reconfigure".into());
         }
-        setup_args.push(format!("--buildtype={}", meson_buildtype(&req.build_type)));
-        if !sanitizers.is_empty() {
-            setup_args.push(format!("-Db_sanitize={}", sanitizers.join(",")));
-        }
+        setup_args.extend(options);
         setup_args.extend(req.extra_args.iter().cloned());
-
-        let mut env = req.env.clone();
-        if let Some(comp) = req.compiler.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            match comp {
-                "clang" | "clang++" => {
-                    env.entry("CC".into()).or_insert_with(|| "clang".into());
-                    env.entry("CXX".into()).or_insert_with(|| "clang++".into());
-                }
-                "gcc" | "g++" => {
-                    env.entry("CC".into()).or_insert_with(|| "gcc".into());
-                    env.entry("CXX".into()).or_insert_with(|| "g++".into());
-                }
-                other => return Err(format!("unsupported compiler `{other}` (use `clang` or `gcc`)")),
-            }
-        }
-        if req.static_link == Some(true) && !sanitizers.is_empty() {
-            warnings.push("ignored `static_link: true` because sanitizers require dynamic linking on Linux".into());
-        }
 
         let mut setup_cmd = Command::new(&meson);
         setup_cmd.args(&setup_args).current_dir(&req.workspace);
@@ -90,6 +175,13 @@ pub(super) fn build_meson_project(req: &CcBuildRequest, ctx: &CallContext) -> Re
                 },
             ));
         }
+        if sanitizers.is_empty() {
+            let _ = std::fs::remove_file(&marker);
+        } else {
+            let _ = std::fs::write(&marker, sanitizers.join(","));
+        }
+        // Meson prints its own warnings (`meson.build:3: WARNING: ...`) on stdout.
+        diagnostics.extend(parse_meson_warnings(&out));
         combined_stdout.push_str(&out);
         combined_stderr.push_str(&err);
     }
@@ -100,7 +192,14 @@ pub(super) fn build_meson_project(req: &CcBuildRequest, ctx: &CallContext) -> Re
     }
     let mut compile_cmd = Command::new(&meson);
     compile_cmd.args(&compile_args).current_dir(&req.workspace);
-    let mut cap = run_cmd(&mut compile_cmd, req.timeout, "meson compile", None, &req.env, ctx)?;
+    let mut cap = run_cmd(
+        &mut compile_cmd,
+        req.timeout,
+        "meson compile",
+        None,
+        &project_env(&req.env),
+        ctx,
+    )?;
     cap.elapsed = started.elapsed();
     let b_out = clean_text(&cap.stdout);
     let b_err = clean_text(&cap.stderr);
@@ -113,11 +212,12 @@ pub(super) fn build_meson_project(req: &CcBuildRequest, ctx: &CallContext) -> Re
         .join("compile_commands.json")
         .is_file()
         .then(|| build_path.join("compile_commands.json"));
-    let executables = if cap.success() {
-        built_executables(&build_path)
-    } else {
-        Vec::new()
-    };
+    let mut executables = Vec::new();
+    if cap.success() {
+        let (found, warning) = built_executables(&build_path, ctx);
+        executables = found;
+        warnings.extend(warning);
+    }
 
     Ok(finish_report(
         ctx,
@@ -142,4 +242,63 @@ pub(super) fn build_meson_project(req: &CcBuildRequest, ctx: &CallContext) -> Re
             refresh_clangd: did_configure && compile_commands.is_some(),
         },
     ))
+}
+
+#[cfg(test)]
+mod meson_tests {
+    use super::*;
+
+    #[test]
+    fn existing_build_dirs_follow_the_requested_options() {
+        if !have_tools(&["meson", "ninja", "clang", "gcc"]) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::write(
+            ws.join("meson.build"),
+            "project('m', 'c')\nexecutable('app', 'app.c')\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("app.c"), "int main(void) { return 0; }\n").unwrap();
+        let ctx = CallContext::default();
+        let mut req = CcBuildRequest::bare(ws);
+        for sanitizer in ["address", "undefined"] {
+            req.sanitizers = vec![sanitizer.into()];
+            let rep = run_cc_build(&req, &ctx).unwrap();
+            assert!(rep.ok, "{rep:?}");
+            let ninja = std::fs::read_to_string(ws.join("build-san/build.ninja")).unwrap();
+            assert!(
+                ninja.contains(&format!("-fsanitize={sanitizer}")),
+                "{sanitizer} was not applied"
+            );
+        }
+
+        req = CcBuildRequest::bare(ws);
+        req.compiler = Some("gcc".into());
+        assert!(run_cc_build(&req, &ctx).unwrap().ok);
+        req.compiler = Some("clang".into());
+        req.build_type = "Release".into();
+        req.static_link = Some(true);
+        let rep = run_cc_build(&req, &ctx).unwrap();
+        assert!(rep.ok, "{rep:?}");
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.starts_with("`static_link` had no effect")),
+            "{rep:?}"
+        );
+        let build = ws.join("build");
+        assert_eq!(meson_option(&build, "buildtype").as_deref(), Some("release"));
+        assert_eq!(meson_compiler_matches(&build, "clang"), Some(true));
+        assert!(
+            rep.output.is_some_and(|o| o.ends_with("app")),
+            "only the program counts"
+        );
+
+        // Nothing asked for: the configuration stays.
+        let rep = run_cc_build(&CcBuildRequest::bare(ws), &ctx).unwrap();
+        assert!(rep.ok && rep.warnings.is_empty() && !rep.refresh_clangd, "{rep:?}");
+        assert_eq!(meson_option(&build, "buildtype").as_deref(), Some("release"));
+    }
 }
