@@ -2,23 +2,24 @@
 //! `cc_test`, `cc_lint_format`, `run_program`, `debug_run`) over host Unix tools.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anvil_core::process::{describe_crash_status, run_captured, Captured, RunOptions};
+use anvil_core::process::{active_call, describe_crash_status, disable_core_dumps, run_captured, Captured, RunOptions};
 use anvil_core::tools::{find_tool, is_executable, is_network_failure, tool_env_vars};
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::diag::{
-    absolutize_diagnostics, compact_sanitizer_report, first_error_line, parse_cargo_json_diagnostics,
-    parse_clang_diagnostics, parse_ctest, parse_gdb, parse_libtest, parse_lldb, parse_meson_test, parse_rustfmt_check,
-    parse_strace, parse_valgrind, sanitizer_summary, strip_ansi, CompilerDiagnostic, Frame, LldbOutcome, StraceReport,
-    TestSummary, GDB_VARS_BEGIN, GDB_VARS_END,
+    absolutize_diagnostics, compact_sanitizer_report, first_error_line, limit_backtrace, merge_valgrind,
+    parse_cargo_json_diagnostics, parse_clang_diagnostics, parse_ctest, parse_gdb, parse_libtest, parse_lldb,
+    parse_meson_test, parse_rustfmt_check, parse_strace, parse_valgrind, sanitizer_summary, strip_ansi,
+    CompilerDiagnostic, Frame, LldbOutcome, StraceReport, TestSummary, BACKTRACE_REQUEST, GDB_BREAK, GDB_BT_BEGIN,
+    GDB_BT_END, GDB_PANIC_BEGIN, GDB_VARS_BEGIN, GDB_VARS_END,
 };
 
 mod cargo;
@@ -43,8 +44,8 @@ use make::*;
 use meson::*;
 pub use program::*;
 
-const MAX_STDOUT_CHARS: usize = 16_000;
-const MAX_STDERR_CHARS: usize = 16_000;
+const MAX_STDOUT_BYTES: usize = 16_000;
+const MAX_STDERR_BYTES: usize = 16_000;
 const MAX_DIAGNOSTICS: usize = 200;
 const COMPACT_DIAG_WARNINGS: usize = 10;
 const COMPACT_PROGRAM_OUTPUT: usize = 8_000;
@@ -67,19 +68,16 @@ impl CallContext {
             p(msg);
         }
     }
+}
 
-    fn run_opts<'a>(&'a self, timeout: Duration, label: &'a str, stdin: Option<&'a [u8]>) -> RunOptions<'a> {
-        let mut opts = RunOptions::new(timeout);
-        opts.cancel = Some(&self.cancel);
-        opts.stdin = stdin;
-        if let Some(progress) = &self.progress {
-            let progress = Arc::clone(progress);
-            // Store tick via closure on stack? RunOptions borrows TickFn, so we handle simple ticks
-            // in `run_cmd` instead.
-            let _ = (progress, label);
-        }
-        opts
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunKind {
+    /// The user's own program: keeps the user's locale.
+    Program,
+    /// A tool whose messages are parsed.
+    Tool,
+    /// A [`RunKind::Tool`] that can still answer when the program it controls reaches the time limit.
+    Debugger,
 }
 
 fn run_cmd_inner(
@@ -88,13 +86,13 @@ fn run_cmd_inner(
     label: &str,
     stdin: Option<&[u8]>,
     extra_env: &BTreeMap<String, String>,
-    force_c_locale: bool,
+    kind: RunKind,
     ctx: &CallContext,
 ) -> Result<Captured, String> {
     for (k, v) in tool_env_vars() {
         cmd.env(k, v);
     }
-    if force_c_locale {
+    if kind != RunKind::Program {
         // Keep compiler, linker, debugger and strace messages in English so structured
         // parsers work on non-English locales (while preserving UTF-8 via LC_CTYPE).
         cmd.env("LC_MESSAGES", "C");
@@ -103,12 +101,16 @@ fn run_cmd_inner(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    // Sent even while the command prints nothing: clients renew their own time limit with it.
     let tick_cb = |elapsed: Duration, line: &str| {
-        if !line.is_empty() {
-            ctx.emit(&format!("{label} ({}s): {}", elapsed.as_secs(), clip_line(line, 120)));
-        }
+        let line = clip_line(line, 120);
+        let sep = if line.is_empty() { "" } else { ": " };
+        ctx.emit(&format!("{label} ({}s){sep}{line}", elapsed.as_secs()));
     };
-    let mut opts = ctx.run_opts(timeout, label, stdin);
+    let mut opts = RunOptions::new(timeout);
+    opts.cancel = Some(&ctx.cancel);
+    opts.stdin = stdin;
+    opts.interrupt_traced = kind == RunKind::Debugger;
     if ctx.progress.is_some() {
         opts.on_tick = Some(&tick_cb);
     }
@@ -123,7 +125,7 @@ fn run_cmd(
     extra_env: &BTreeMap<String, String>,
     ctx: &CallContext,
 ) -> Result<Captured, String> {
-    run_cmd_inner(cmd, timeout, label, stdin, extra_env, true, ctx)
+    run_cmd_inner(cmd, timeout, label, stdin, extra_env, RunKind::Tool, ctx)
 }
 
 fn clip_line(line: &str, max: usize) -> String {
@@ -220,14 +222,57 @@ fn clean_text(text: &str) -> String {
     strip_ansi(text).replace("\r\n", "\n")
 }
 
-fn truncate_tail(text: &str, max_chars: usize) -> (String, bool) {
-    let count = text.chars().count();
-    if count <= max_chars {
-        return (text.to_string(), false);
+/// Bytes `c` takes inside a JSON string: what the client really pays for control characters.
+fn json_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if c < '\u{20}' => 6,
+        c => c.len_utf8(),
     }
-    let skip = count - max_chars;
-    let tail: String = text.chars().skip(skip).collect();
-    (format!("...[truncated {skip} chars]...\n{tail}"), true)
+}
+
+/// Keep the beginning (the first error is often there) and the end of `text`, at most `max` bytes
+/// once encoded as JSON. `lost` is what the capture already dropped from the middle.
+fn clip_middle(text: &str, max: usize, lost: u64) -> (String, bool) {
+    if text.chars().map(json_len).sum::<usize>() <= max {
+        return (text.to_string(), lost > 0);
+    }
+    let head_budget = max / 3;
+    let mut used = 0;
+    let mut head_end = 0;
+    for (at, c) in text.char_indices() {
+        used += json_len(c);
+        if used > head_budget {
+            break;
+        }
+        head_end = at + c.len_utf8();
+    }
+    used = 0;
+    let mut tail_start = text.len();
+    for (at, c) in text.char_indices().rev() {
+        used += json_len(c);
+        if used > max - head_budget {
+            break;
+        }
+        tail_start = at;
+    }
+    // Prefer whole lines when that costs little.
+    if let Some(nl) = text[..head_end].rfind('\n').filter(|&nl| nl >= head_end / 2) {
+        head_end = nl + 1;
+    }
+    let tail = &text[tail_start..];
+    if !text[..tail_start].ends_with('\n') {
+        if let Some(nl) = tail.find('\n').filter(|&nl| nl < tail.len() / 2) {
+            tail_start += nl + 1;
+        }
+    }
+    let head = &text[..head_end];
+    let sep = if head.ends_with('\n') { "" } else { "\n" };
+    let omitted = (tail_start - head_end) as u64 + lost;
+    (
+        format!("{head}{sep}...[truncated {omitted} bytes]...\n{}", &text[tail_start..]),
+        true,
+    )
 }
 
 fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunReport {
@@ -240,7 +285,21 @@ fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunReport {
         .issue_override
         .clone()
         .or_else(|| sanitizer_summary(&p.stderr))
-        .or_else(|| sanitizer_summary(&p.stdout));
+        // Test runners replay the output of the tests on stdout. A program's own stdout is data.
+        .or_else(|| (!p.keep_program_output).then(|| sanitizer_summary(&p.stdout)).flatten());
+
+    if !p.cap.leftover.is_empty() {
+        p.warnings.push(format!(
+            "killed background process(es) still running when the command ended: {}",
+            p.cap.leftover.join(", ")
+        ));
+    }
+    if p.cap.survivors > 0 {
+        p.warnings.push(format!(
+            "{} process(es) could not be killed and may still run",
+            p.cap.survivors
+        ));
+    }
 
     let ok = p
         .ok_override
@@ -302,18 +361,18 @@ fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunReport {
     }
 
     let (stdout, stderr, truncated, output_omitted) = if ctx.verbose {
-        let (so, t1) = truncate_tail(&p.stdout, MAX_STDOUT_CHARS);
-        let (se, t2) = truncate_tail(&p.stderr, MAX_STDERR_CHARS);
-        (so, se, t1 || t2, false)
+        let (so, t1) = clip_middle(&p.stdout, MAX_STDOUT_BYTES, p.cap.stdout_omitted);
+        let (se, t2) = clip_middle(&p.stderr, MAX_STDERR_BYTES, p.cap.stderr_omitted);
+        (so, se, t1 || t2 || p.cap.binary, false)
     } else if p.keep_program_output {
         let cap = if p.strace.is_some() {
             COMPACT_STRACE_PROGRAM_OUTPUT
         } else {
             COMPACT_PROGRAM_OUTPUT
         };
-        let (so, t1) = truncate_tail(&p.stdout, cap);
-        let (se, t2) = truncate_tail(&p.stderr, cap);
-        (so, se, t1 || t2, report_compacted)
+        let (so, t1) = clip_middle(&p.stdout, cap, p.cap.stdout_omitted);
+        let (se, t2) = clip_middle(&p.stderr, cap, p.cap.stderr_omitted);
+        (so, se, t1 || t2 || p.cap.binary, report_compacted)
     } else {
         // On failure, only suppress raw stdout/stderr if structured error diagnostics
         // or test failures actually explain why the command failed.
@@ -322,9 +381,9 @@ fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunReport {
             let omitted = !p.stdout.trim().is_empty() || !p.stderr.trim().is_empty();
             (String::new(), String::new(), false, omitted)
         } else {
-            let (so, t1) = truncate_tail(&p.stdout, 4_000);
-            let (se, t2) = truncate_tail(&p.stderr, 4_000);
-            (so, se, t1 || t2, report_compacted)
+            let (so, t1) = clip_middle(&p.stdout, 4_000, p.cap.stdout_omitted);
+            let (se, t2) = clip_middle(&p.stderr, 4_000, p.cap.stderr_omitted);
+            (so, se, t1 || t2 || p.cap.binary, report_compacted)
         }
     };
 
@@ -453,3 +512,51 @@ fn full_command(program: &Path, args: &[String]) -> Vec<String> {
 // ---------------------------------------------------------------------------
 // rust_cargo
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod unit {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn long_output_keeps_both_ends_within_a_json_budget() {
+        assert_eq!(clip_middle("short\n", 100, 0), ("short\n".into(), false));
+
+        let text = format!("REAL ERROR: line 3\n{}THE END\n", "debug 1\n".repeat(5000));
+        let (clipped, cut) = clip_middle(&text, 8_000, 0);
+        assert!(cut);
+        assert!(clipped.starts_with("REAL ERROR: line 3\n") && clipped.ends_with("THE END\n"));
+        assert!(clipped.contains("debug 1\n...[truncated "), "whole lines are kept");
+        let omitted: usize = clipped
+            .split_once("[truncated ")
+            .and_then(|(_, r)| r.split_once(' ')?.0.parse().ok())
+            .unwrap();
+        let marker = format!("...[truncated {omitted} bytes]...\n").len();
+        assert_eq!(clipped.len() - marker + omitted, text.len());
+
+        // Escapes count for what they cost, and characters are never split.
+        for text in ["\u{1}".repeat(9_000), "é\"".repeat(9_000), "x".repeat(20_000)] {
+            let (clipped, _) = clip_middle(&text, 8_000, 0);
+            let encoded = serde_json::to_string(&clipped).unwrap().len();
+            assert!((7_000..8_060).contains(&encoded), "{encoded}");
+        }
+        // What the capture lost is part of the count.
+        assert!(clip_middle(&"x".repeat(200), 100, 1_000)
+            .0
+            .contains("[truncated 1100 bytes]"));
+    }
+
+    #[test]
+    fn progress_is_sent_for_a_silent_command() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&seen);
+        let ctx = CallContext {
+            progress: Some(Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_string()))),
+            ..CallContext::default()
+        };
+        let mut cmd = Command::new("sleep");
+        cmd.arg("2.3");
+        run_cmd(&mut cmd, Duration::from_secs(20), "sleep", None, &BTreeMap::new(), &ctx).unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["sleep (2s)"]);
+    }
+}

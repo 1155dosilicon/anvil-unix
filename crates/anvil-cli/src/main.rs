@@ -3,24 +3,35 @@
 use std::io::{self, BufReader};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anvil_agents::{
     detect_all, embedded, embedded_skill, generic_snippet, parse_agent_list, remove_agent, setup_agent, Action,
     AgentContext, AgentReport, ConfigFormat, RemoveOptions, Selection, SetupOptions,
 };
 use anvil_core::doctor::{run_system_doctor, SmokeStatus};
+use anvil_core::process::cancel_active_calls;
 use anvil_core::{AnvilLayout, EnvMode};
 use anvil_mcp::{serve_stdio, ToolRegistry};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
-/// Write end of the POSIX self-pipe used by the SIGTERM/SIGINT handler.
+/// Write end of the POSIX self-pipe used by the termination signal handler.
 static SIGNAL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
+static SIGNAL_SEEN: AtomicBool = AtomicBool::new(false);
+/// How long running calls may take to clean up after a termination signal. MCP clients send
+/// SIGKILL a few seconds after SIGTERM.
+const SIGNAL_CLEANUP: Duration = Duration::from_secs(2);
 
 extern "C" fn handle_termination_signal(sig: libc::c_int) {
+    if SIGNAL_SEEN.swap(true, Ordering::Relaxed) {
+        // Asked twice: leave now. Supervisors still kill what the running calls started.
+        // SAFETY: `_exit(2)` is async-signal-safe.
+        unsafe { libc::_exit(128 + sig) };
+    }
     let fd = SIGNAL_PIPE_WR.load(Ordering::Relaxed);
     if fd >= 0 {
         let byte = (sig & 0xff) as u8;
@@ -31,8 +42,9 @@ extern "C" fn handle_termination_signal(sig: libc::c_int) {
     }
 }
 
-/// Install a POSIX self-pipe watcher for `SIGTERM`/`SIGINT` that shuts down active
-/// LSP child process groups cleanly before exiting.
+/// Install a POSIX self-pipe watcher for `SIGTERM`/`SIGINT`/`SIGHUP` that cancels the running
+/// calls (killing what they started and removing their temporary files) and shuts down the
+/// language servers before exiting.
 fn install_mcp_signal_guard(registry: Arc<ToolRegistry>) {
     let mut fds = [-1i32; 2];
     // SAFETY: `fds` is a valid 2-element array.
@@ -56,8 +68,17 @@ fn install_mcp_signal_guard(registry: Arc<ToolRegistry>) {
         sa.sa_sigaction = handle_termination_signal as *const () as usize;
         libc::sigemptyset(&mut sa.sa_mask);
         sa.sa_flags = libc::SA_RESTART;
-        let _ = libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
-        let _ = libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            // Started with `nohup`: stay deaf to it.
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if sig == libc::SIGHUP
+                && libc::sigaction(sig, std::ptr::null(), &mut old) == 0
+                && old.sa_sigaction == libc::SIG_IGN
+            {
+                continue;
+            }
+            let _ = libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
     }
 
     let read_fd = fds[0];
@@ -69,6 +90,7 @@ fn install_mcp_signal_guard(registry: Arc<ToolRegistry>) {
                 // SAFETY: `read_fd` is owned exclusively by this thread.
                 let n = unsafe { libc::read(read_fd, (&mut sig_byte as *mut u8).cast::<libc::c_void>(), 1) };
                 if n > 0 {
+                    cancel_active_calls(SIGNAL_CLEANUP);
                     registry.shutdown();
                     std::process::exit(128 + i32::from(sig_byte));
                 }
@@ -244,6 +266,10 @@ fn run(cli: Cli) -> Result<bool> {
             let mut writer = io::stdout();
             let res = serve_stdio(&mut reader, &mut writer, &registry);
             registry.shutdown();
+            if SIGNAL_SEEN.load(Ordering::Relaxed) {
+                // The signal also ended the calls; its thread is about to exit with the right status.
+                std::thread::sleep(SIGNAL_CLEANUP);
+            }
             res.context("MCP stdio transport error")?;
             Ok(true)
         }

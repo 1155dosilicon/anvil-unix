@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anvil_agents::{detect_all, skills as agent_skills, AgentContext};
-use anvil_core::doctor::run_system_doctor;
+use anvil_core::doctor::run_system_doctor_cancellable;
 use anvil_core::{AnvilLayout, EnvMode};
 use anvil_lsp::{
     attach_location_snippets, clean_posix_path, resolve_symbol_column, untrusted_mode, CallDirection,
@@ -264,7 +264,7 @@ impl ToolRegistry {
 
     fn call_doctor(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
         let smoke_test = bool_arg(args, "smoke_test").unwrap_or(false);
-        let sys = run_system_doctor(smoke_test);
+        let sys = run_system_doctor_cancellable(smoke_test, &ctx.cancel);
         let agents_list = AgentContext::new(&self.env_mode, self.layout.clone(), self.exe_path.clone())
             .map(|actx| detect_all(&actx))
             .unwrap_or_default();

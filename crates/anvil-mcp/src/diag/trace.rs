@@ -41,8 +41,11 @@ pub(super) fn parse_valgrind_frame_loc(frame_line: &str) -> Option<(String, u32)
     Some((file.trim().to_string(), line_no))
 }
 
+/// Picks the location of a finding among the `(file, line)` of its frames.
+pub type Locate<'a> = &'a dyn Fn(&[(String, u32)]) -> Option<(String, u32)>;
+
 /// Parse Valgrind Memcheck log output into structured diagnostics, error count and leak summary.
-pub fn parse_valgrind(log: &str) -> ValgrindOutcome {
+pub fn parse_valgrind(log: &str, locate: Locate<'_>) -> ValgrindOutcome {
     let mut out = ValgrindOutcome::default();
     let stripped: Vec<&str> = log
         .lines()
@@ -64,6 +67,8 @@ pub fn parse_valgrind(log: &str) -> ValgrindOutcome {
             || t.starts_with("For lists of detected")
             || t.starts_with("Rerun with ")
             || t.starts_with("More than ")
+            // Valgrind about itself (`Warning: client switching stacks?`), not an error found.
+            || t.starts_with("Warning: ")
             || t.starts_with("All heap blocks were freed")
         {
             continue;
@@ -95,20 +100,20 @@ pub fn parse_valgrind(log: &str) -> ValgrindOutcome {
         if !line.starts_with(' ') {
             let mut diag = CompilerDiagnostic::new("error", t);
             diag.code = Some("valgrind".into());
+            let mut frames = Vec::new();
             while i < stripped.len() {
                 let next = stripped[i];
                 let nt = next.trim();
                 if nt.is_empty() || !next.starts_with(' ') {
                     break;
                 }
-                if diag.file.is_none() {
-                    if let Some((f, l)) = parse_valgrind_frame_loc(nt) {
-                        diag.file = Some(f);
-                        diag.line = Some(l);
-                    }
-                }
+                frames.extend(parse_valgrind_frame_loc(nt));
                 diag.push_note(nt.to_string());
                 i += 1;
+            }
+            if let Some((f, l)) = locate(&frames) {
+                diag.file = Some(f);
+                diag.line = Some(l);
             }
             if !diag.notes.is_empty() || t.starts_with("Process terminating") {
                 push_diagnostic(&mut out.diagnostics, diag);
@@ -116,6 +121,34 @@ pub fn parse_valgrind(log: &str) -> ValgrindOutcome {
         }
     }
     out
+}
+
+/// Join the reports of a program and its forked children. The counts are not added: a child
+/// starts from its parent's count, so the summary is the one of the worst process.
+pub fn merge_valgrind(parts: Vec<ValgrindOutcome>) -> ValgrindOutcome {
+    let processes = parts.len();
+    let mut parts = parts.into_iter();
+    let mut all = parts.next().unwrap_or_default();
+    for part in parts {
+        if part.error_count > all.error_count || all.summary.is_none() {
+            all.error_count = part.error_count;
+            all.summary = part.summary;
+        }
+        for line in part.leak_summary {
+            if !all.leak_summary.contains(&line) {
+                all.leak_summary.push(line);
+            }
+        }
+        for d in part.diagnostics {
+            push_diagnostic(&mut all.diagnostics, d);
+        }
+    }
+    if processes > 1 {
+        if let Some(s) = &mut all.summary {
+            s.push_str(&format!(" in the worst of {processes} processes"));
+        }
+    }
+    all
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -217,4 +250,28 @@ pub fn parse_strace(log: &str) -> StraceReport {
         }
     }
     rep
+}
+
+#[cfg(test)]
+mod unit {
+    use super::*;
+
+    #[test]
+    fn reports_of_forked_processes_are_merged() {
+        let first = |frames: &[(String, u32)]| frames.first().cloned();
+        let parent = parse_valgrind("==1== ERROR SUMMARY: 0 errors from 0 contexts\n", &first);
+        let child = parse_valgrind(
+            "==2== Warning: client switching stacks?  SP change: 0x1 --> 0x2\n==2==          to suppress, use: x\n\
+             ==2== Invalid write of size 4\n==2==    at 0x4: main (/w/v.c:14)\n==2== \n\
+             ==2== ERROR SUMMARY: 1 errors from 1 contexts\n",
+            &first,
+        );
+        assert_eq!(child.diagnostics.len(), 1, "{child:?}");
+        let all = merge_valgrind(vec![parent, child]);
+        assert_eq!((all.error_count, all.diagnostics.len()), (1, 1));
+        assert_eq!(
+            all.summary.as_deref(),
+            Some("1 errors from 1 contexts in the worst of 2 processes")
+        );
+    }
 }

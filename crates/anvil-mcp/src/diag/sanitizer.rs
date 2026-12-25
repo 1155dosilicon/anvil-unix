@@ -20,7 +20,7 @@ pub fn sanitizer_summary(stderr: &str) -> Option<String> {
     }
     // UBSan reports and keeps going (exit code 0): its `file:line:col: runtime error: ...`
     // lines say more than `SUMMARY: ... undefined-behavior file:line`.
-    let mut hits = stderr.lines().filter(|l| l.contains(": runtime error: "));
+    let mut hits = stderr.lines().filter(|l| is_ubsan_line(l));
     if let Some(first) = hits.next() {
         let more = hits.count();
         let extra = if more > 0 {
@@ -34,6 +34,15 @@ pub fn sanitizer_summary(stderr: &str) -> Option<String> {
         ));
     }
     summaries.last().map(|(_, rest)| clip(&native_path(rest), 300))
+}
+
+/// `file:line:col: runtime error: ...`, as UBSan writes it. Interpreters use the same words with
+/// only a line (`script.lua:3: runtime error: ...`) or no location.
+fn is_ubsan_line(line: &str) -> bool {
+    line.trim()
+        .split_once(": runtime error: ")
+        .and_then(|(at, _)| split_location(at))
+        .is_some_and(|(_, _, col)| col.is_some())
 }
 
 /// Drop the bulky, low-value parts of ASan/LSan/TSan/MSan reports: the shadow-memory dump and its
@@ -139,4 +148,21 @@ pub fn strip_ansi(text: &str) -> String {
         out.push(c);
     }
     out
+}
+
+#[cfg(test)]
+mod unit {
+    use super::*;
+
+    #[test]
+    fn only_the_ubsan_format_counts_as_undefined_behavior() {
+        for text in [
+            "script.lua:3: runtime error: division by zero",
+            "app: runtime error: out of cheese",
+            "main.c: runtime error: x",
+        ] {
+            assert_eq!(sanitizer_summary(text), None, "{text}");
+        }
+        assert!(sanitizer_summary("/w/ub.c:6:5: runtime error: division by zero").is_some());
+    }
 }

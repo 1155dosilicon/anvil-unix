@@ -348,8 +348,10 @@ fn parses_lldb_and_gdb_linux_transcripts() {
         "[Thread debugging using libthread_db enabled]\n",
         "Program received signal SIGSEGV, Segmentation fault.\n",
         "0x000055555555513c in deref (p=0x0) at /tmp/crash.c:1\n",
+        "---ANVIL-BT---\n",
         "#0  0x000055555555513c in deref (p=0x0) at /tmp/crash.c:1\n",
         "#1  0x0000555555555158 in main () at /tmp/crash.c:2\n",
+        "---ANVIL-END-BT---\n",
         "---ANVIL-VARS---\n",
         "p = 0x0\n",
         "No locals.\n",
@@ -436,7 +438,7 @@ fn parses_valgrind_strace_meson_nasm_and_unresolved_breakpoints() {
         "==4243==    indirectly lost: 0 bytes in 0 blocks\n",
         "==4243== ERROR SUMMARY: 2 errors from 2 contexts (suppressed: 0 from 0)\n",
     );
-    let parsed_vg = parse_valgrind(vg);
+    let parsed_vg = parse_valgrind(vg, &|frames| frames.first().cloned());
     assert_eq!(parsed_vg.error_count, 2);
     assert_eq!(parsed_vg.diagnostics.len(), 2, "{parsed_vg:?}");
     assert_eq!(parsed_vg.diagnostics[0].file.as_deref(), Some("/work/t.c"));
