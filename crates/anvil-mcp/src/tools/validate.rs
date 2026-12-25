@@ -8,6 +8,11 @@ use serde_json::Map;
 use super::schema::input_schema;
 use super::*;
 
+/// Errors listed in one answer; the others are only counted.
+const MAX_ERRORS: usize = 10;
+/// Characters of an unknown parameter name quoted back.
+const MAX_NAME_CHARS: usize = 60;
+
 /// Check `args` for tool `name` and return them with aliases resolved to the advertised
 /// names. Unknown tools pass through (the dispatcher reports them).
 pub(super) fn normalize_args(name: &str, args: &Value) -> Result<Value, String> {
@@ -24,7 +29,18 @@ pub(super) fn normalize_args(name: &str, args: &Value) -> Result<Value, String> 
 
     let mut out = Map::new();
     let mut errors = Vec::new();
-    for (key, value) in given.iter().filter(|(_, v)| !v.is_null()) {
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    // Some models fill in every optional parameter, with "" for the ones they do not need.
+    let blank_choice = |key: &str, value: &Value| {
+        value.as_str().is_some_and(|s| s.trim().is_empty())
+            && find_prop(key, props).is_some_and(|(name, p)| p["enum"].is_array() && !required.contains(&name))
+    };
+    for (key, value) in given.iter().filter(|(k, v)| !v.is_null() && !blank_choice(k, v)) {
         let (canonical, value) = match resolve(name, key, value, props) {
             Ok(v) => v,
             Err(e) => {
@@ -41,12 +57,16 @@ pub(super) fn normalize_args(name: &str, args: &Value) -> Result<Value, String> 
             }
         }
     }
-    for required in schema["required"].as_array().into_iter().flatten() {
-        let required = required.as_str().unwrap_or_default();
+    for required in required {
         let mistyped = errors.iter().any(|e| e.contains(&format!("`{required}`")));
         if !out.contains_key(required) && !mistyped {
             errors.push(format!("missing required parameter `{required}`"));
         }
+    }
+    if errors.len() > MAX_ERRORS {
+        let more = errors.len() - MAX_ERRORS;
+        errors.truncate(MAX_ERRORS);
+        errors.push(format!("and {more} more errors"));
     }
     if errors.is_empty() {
         Ok(Value::Object(out))
@@ -55,18 +75,19 @@ pub(super) fn normalize_args(name: &str, args: &Value) -> Result<Value, String> 
     }
 }
 
+/// The advertised name and schema of parameter `key`, which may be an alias.
+fn find_prop<'a>(key: &str, props: &'a Map<String, Value>) -> Option<(&'a str, &'a Value)> {
+    let is_alias = |p: &Value| p["x-alias"].as_array().is_some_and(|a| a.iter().any(|v| v == key));
+    props
+        .get_key_value(key)
+        .or_else(|| props.iter().find(|(_, p)| is_alias(p)))
+        .map(|(name, prop)| (name.as_str(), prop))
+}
+
 /// Map one argument to its advertised name and checked value.
 fn resolve(tool: &str, key: &str, value: &Value, props: &Map<String, Value>) -> Result<(String, Value), String> {
-    if let Some(prop) = props.get(key) {
-        return Ok((key.to_string(), check(key, value, prop)?));
-    }
-    let aliased = props.iter().find(|(_, p)| {
-        p.get("x-alias")
-            .and_then(Value::as_array)
-            .is_some_and(|a| a.iter().any(|v| v == key))
-    });
-    if let Some((canonical, prop)) = aliased {
-        return Ok((canonical.clone(), check(key, value, prop)?));
+    if let Some((canonical, prop)) = find_prop(key, props) {
+        return Ok((canonical.to_string(), check(key, value, prop)?));
     }
     let boolean = || value.as_bool().ok_or_else(|| mistyped(key, "true or false", value));
     match key {
@@ -211,6 +232,11 @@ const FLAG_LIKE: &[&str] = &[
 ];
 
 fn unknown(key: &str, props: &Map<String, Value>) -> String {
+    let clipped = key
+        .char_indices()
+        .nth(MAX_NAME_CHARS)
+        .map(|(end, _)| format!("{}…", &key[..end]));
+    let key = clipped.as_deref().unwrap_or(key);
     let advertised = || {
         props
             .iter()
@@ -347,6 +373,53 @@ mod validate_tests {
             let e = err(tool, args);
             assert!(e.contains(hint), "{tool}: {e}");
         }
+    }
+
+    #[test]
+    fn a_blank_optional_choice_is_the_same_as_none() {
+        let ok = |tool: &str, args: Value| normalize_args(tool, &args).unwrap();
+        for (tool, args, key) in [
+            ("run_program", json!({ "program": "a" }), "runner"),
+            ("debug_run", json!({ "program": "a" }), "debugger"),
+            ("cc_build", json!({ "files": ["a.c"] }), "compiler"),
+            ("cc_build", json!({ "files": ["a.c"] }), "build_system"),
+            (
+                "cc_lint_format",
+                json!({ "tool": "clang-tidy", "files": ["a.c"] }),
+                "mode",
+            ),
+            ("lsp_symbols", json!({ "query": "a" }), "language"),
+            ("lsp_call_hierarchy", json!({ "file": "a", "line": 1 }), "direction"),
+        ] {
+            for blank in ["", " "] {
+                let mut with = args.clone();
+                with[key] = json!(blank);
+                assert_eq!(ok(tool, with), args, "{tool} {key}");
+            }
+        }
+        // A required choice, or an unknown name, is still an error.
+        assert!(err("rust_cargo", json!({ "action": "" })).contains("one of"));
+        assert!(err("run_program", json!({ "program": "a", "runer": "" })).contains("`runner`"));
+    }
+
+    #[test]
+    fn the_macro_expansion_example_of_the_rust_guide_gives_a_position() {
+        let guide = include_str!("../../../../skills/rust-systems.md");
+        let (before, _) = guide.split_once("expand_macro: true").unwrap();
+        let (_, call) = before.rsplit_once("lsp_hover(").unwrap();
+        assert!(call.contains("line") && call.contains("symbol:"), "{call}");
+    }
+
+    #[test]
+    fn absurd_input_gets_a_short_error() {
+        let long = "é".repeat(100_000);
+        let e = err("run_program", json!({ "program": "ls", &long: 1 }));
+        assert!(e.contains("unknown parameter `éé") && e.len() < 1_000, "{}", e.len());
+
+        let mut many: Map<String, Value> = (0..20_000).map(|i| (format!("zzz{i}"), json!(1))).collect();
+        many.insert("program".into(), json!("ls"));
+        let e = err("run_program", Value::Object(many));
+        assert!(e.contains("and 19990 more errors") && e.len() < 5_000, "{e}");
     }
 
     #[test]
