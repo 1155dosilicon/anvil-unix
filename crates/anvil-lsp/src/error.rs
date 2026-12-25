@@ -8,7 +8,7 @@ pub type Result<T, E = LspError> = std::result::Result<T, E>;
 
 #[derive(Debug, Error)]
 pub enum LspError {
-    #[error("unsupported file type for LSP: {}", path.display())]
+    #[error("no language server for {} (lsp_* tools take .rs, .c/.cc/.cpp/.cxx/.m/.mm sources and .h/.hh/.hpp/.hxx headers)", path.display())]
     UnsupportedFile { path: PathBuf },
 
     #[error("LSP server '{server}' not found in Anvil toolchains or PATH")]
