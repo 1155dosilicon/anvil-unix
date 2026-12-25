@@ -163,7 +163,7 @@ fn classify_dry_run(stdout: &str, target: &str, clean: bool) -> MakeTarget {
                     continue;
                 }
                 command.push_str(line);
-                let command = std::mem::take(&mut command);
+                let command = inline_scripts(&std::mem::take(&mut command));
                 let makes = make_calls(&command);
                 if makes > 0 {
                     let prints = step_programs(&command).iter().any(|p| p == "echo" || p == "printf");
@@ -322,6 +322,65 @@ fn make_calls(command: &str) -> usize {
     split_steps(command).iter().filter(|s| calls(s)).count()
 }
 
+/// `command` with the script of each `sh -c "..."` as part of the command itself.
+fn inline_scripts(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut rest = command;
+    while let Some(word) = rest.split_whitespace().next() {
+        let at = rest.find(word).unwrap_or(0);
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let shell = word.trim_start_matches(['(', '@', '-', '"', '\'']);
+        let shell = shell.rsplit('/').next().unwrap_or(shell);
+        let script = matches!(shell, "sh" | "bash" | "dash" | "ksh" | "zsh")
+            .then(|| shell_script(&rest[word.len()..]))
+            .flatten();
+        if let Some((script, after)) = script {
+            // What follows are arguments of the script.
+            out.push_str(&format!("( {} ); true ", inline_scripts(&script)));
+            rest = after;
+        } else {
+            out.push_str(word);
+            rest = &rest[word.len()..];
+        }
+    }
+    out
+}
+
+/// The script in the arguments of a shell, and what follows it: ` -ec "script" name`.
+fn shell_script(args: &str) -> Option<(String, &str)> {
+    let mut rest = args;
+    loop {
+        rest = rest.trim_start();
+        let word = rest.split_whitespace().next()?;
+        rest = rest[word.len()..].trim_start();
+        let letters = word.strip_prefix('-').filter(|l| !l.is_empty())?;
+        if !letters.starts_with('-') && letters.contains('c') {
+            break;
+        }
+        // `-o pipefail`
+        if !letters.starts_with('-') && letters.ends_with('o') {
+            rest = &rest[rest.split_whitespace().next()?.len()..];
+        }
+    }
+    let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        let word = rest.split_whitespace().next()?;
+        return Some((word.to_string(), &rest[word.len()..]));
+    };
+    let mut script = String::new();
+    let mut chars = rest.char_indices().skip(1);
+    while let Some((at, c)) = chars.next() {
+        if c == quote {
+            return Some((script, &rest[at + 1..]));
+        }
+        script.push(match c {
+            '\\' if quote == '"' => chars.next()?.1,
+            c => c,
+        });
+    }
+    None
+}
+
 /// Whether a command that calls Make also runs a program that may be a test.
 fn does_more_than_make(command: &str) -> bool {
     const NO_TEST: [&str; 18] = [
@@ -334,13 +393,18 @@ fn does_more_than_make(command: &str) -> bool {
     let runs_other = |step: &str| {
         let before = |w: &&str| {
             matches!(*w, "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "!" | "{")
-                || matches!(*w, "env" | "exec" | "command" | "time" | "nice" | "nohup")
+                || matches!(*w, "env" | "exec" | "command" | "time" | "nice" | "nohup" | "timeout" | "eval" | "stdbuf")
                 || is_assignment(w)
                 || w.starts_with(['-', '>', '<'])
-                // `nice -n 5`, `2>&1`.
-                || w.chars().all(|c| c.is_ascii_digit())
+                // `nice -n 5`, `2>&1`, `timeout 5m`.
+                || w.is_empty()
+                || w.starts_with(|c: char| c.is_ascii_digit())
+                    && w.trim_end_matches(['s', 'm', 'h', 'd']).chars().all(|c| c.is_ascii_digit() || c == '.')
         };
-        let program = step.split_whitespace().find(|w| !before(w));
+        let program = step
+            .split_whitespace()
+            .map(|w| w.trim_matches(['"', '\'']))
+            .find(|w| !before(w));
         program.is_some_and(|p| !is_make(p) && !NO_TEST.contains(&p))
     };
     mask_quoted(command).split([';', '|', '&', '(', ')']).any(runs_other)
@@ -1194,6 +1258,12 @@ mod runner_tests {
             ("make -C a test > log 2>&1\n".into(), MakeTarget::Unknown),
             ("make -C a test > log 2>&1; ./run_tests\n".into(), MakeTarget::Runs),
             ("./run_tests --with make\n".into(), MakeTarget::Runs),
+            ("sh -c \"make -C a test\"\n".into(), MakeTarget::Unknown),
+            ("/bin/bash -eo pipefail -c 'cd a && make \"T=x y\"' name; true\n".into(), MakeTarget::Unknown),
+            ("sh -c \"make -C a test; ./run_tests\"\n".into(), MakeTarget::Runs),
+            ("sh -c 'make -C a test' && sh ./run_tests\n".into(), MakeTarget::Runs),
+            ("sh -c ./run_tests\n".into(), MakeTarget::Runs),
+            ("sh -c 'unclosed\n".into(), MakeTarget::Runs),
         ] {
             assert_eq!(classify_dry_run(&text, "check", true), expected, "{text}");
         }
@@ -1267,6 +1337,8 @@ mod runner_tests {
             (false, "$(MAKE) -C $@ test | cat"),
             (false, "$(MAKE) -C $@ test > $@.log 2>&1"),
             (false, "if [ -d $@ ]; then $(MAKE) -C $@ test; fi"),
+            (false, "sh -c \"$(MAKE) -C $@ test\""),
+            (false, "timeout 60 /bin/sh -ec 'cd $@ && $(MAKE) test'"),
         ] {
             for (head, extra) in [("", ""), ("", "-sj3"), ("MAKEFLAGS += -s\n", "")] {
                 req.build.extra_args = Some(extra.to_string()).filter(|e| !e.is_empty()).into_iter().collect();
