@@ -117,6 +117,12 @@ impl SharedState {
     }
 }
 
+/// `ANVIL_UNTRUSTED=1`: keep rust-analyzer from running the project's build scripts,
+/// proc-macros and `cargo check`. It is not a sandbox.
+pub fn untrusted_mode() -> bool {
+    std::env::var_os("ANVIL_UNTRUSTED").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 /// Live connection to one language server (`rust-analyzer` or `clangd`).
 pub struct LspClient {
     kind: LanguageKind,
@@ -285,6 +291,12 @@ impl LspClient {
                     }
                 }
             });
+            if untrusted_mode() {
+                let options = &mut init_params["initializationOptions"];
+                options["cargo"] = json!({ "buildScripts": { "enable": false } });
+                options["procMacro"] = json!({ "enable": false });
+                options["checkOnSave"] = json!(false);
+            }
         } else if kind == LanguageKind::Cpp {
             // Applied by clangd only when no compile_commands.json / compile_flags.txt covers a file,
             // matching cc_build's default warning flags.
@@ -298,8 +310,9 @@ impl LspClient {
             .pointer("/serverInfo/name")
             .and_then(Value::as_str)
             .unwrap_or("");
-        client.uses_flycheck = kind == LanguageKind::Rust && server_name.eq_ignore_ascii_case("rust-analyzer");
-        client.expects_status.store(client.uses_flycheck, Ordering::Relaxed);
+        let is_rust_analyzer = kind == LanguageKind::Rust && server_name.eq_ignore_ascii_case("rust-analyzer");
+        client.uses_flycheck = is_rust_analyzer && !untrusted_mode();
+        client.expects_status.store(is_rust_analyzer, Ordering::Relaxed);
 
         client.notify("initialized", json!({}))?;
         Ok(client)

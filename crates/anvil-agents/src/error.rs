@@ -19,6 +19,10 @@ pub enum AgentError {
     #[error("unexpected structure in '{}': {message} (the file was left untouched)", path.display())]
     UnexpectedStructure { path: PathBuf, message: String },
 
+    /// The `anvil` key is taken by some other MCP server.
+    #[error("'{}' already has an `anvil` MCP server that is not anvil-unix ({command}); it was left untouched (pass --force to replace it)", path.display())]
+    ForeignEntry { path: PathBuf, command: String },
+
     #[error("unknown agent '{0}' (known agents: siliconflower, claude, codex, antigravity)")]
     UnknownAgent(String),
 

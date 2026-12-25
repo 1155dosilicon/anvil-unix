@@ -11,7 +11,7 @@ pub mod protocol;
 pub mod types;
 pub mod uri;
 
-pub use client::{DiagnosticsResult, LspClient, ServerCommand};
+pub use client::{untrusted_mode, DiagnosticsResult, LspClient, ServerCommand};
 pub use edit::{EditItem, FileChange};
 pub use error::{LspError, Result};
 pub use pool::{CodeActionItem, CodeActionOutcome, LspPool, RenameOutcome};

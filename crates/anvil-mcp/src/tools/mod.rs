@@ -9,8 +9,8 @@ use anvil_agents::{detect_all, skills as agent_skills, AgentContext};
 use anvil_core::doctor::run_system_doctor;
 use anvil_core::{AnvilLayout, EnvMode};
 use anvil_lsp::{
-    attach_location_snippets, clean_posix_path, resolve_symbol_column, CallDirection, CallHierarchyEntry, LanguageKind,
-    LocationItem, LspPool, SymbolItem,
+    attach_location_snippets, clean_posix_path, resolve_symbol_column, untrusted_mode, CallDirection,
+    CallHierarchyEntry, LanguageKind, LocationItem, LspPool, SymbolItem,
 };
 use serde_json::{json, Value};
 
@@ -195,6 +195,13 @@ impl ToolRegistry {
             && self.call_class(name, &args) == CallClass::Read
         {
             outcome = self.dispatch(name, &args, &ctx);
+        }
+        let rust_file = || str_arg(&args, "file").is_some_and(|f| f.ends_with(".rs"));
+        if name == "lsp_diagnostics" && !outcome.is_error && rust_file() && untrusted_mode() {
+            outcome.payload["complete"] = json!(false);
+            outcome.payload["untrusted"] = json!(
+                "ANVIL_UNTRUSTED turns off cargo check, build scripts and proc-macros: some compiler errors are missing, and calling again will not add them"
+            );
         }
         cap_payload(&mut outcome.payload, ctx.verbose);
         outcome

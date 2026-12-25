@@ -13,7 +13,7 @@ use crate::config::{self, ConfigFormat, McpEntry};
 use crate::error::{AgentError, Result};
 use crate::fsutil::{backup, read_optional, remove_dir_if_empty, write_atomic, write_atomic_with_mode};
 use crate::paths::AgentPaths;
-use crate::skills::{embedded, is_managed, Skill, SkillLayout};
+use crate::skills::{embedded, is_managed, is_pristine, Skill, SkillLayout};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -370,7 +370,7 @@ pub enum Action {
     Absent,
     /// Target not applicable (e.g. Claude Desktop not installed).
     Skipped,
-    /// An `anvil` entry belonging to another installation was left alone.
+    /// An `anvil` entry of another program (or installation) was left alone.
     Kept,
     Failed,
 }
@@ -385,6 +385,13 @@ pub struct McpFileReport {
     pub error: Option<String>,
 }
 
+impl McpFileReport {
+    /// This file now registers anvil-unix.
+    pub fn is_configured(&self) -> bool {
+        matches!(self.action, Action::Created | Action::Updated | Action::Unchanged)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SkillDirReport {
     pub dir: PathBuf,
@@ -395,6 +402,9 @@ pub struct SkillDirReport {
     pub removed: Vec<String>,
     /// Same-name skills authored by the user (no anvil marker): never touched.
     pub user_owned: Vec<String>,
+    /// Copies of managed skills that had local edits, made before replacing or removing them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub backups: Vec<PathBuf>,
     pub error: Option<String>,
 }
 
@@ -442,9 +452,13 @@ impl AgentReport {
 
     /// At least one MCP config now registers anvil.
     pub fn mcp_configured(&self) -> bool {
-        self.mcp
-            .iter()
-            .any(|m| matches!(m.action, Action::Created | Action::Updated | Action::Unchanged))
+        self.mcp.iter().any(McpFileReport::is_configured)
+    }
+
+    /// Every backup made before changing a file.
+    pub fn backups(&self) -> impl Iterator<Item = &Path> {
+        let configs = self.mcp.iter().filter_map(|m| m.backup.as_deref());
+        configs.chain(self.skills.iter().flat_map(|s| s.backups.iter().map(PathBuf::as_path)))
     }
 
     pub fn skills_written(&self) -> usize {
@@ -462,6 +476,8 @@ pub struct SetupOptions {
     pub force_all_targets: bool,
     pub skip_skills: bool,
     pub skip_mcp: bool,
+    /// Replace an `anvil` MCP entry that belongs to another program.
+    pub force: bool,
 }
 
 /// Configure one agent: register the MCP server and write the skills. Every
@@ -479,7 +495,7 @@ pub fn setup_agent(ctx: &AgentContext, id: AgentId, opts: SetupOptions) -> Agent
                         base.clone()
                     };
                     report.mcp.push(if mcp_applies(target, opts.force_all_targets) {
-                        upsert_mcp(ctx, id, target, &entry)
+                        upsert_mcp(ctx, id, target, &entry, opts.force)
                     } else {
                         mcp_report(target, Action::Skipped)
                     });
@@ -491,7 +507,7 @@ pub fn setup_agent(ctx: &AgentContext, id: AgentId, opts: SetupOptions) -> Agent
     if !opts.skip_skills {
         for target in &spec.skills {
             report.skills.push(if skills_apply(target, opts.force_all_targets) {
-                write_skills(target, embedded())
+                write_skills(ctx, id, target, embedded())
             } else {
                 SkillDirReport {
                     dir: target.dir.clone(),
@@ -523,10 +539,40 @@ fn failed(target: &McpTarget, err: AgentError) -> McpFileReport {
     }
 }
 
-fn upsert_mcp(ctx: &AgentContext, id: AgentId, target: &McpTarget, entry: &McpEntry) -> McpFileReport {
+/// Does this entry start anvil-unix (any copy of it, or the binary being registered)?
+fn is_ours(command: &str, exe: Option<&Path>) -> bool {
+    config::is_anvil_command(command) || exe.is_some_and(|exe| same_path(command, exe))
+}
+
+fn upsert_mcp(ctx: &AgentContext, id: AgentId, target: &McpTarget, entry: &McpEntry, force: bool) -> McpFileReport {
     let run = || -> Result<McpFileReport> {
         let old = read_optional(&target.path)?;
-        let Some(new) = config::upsert(target.format, &target.path, old.as_deref(), entry)? else {
+        let existing = match &old {
+            Some(text) => config::inspect(target.format, &target.path, text)?,
+            None => None,
+        };
+        let mut base = old.clone();
+        if let Some(command) = existing.filter(|c| !is_ours(c, Some(Path::new(&entry.command)))) {
+            if !force {
+                let error = AgentError::ForeignEntry {
+                    path: target.path.clone(),
+                    command: if command.is_empty() {
+                        "no `command`".into()
+                    } else {
+                        format!("command '{command}'")
+                    },
+                };
+                return Ok(McpFileReport {
+                    error: Some(error.to_string()),
+                    ..mcp_report(target, Action::Kept)
+                });
+            }
+            // Start clean: merging would leave the other server's `url`, `args` or `env` behind.
+            if let Some(text) = &old {
+                base = config::remove(target.format, &target.path, text)?;
+            }
+        }
+        let Some(new) = config::upsert(target.format, &target.path, base.as_deref(), entry)? else {
             return Ok(mcp_report(target, Action::Unchanged));
         };
         let backup = match &old {
@@ -556,7 +602,15 @@ fn skill_file(dir: &Path, layout: SkillLayout, name: &str) -> PathBuf {
     }
 }
 
-fn write_skills(target: &SkillTarget, skills: &[Skill]) -> SkillDirReport {
+/// Copy a managed skill that has local edits (or may have) before it is replaced or removed.
+fn backup_edited(ctx: &AgentContext, id: AgentId, name: &str, path: &Path, current: &str) -> Result<Option<PathBuf>> {
+    if is_pristine(current) {
+        return Ok(None);
+    }
+    backup(&ctx.backups_dir, &format!("{id}-{name}"), path).map(Some)
+}
+
+fn write_skills(ctx: &AgentContext, id: AgentId, target: &SkillTarget, skills: &[Skill]) -> SkillDirReport {
     let mut report = SkillDirReport {
         dir: target.dir.clone(),
         layout: Some(target.layout),
@@ -569,7 +623,12 @@ fn write_skills(target: &SkillTarget, skills: &[Skill]) -> SkillDirReport {
             match read_optional(&path)? {
                 Some(current) if current == expected => report.unchanged.push(skill.name.clone()),
                 Some(current) if !is_managed(&current) => report.user_owned.push(skill.name.clone()),
-                _ => {
+                current => {
+                    if let Some(current) = current {
+                        report
+                            .backups
+                            .extend(backup_edited(ctx, id, &skill.name, &path, &current)?);
+                    }
                     write_atomic(&path, expected.as_bytes())?;
                     report.written.push(skill.name.clone());
                 }
@@ -593,6 +652,8 @@ pub struct RemoveOptions {
     /// (used by `anvil uninstall`); skills are then kept for agents whose
     /// entry belongs to another installation.
     pub only_this_install: bool,
+    /// Also remove an `anvil` entry that belongs to another program.
+    pub force: bool,
 }
 
 /// Remove `mcpServers.anvil` / `mcp_servers.anvil` and anvil's own skills.
@@ -603,9 +664,10 @@ pub fn remove_agent(ctx: &AgentContext, id: AgentId, opts: RemoveOptions) -> Age
     for target in &spec.mcp {
         report.mcp.push(remove_mcp(ctx, id, target, opts, exe.as_deref()));
     }
-    let foreign = report.mcp.iter().any(|m| m.action == Action::Kept);
+    // Another installation still needs the skills; another program never did.
+    let shared = opts.only_this_install && report.mcp.iter().any(|m| m.action == Action::Kept);
     for target in &spec.skills {
-        report.skills.push(if foreign {
+        report.skills.push(if shared {
             SkillDirReport {
                 dir: target.dir.clone(),
                 layout: Some(target.layout),
@@ -613,7 +675,7 @@ pub fn remove_agent(ctx: &AgentContext, id: AgentId, opts: RemoveOptions) -> Age
                 ..SkillDirReport::default()
             }
         } else {
-            remove_skills(target)
+            remove_skills(ctx, id, target)
         });
     }
     report.finish()
@@ -630,14 +692,16 @@ fn remove_mcp(
         let Some(old) = read_optional(&target.path)? else {
             return Ok(mcp_report(target, Action::Absent));
         };
-        if opts.only_this_install {
-            match config::inspect(target.format, &target.path, &old)? {
-                None => return Ok(mcp_report(target, Action::Absent)),
-                Some(cmd) if !exe.is_some_and(|exe| same_path(&cmd, exe)) => {
-                    return Ok(mcp_report(target, Action::Kept));
-                }
-                Some(_) => {}
-            }
+        let Some(command) = config::inspect(target.format, &target.path, &old)? else {
+            return Ok(mcp_report(target, Action::Absent));
+        };
+        let removable = if opts.only_this_install {
+            exe.is_some_and(|exe| same_path(&command, exe))
+        } else {
+            opts.force || is_ours(&command, exe)
+        };
+        if !removable {
+            return Ok(mcp_report(target, Action::Kept));
         }
         let Some(new) = config::remove(target.format, &target.path, &old)? else {
             return Ok(mcp_report(target, Action::Absent));
@@ -652,7 +716,7 @@ fn remove_mcp(
     run().unwrap_or_else(|e| failed(target, e))
 }
 
-fn remove_skills(target: &SkillTarget) -> SkillDirReport {
+fn remove_skills(ctx: &AgentContext, id: AgentId, target: &SkillTarget) -> SkillDirReport {
     let mut report = SkillDirReport {
         dir: target.dir.clone(),
         layout: Some(target.layout),
@@ -663,6 +727,9 @@ fn remove_skills(target: &SkillTarget) -> SkillDirReport {
         let result = (|| -> Result<()> {
             match read_optional(&path)? {
                 Some(current) if is_managed(&current) => {
+                    report
+                        .backups
+                        .extend(backup_edited(ctx, id, &skill.name, &path, &current)?);
                     fs::remove_file(&path).at(&path)?;
                     if target.layout == SkillLayout::Folder {
                         if let Some(folder) = path.parent() {
@@ -746,6 +813,13 @@ impl AgentStatus {
         for m in &self.mcp {
             if let Some(e) = &m.error {
                 out.push(format!("{}: {e}", self.id));
+            } else if m.configured && !is_ours(m.command.as_deref().unwrap_or(""), None) && !m.points_to_this_install {
+                out.push(format!(
+                    "{}: the `anvil` MCP entry in {} is another program ('{}'); `anvil-unix agents setup --force` replaces it",
+                    self.id,
+                    m.path.display(),
+                    m.command.as_deref().unwrap_or("")
+                ));
             } else if m.configured && !m.command_exists {
                 out.push(format!(
                     "{}: MCP entry in {} points to a missing executable '{}' (run `anvil-unix agents setup`)",
@@ -932,6 +1006,7 @@ mod tests {
             AgentId::Antigravity,
             RemoveOptions {
                 only_this_install: true,
+                ..RemoveOptions::default()
             },
         );
         assert!(rem.ok, "{rem:?}");
@@ -947,5 +1022,103 @@ mod tests {
         assert!(!bad.ok);
         assert!(!bad.errors.is_empty());
         assert_eq!(fs::read_to_string(&claude_cfg).unwrap(), "{corrupt json");
+    }
+
+    fn sandbox(tmp: &tempfile::TempDir) -> AgentContext {
+        let mode = EnvMode::Sandbox(tmp.path().join("home"));
+        let layout = AnvilLayout::for_env_mode(&mode).unwrap();
+        AgentContext::new(&mode, layout, tmp.path().join("anvil-unix")).unwrap()
+    }
+
+    #[test]
+    fn another_programs_anvil_entry_is_only_replaced_with_force() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = sandbox(&tmp);
+        let json = ctx.paths.claude_cli_config();
+        let toml = ctx.paths.codex_dir().join("config.toml");
+        let cases = [
+            (
+                AgentId::Claude,
+                &json,
+                r#"{"mcpServers":{"anvil":{"command":"npx","args":["other"],"env":{"K":"1"},"url":"http://x"}}}"#,
+            ),
+            (
+                AgentId::Codex,
+                &toml,
+                "[mcp_servers.anvil]\nurl = \"http://x\"\n\n[mcp_servers.b]\ncommand = \"b\"\n",
+            ),
+        ];
+        for (id, path, text) in cases {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+
+            let kept = setup_agent(&ctx, id, SetupOptions::default());
+            assert!(!kept.ok && !kept.mcp_configured(), "{kept:?}");
+            assert_eq!(kept.mcp[0].action, Action::Kept);
+            assert!(kept.errors[0].contains("--force"), "{:?}", kept.errors);
+            assert!(detect_agent(&ctx, id).problems()[0].contains("another program"));
+            let removed = remove_agent(&ctx, id, RemoveOptions::default());
+            assert_eq!(removed.mcp[0].action, Action::Kept);
+            assert!(!removed.skills[0].removed.is_empty(), "our own skills still go");
+            assert_eq!(fs::read_to_string(path).unwrap(), text, "untouched");
+
+            let force = SetupOptions {
+                force: true,
+                ..SetupOptions::default()
+            };
+            let forced = setup_agent(&ctx, id, force);
+            assert!(forced.ok, "{forced:?}");
+            assert_eq!(
+                fs::read_to_string(forced.mcp[0].backup.as_ref().unwrap()).unwrap(),
+                text
+            );
+            let now = fs::read_to_string(path).unwrap();
+            assert!(
+                !now.contains("http://x") && !now.contains("npx"),
+                "nothing left over: {now}"
+            );
+            assert!(detect_agent(&ctx, id).configured);
+            assert_eq!(
+                remove_agent(&ctx, id, RemoveOptions::default()).mcp[0].action,
+                Action::Removed
+            );
+        }
+    }
+
+    #[test]
+    fn an_entry_of_another_anvil_unix_copy_is_still_updated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = sandbox(&tmp);
+        let path = ctx.paths.claude_cli_config();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"mcpServers":{"anvil":{"command":"/old/anvil-unix-linux-x86_64","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+        let rep = setup_agent(&ctx, AgentId::Claude, SetupOptions::default());
+        assert!(rep.ok, "{rep:?}");
+        assert_eq!(rep.mcp[0].action, Action::Updated);
+    }
+
+    #[test]
+    fn edited_managed_skills_are_backed_up_before_being_replaced_or_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = sandbox(&tmp);
+        assert!(setup_agent(&ctx, AgentId::Claude, SetupOptions::default()).ok);
+        let skill = ctx.paths.claude_dir().join("skills/c-modern/SKILL.md");
+        let edited = format!("{}MY NOTE\n", fs::read_to_string(&skill).unwrap());
+
+        fs::write(&skill, &edited).unwrap();
+        let rep = setup_agent(&ctx, AgentId::Claude, SetupOptions::default());
+        assert_eq!(rep.skills[0].written, ["c-modern"]);
+        assert_eq!(rep.skills[0].backups.len(), 1, "{rep:?}");
+        assert_eq!(fs::read_to_string(&rep.skills[0].backups[0]).unwrap(), edited);
+        assert!(!fs::read_to_string(&skill).unwrap().contains("MY NOTE"));
+
+        fs::write(&skill, &edited).unwrap();
+        let removed = remove_agent(&ctx, AgentId::Claude, RemoveOptions::default());
+        assert_eq!(removed.skills[0].removed.len(), embedded().len());
+        assert_eq!(removed.skills[0].backups.len(), 1, "only the edited one: {removed:?}");
     }
 }

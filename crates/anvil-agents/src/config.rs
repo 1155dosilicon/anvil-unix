@@ -329,6 +329,15 @@ pub fn inspect(format: ConfigFormat, path: &Path, text: &str) -> Result<Option<S
     }
 }
 
+/// Whether an entry's `command` runs some anvil-unix binary (whatever its folder or
+/// release suffix). Other programs are also called `anvil`, e.g. Foundry's Ethereum node.
+pub fn is_anvil_command(command: &str) -> bool {
+    Path::new(command.trim())
+        .file_name()
+        .and_then(|f| f.to_str())
+        .is_some_and(|f| f.starts_with("anvil-unix"))
+}
+
 /// Stand-alone snippet for any MCP client (`anvil agents print-config`).
 pub fn generic_snippet(format: ConfigFormat, entry: &McpEntry) -> String {
     match format {

@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 
 use anvil_agents::{
-    detect_all, embedded, embedded_skill, generic_snippet, parse_agent_list, remove_agent, setup_agent, AgentContext,
-    ConfigFormat, RemoveOptions, Selection, SetupOptions,
+    detect_all, embedded, embedded_skill, generic_snippet, parse_agent_list, remove_agent, setup_agent, Action,
+    AgentContext, AgentReport, ConfigFormat, RemoveOptions, Selection, SetupOptions,
 };
 use anvil_core::doctor::{run_system_doctor, SmokeStatus};
 use anvil_core::{AnvilLayout, EnvMode};
@@ -142,6 +142,9 @@ enum AgentAction {
         /// Non-interactive flag (accepted for parity with scripts/agents).
         #[arg(long)]
         yes: bool,
+        /// Replace an `anvil` MCP entry that belongs to another program.
+        #[arg(long)]
+        force: bool,
         /// Override the binary path written to agent configs (defaults to current executable).
         #[arg(long)]
         exe: Option<PathBuf>,
@@ -154,6 +157,9 @@ enum AgentAction {
         all: bool,
         #[arg(long)]
         yes: bool,
+        /// Also remove an `anvil` MCP entry that belongs to another program.
+        #[arg(long)]
+        force: bool,
     },
     /// Print an MCP client configuration snippet for any other client.
     PrintConfig {
@@ -191,6 +197,12 @@ fn current_exe_resolved(explicit: Option<PathBuf>) -> Result<PathBuf> {
     }
     let exe = std::env::current_exe().context("cannot determine current executable path")?;
     Ok(std::fs::canonicalize(&exe).unwrap_or(exe))
+}
+
+fn print_backups(report: &AgentReport) {
+    for path in report.backups() {
+        println!("    backup: {}", path.display());
+    }
 }
 
 fn main() -> ExitCode {
@@ -325,6 +337,7 @@ fn run(cli: Cli) -> Result<bool> {
                 only,
                 all,
                 yes: _,
+                force,
                 exe: exe_override,
             } => {
                 let exe = current_exe_resolved(exe_override)?;
@@ -334,6 +347,7 @@ fn run(cli: Cli) -> Result<bool> {
                     force_all_targets: all,
                     skip_skills: false,
                     skip_mcp: false,
+                    force,
                 };
                 let reports: Vec<_> = selection
                     .resolve(&actx)
@@ -356,9 +370,10 @@ fn run(cli: Cli) -> Result<bool> {
                                 "  - {} [{}]: {} MCP file(s), {} skill dir(s)",
                                 r.id,
                                 status,
-                                r.mcp.len(),
-                                r.skills.len()
+                                r.mcp.iter().filter(|m| m.is_configured()).count(),
+                                r.skills.iter().filter(|s| !s.skipped && s.error.is_none()).count()
                             );
+                            print_backups(r);
                             for err in &r.errors {
                                 eprintln!("    error ({}): {err}", r.id);
                             }
@@ -367,13 +382,24 @@ fn run(cli: Cli) -> Result<bool> {
                 }
                 Ok(all_ok)
             }
-            AgentAction::Remove { only, all, yes: _ } => {
+            AgentAction::Remove {
+                only,
+                all,
+                yes: _,
+                force,
+            } => {
                 let actx = AgentContext::new(&env_mode, layout, exe)?;
                 let selection = Selection::from_flags(parse_agent_list(&only)?, all);
                 let reports: Vec<_> = selection
                     .resolve(&actx)
                     .into_iter()
-                    .map(|id| remove_agent(&actx, id, RemoveOptions::default()))
+                    .map(|id| {
+                        let opts = RemoveOptions {
+                            only_this_install: false,
+                            force,
+                        };
+                        remove_agent(&actx, id, opts)
+                    })
                     .collect();
                 let all_ok = reports.iter().all(|r| r.ok);
                 if cli.json {
@@ -381,6 +407,13 @@ fn run(cli: Cli) -> Result<bool> {
                 } else {
                     println!("Cleaned {} agent(s).", reports.len());
                     for r in &reports {
+                        for m in r.mcp.iter().filter(|m| m.action == Action::Kept) {
+                            println!(
+                                "  kept: the `anvil` MCP entry in {} is another program (--force removes it)",
+                                m.path.display()
+                            );
+                        }
+                        print_backups(r);
                         for err in &r.errors {
                             eprintln!("  error ({}): {err}", r.id);
                         }
@@ -442,6 +475,7 @@ fn run(cli: Cli) -> Result<bool> {
                     force_all_targets: all,
                     skip_skills: false,
                     skip_mcp: true,
+                    force: false,
                 };
                 let reports: Vec<_> = selection
                     .resolve(&actx)
@@ -454,6 +488,7 @@ fn run(cli: Cli) -> Result<bool> {
                 } else {
                     println!("Synced skills for {} agent(s).", reports.len());
                     for r in &reports {
+                        print_backups(r);
                         for err in &r.errors {
                             eprintln!("  error ({}): {err}", r.id);
                         }
