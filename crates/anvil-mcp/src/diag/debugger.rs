@@ -256,6 +256,8 @@ pub fn parse_lldb(transcript: &str) -> LldbOutcome {
     let (mut have_frames, mut have_vars) = (false, false);
     let mut wants_reason = false;
     let mut wants_frame = false;
+    // `thread list` and `process status` repeat the current stop; it is not a new one.
+    let mut repeats_stop = false;
     // Breakpoint being set, until LLDB confirms it.
     let mut last_bp_spec: Option<String> = None;
     // Unresolved breakpoints as (number, spec): a library loaded later may resolve them.
@@ -279,6 +281,7 @@ pub fn parse_lldb(transcript: &str) -> LldbOutcome {
             if let Some(rejected) = last_bp_spec.take() {
                 pending.push((String::new(), rejected));
             }
+            repeats_stop = cmd == "thread list" || cmd.starts_with("process status");
             last_bp_spec = cmd.starts_with("breakpoint set ").then(|| extract_lldb_bp_spec(cmd));
             section = if cmd == "thread backtrace" || cmd.starts_with("thread backtrace -c ") {
                 Section::Backtrace
@@ -311,6 +314,9 @@ pub fn parse_lldb(transcript: &str) -> LldbOutcome {
                 continue;
             }
             if t.ends_with(" stopped") {
+                if repeats_stop {
+                    continue;
+                }
                 close_backtrace(&mut out, &mut frames, &mut have_frames);
                 section = Section::Other;
                 wants_reason = true;
@@ -575,6 +581,18 @@ mod unit {
         let indexes: Vec<u32> = o.backtrace.iter().map(|f| f.index).collect();
         assert_eq!(indexes, [0, 1]);
         assert_eq!(o.variables, ["(int) n = 1"]);
+    }
+
+    #[test]
+    fn listing_threads_keeps_the_stack_and_variables() {
+        for command in ["thread list", "process status"] {
+            let o = parse_lldb(&format!(
+                "(lldb) process launch\n{STOP}(lldb) thread backtrace -c 100\n{BT}(lldb) frame variable\n(int) n = 1\n\
+                 (lldb) {command}\nProcess 7 stopped\n* thread #1: tid = 7, 0x01 a`f(n=1) at /w/a.c:3:1, name = 'a', stop reason = breakpoint 1.1\n"
+            ));
+            assert_eq!(o.stop_reason.as_deref(), Some("breakpoint 1.1"), "{command}");
+            assert_eq!((o.backtrace.len(), o.variables.len()), (2, 1), "{command}");
+        }
     }
 
     #[test]

@@ -49,6 +49,9 @@ pub(super) fn normalize_args(name: &str, args: &Value) -> Result<Value, String> 
             }
         };
         match out.get(&canonical) {
+            Some(previous) if *previous != value && canonical == "apply" => {
+                errors.push("`apply` and `dry_run` contradict each other: pass one of them, not both".into());
+            }
             Some(previous) if *previous != value => errors.push(format!(
                 "`{key}` is another name for `{canonical}`: pass one of them, not both"
             )),

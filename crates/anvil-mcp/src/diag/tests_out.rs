@@ -210,10 +210,12 @@ impl LibtestRun {
         self.uncount(part.counts, &part.failed)
     }
 
-    /// Drop the failures only claimed by loose lines, when the run is known to have passed.
-    pub fn discard_loose_failures(&mut self) {
-        let names = std::mem::take(&mut self.loose_failures);
-        self.uncount((0, names.len() as u32, 0), &names);
+    /// Drop every failure, when the run is known to have passed: they are output of the tests
+    /// themselves, such as the report of another test run. Returns how many there were.
+    pub fn discard_failures(&mut self) -> u32 {
+        self.loose_failures.clear();
+        self.summary.failures.clear();
+        std::mem::take(&mut self.summary.failed)
     }
 }
 
@@ -458,6 +460,15 @@ fn libtest_failure(name: &str, body: &[&str]) -> TestFailure {
         }
     } else {
         msg_lines.extend(body.iter().copied());
+    }
+    // `#[should_panic(expected = "...")]`: without this it reads as an ordinary panic.
+    if let Some(at) = body
+        .iter()
+        .position(|l| l.starts_with("note: panic did not contain expected string"))
+    {
+        if !msg_lines.contains(&body[at]) {
+            msg_lines.extend(body[at..].iter().take(3).copied());
+        }
     }
     // `src/lib.rs - dobro (line 11)`: the panic counts lines from the start of the doctest.
     if let Some((file, line)) = name
@@ -890,7 +901,7 @@ mod runner_output_tests {
         assert!(run.interrupted.is_empty(), "{run:?}");
         assert_eq!((run.summary.passed, run.summary.failed), (2, 1));
         assert_eq!(run.loose_failures, vec!["beta".to_string()]);
-        run.discard_loose_failures();
+        assert_eq!(run.discard_failures(), 1);
         assert_eq!((run.summary.failed, run.summary.failures.len()), (0, 0), "{run:?}");
 
         // Discarding a block takes back exactly what it added.

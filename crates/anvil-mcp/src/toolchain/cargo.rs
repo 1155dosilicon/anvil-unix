@@ -636,7 +636,12 @@ pub fn run_cargo(req: &CargoRequest, ctx: &CallContext) -> Result<ToolchainRunRe
         let mut reported = 0;
         let parsed = parse_libtest_run(&plain_stdout, &raw_stderr).map(|mut run| {
             if cap.success() {
-                run.discard_loose_failures();
+                let foreign = run.discard_failures();
+                if foreign > 0 {
+                    warnings.push(format!(
+                        "{foreign} failure(s) in the output are not from this run: cargo exited with 0, so a test printed them"
+                    ));
+                }
             }
             reported = run.completed.len();
             if !cap.cancelled {

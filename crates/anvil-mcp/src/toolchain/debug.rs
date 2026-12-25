@@ -67,10 +67,13 @@ fn escape_lldb_arg(s: &str) -> String {
 
 /// `prefix` + `value` as one word of `settings set`.
 ///
-/// LLDB evaluates backticks in these commands, even between quotes, and strips one more pair of
-/// quotes from the value itself (or refuses the command when only one side has them).
+/// LLDB evaluates backticks in these commands, even between quotes, trims the value and strips one
+/// more pair of quotes from it (or refuses the command when only one side has them).
 fn lldb_setting(prefix: &str, value: &str) -> String {
-    let word = if value.starts_with(['"', '\'']) || value.starts_with(char::is_whitespace) {
+    let word = if value.starts_with(['"', '\''])
+        || value.starts_with(char::is_whitespace)
+        || value.ends_with(char::is_whitespace)
+    {
         format!("{prefix}\"{value}\"")
     } else {
         format!("{prefix}{value}")
@@ -144,6 +147,9 @@ fn lldb_script(req: &DebugRequest, stdin_file: Option<&Path>, is_rust: bool) -> 
         return Err(
             "LLDB cannot pass a line break or NUL in `args` or `env`; for a line break use `debugger: \"gdb\"`".into(),
         );
+    }
+    if req.breakpoints.iter().any(breaks) {
+        return Err("a breakpoint cannot contain a line break or NUL; pass each one as its own item".into());
     }
     let backtrace = format!("thread backtrace -c {BACKTRACE_REQUEST}");
     let mut lines = vec![
@@ -610,6 +616,12 @@ pub fn run_debug(req: &DebugRequest, ctx: &CallContext) -> Result<DebugReport, S
     if !req.commands.is_empty() && outcome.exit_status.is_some() && !outcome.ever_stopped {
         warnings.push("the program ended without stopping, so `commands` ran without a process to inspect".into());
     }
+    if !cap.leftover.is_empty() {
+        warnings.push(format!(
+            "killed background process(es) still running when the command ended: {}",
+            cap.leftover.join(", ")
+        ));
+    }
     let (mut frames_omitted, mut backtrace_truncated, mut variables_omitted) = (0, false, 0);
     if !ctx.verbose {
         (frames_omitted, backtrace_truncated) = limit_backtrace(&mut outcome.backtrace);
@@ -689,6 +701,22 @@ mod unit {
         .unwrap()
     }
 
+    #[test]
+    fn a_breakpoint_cannot_smuggle_an_lldb_command() {
+        let req = DebugRequest {
+            program: "/w/a".into(),
+            args: Vec::new(),
+            cwd: "/w".into(),
+            stdin: None,
+            env: BTreeMap::new(),
+            breakpoints: vec!["main\nshell true".into()],
+            commands: Vec::new(),
+            debugger: None,
+            timeout: Duration::from_secs(1),
+        };
+        assert!(lldb_script(&req, None, false).unwrap_err().contains("breakpoint"));
+    }
+
     /// Every argument, some variables and the input must reach the program unchanged.
     #[test]
     fn arguments_environment_and_stdin_arrive_unchanged() {
@@ -714,6 +742,8 @@ int main(int argc, char **argv) {
             "in",
             "a b",
             "  pad ",
+            ", ",
+            "tab\t",
             "\"q\"",
             "\"open",
             "it's",

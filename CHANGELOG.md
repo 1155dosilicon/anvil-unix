@@ -23,8 +23,8 @@ This release fixes the findings of a full functional audit. The main theme: an a
 - `lsp_rename` wrote to wrong positions when a file had changed on disk since it was last read. All queries now follow edits made by other tools, and a rename is refused unless every edited range still holds the old name.
 - `lsp_rename` writes all files or none, and edits a file reached through symbolic links only once.
 - Without `compile_commands.json`, a C/C++ rename that may miss other files is not written. Remaining uses, such as macro bodies, are listed in `leftovers`.
-- C++ uses behind a `using ns::Name;` declaration are renamed too, and Rust modules with a `#[path]` attribute keep their file.
-- `lsp_diagnostics` says `complete: false`, with the reason, when `cargo check` could not run the file is outside any package, or Clang stopped at its error limit. C/C++ results are refreshed when only a header changed.
+- C++ uses behind a `using ns::Name;` declaration are renamed too (up to 40 files; past that, `complete: false` lists the rest), and Rust modules with a `#[path]` attribute keep their file.
+- `lsp_diagnostics` says `complete: false`, with the reason, when `cargo check` could not run, the file is outside any package, or Clang stopped at its error limit. C/C++ results are refreshed when only a header changed.
 - Parallel calls start one language server per project, and at most three idle servers are kept.
 
 ### Fixed: builds and tests
