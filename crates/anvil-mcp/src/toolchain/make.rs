@@ -2,6 +2,24 @@
 
 use super::*;
 
+/// Warnings for parameters a Makefile gives no standard way to apply.
+pub(super) fn unused_make_params(req: &CcBuildRequest) -> Vec<String> {
+    let given = [
+        ("static_link", req.static_link == Some(true)),
+        ("build_type", !req.build_type.is_empty()),
+        ("build_dir", req.build_dir_explicit),
+        ("reconfigure", req.reconfigure),
+        ("output", req.output.is_some()),
+    ];
+    let names: Vec<&str> = given.iter().filter(|(_, g)| *g).map(|(n, _)| *n).collect();
+    ignored_params(
+        &names,
+        "Makefile builds (pass variables in `extra_args`, e.g. `CFLAGS=-O2`)",
+    )
+    .into_iter()
+    .collect()
+}
+
 pub(super) fn build_make_project(req: &CcBuildRequest, ctx: &CallContext) -> Result<ToolchainRunReport, String> {
     if !has_makefile(&req.workspace) {
         return Err(format!("no Makefile in {}", req.workspace.display()));
@@ -28,7 +46,7 @@ pub(super) fn build_make_project(req: &CcBuildRequest, ctx: &CallContext) -> Res
     }
     args.extend(req.extra_args.iter().cloned());
 
-    let mut warnings = Vec::new();
+    let mut warnings = unused_make_params(req);
     if !sanitizers.is_empty() {
         warnings.push(format!(
             "`sanitizers` is not injected automatically into Makefile builds (pass CFLAGS/LDFLAGS in `extra_args` or `env` for `-fsanitize={}`)",
@@ -38,7 +56,7 @@ pub(super) fn build_make_project(req: &CcBuildRequest, ctx: &CallContext) -> Res
 
     let mut cmd = Command::new(&make);
     cmd.args(&args).current_dir(&req.workspace);
-    let cap = run_cmd(&mut cmd, req.timeout, "make", None, &req.env, ctx)?;
+    let cap = run_cmd(&mut cmd, req.timeout, "make", None, &project_env(&req.env), ctx)?;
     let stdout = clean_text(&cap.stdout);
     let stderr = clean_text(&cap.stderr);
     let mut diagnostics = parse_clang_diagnostics(&format!("{stdout}\n{stderr}"));
