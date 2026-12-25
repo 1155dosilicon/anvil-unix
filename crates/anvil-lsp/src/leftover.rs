@@ -4,12 +4,12 @@
 //! not part of the build. A textual search finds what is left, so a rename is never
 //! reported as complete when the project no longer compiles.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::edit::{comparable, edit_spans, Change};
+use crate::edit::{comparable, edit_spans, Change, RawEdit};
 use crate::scan::{walk, MAX_WALK_ENTRIES};
 use crate::types::{clip_snippet, is_cpp_header, is_ident_char, LanguageKind};
 
@@ -110,6 +110,14 @@ pub fn find(search: &Search<'_>, changes: &[Change]) -> Leftovers {
             found.files.into_iter().map(|(p, _)| p).collect()
         }
     };
+    let mut edits_of: HashMap<String, Vec<RawEdit>> = HashMap::new();
+    for c in changes {
+        if let Change::Edit { file, edits } = c {
+            if let Some(key) = comparable(file) {
+                edits_of.entry(key).or_default().extend(edits.iter().cloned());
+            }
+        }
+    }
     let mut seen = HashSet::new();
     for file in files {
         let Some(key) = comparable(&file) else { continue };
@@ -127,16 +135,9 @@ pub fn find(search: &Search<'_>, changes: &[Change]) -> Leftovers {
         if !text.contains(search.name) {
             continue;
         }
-        let mut edited = false;
-        let mut covered: Vec<(usize, usize)> = Vec::new();
-        for c in changes {
-            if let Change::Edit { file: f, edits } = c {
-                if comparable(f).as_deref() == Some(key.as_str()) {
-                    edited = true;
-                    covered.extend(edit_spans(&text, edits));
-                }
-            }
-        }
+        let edits = edits_of.get(&key);
+        let edited = edits.is_some();
+        let covered = edits.map_or_else(Vec::new, |e| edit_spans(&text, e));
         let not_built = search
             .built
             .is_some_and(|b| !is_cpp_header(&file) && !b.contains(Path::new(&key)));
@@ -232,10 +233,13 @@ pub(crate) fn module_paths(text: &str, edits: &[crate::edit::RawEdit]) -> Vec<Pa
     paths
 }
 
-/// Whether one of `edits` renames the name a declaration such as `using ns::Name;` brings in.
-pub(crate) fn edits_using_declaration(text: &str, edits: &[crate::edit::RawEdit]) -> bool {
+/// Those of `edits` that rename the name a declaration such as `using ns::Name;` brings in.
+pub(crate) fn using_declaration_edits<'a>(text: &str, edits: &'a [RawEdit]) -> Vec<&'a RawEdit> {
+    if word_offsets(text, "using").is_empty() {
+        return Vec::new();
+    }
     let inert = inert_spans(text, LanguageKind::Cpp);
-    edit_spans(text, edits).into_iter().any(|(start, end)| {
+    let renames_using = |(start, end): (usize, usize)| {
         let from = text[..start]
             .match_indices([';', '{', '}'])
             .map(|(i, _)| i)
@@ -250,7 +254,25 @@ pub(crate) fn edits_using_declaration(text: &str, edits: &[crate::edit::RawEdit]
             // `using X = ns::Name;` declares another name.
             head.ends_with("::") && !head.contains('=') && text[end..].trim_start().starts_with([';', ',', '.'])
         })
-    })
+    };
+    let spans = edit_spans(text, edits);
+    edits
+        .iter()
+        .zip(spans)
+        .filter(|(_, s)| renames_using(*s))
+        .map(|(e, _)| e)
+        .collect()
+}
+
+/// The `ns` of `ns::Name` for the name at `edit`; empty if there is none.
+pub(crate) fn qualifier<'a>(text: &'a str, edit: &RawEdit) -> &'a str {
+    let start = edit_spans(text, std::slice::from_ref(edit))[0].0;
+    let Some(owner) = text[..start].trim_end().strip_suffix("::") else {
+        return "";
+    };
+    let owner = owner.trim_end();
+    let name = owner.trim_end_matches(is_ident_char);
+    &owner[name.len()..]
 }
 
 /// Byte offsets of `word` as a whole identifier.

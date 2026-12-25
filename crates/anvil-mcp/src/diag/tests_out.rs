@@ -690,7 +690,14 @@ pub fn meson_results(stdout: &str) -> Vec<(String, String)> {
         let status = tokens.iter().skip(1).position(|tok| {
             matches!(
                 *tok,
-                "OK" | "EXPECTEDFAIL" | "FAIL" | "UNEXPECTEDPASS" | "TIMEOUT" | "SKIP" | "ERROR" | "INTERRUPT"
+                "OK" | "EXPECTEDFAIL"
+                    | "FAIL"
+                    | "UNEXPECTEDPASS"
+                    | "TIMEOUT"
+                    | "SKIP"
+                    | "IGNORED"
+                    | "ERROR"
+                    | "INTERRUPT"
             )
         });
         if let Some(at) = status.map(|p| p + 1) {
@@ -698,6 +705,33 @@ pub fn meson_results(stdout: &str) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// Passed, failed and skipped tests from the totals that end a complete `meson test` run. They
+/// are right even when the lines of some tests are missing: `--quiet` hides those that passed.
+fn meson_totals(stdout: &str) -> Option<(u32, u32, u32)> {
+    let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
+    // The last ones: a test may print the totals of another run.
+    let end = lines.iter().rposition(|l| l.starts_with("Full log written to "))?;
+    let is_total = |l: &&&str| l.split_once(':').is_some_and(|(_, n)| n.trim().parse::<u32>().is_ok());
+    let totals = lines[..end]
+        .iter()
+        .rev()
+        .skip_while(|l| l.is_empty())
+        .take_while(is_total);
+    let (mut passed, mut failed, mut ignored) = (None, None, 0);
+    for line in totals {
+        let (label, n) = line.split_once(':')?;
+        let n: u32 = n.trim().parse().ok()?;
+        match label {
+            // Not among the totals of a run without any (Meson 0.61 always prints both).
+            "Ok" | "Expected Fail" => *passed.get_or_insert(0) += n,
+            "Fail" | "Unexpected Pass" | "Timeout" => *failed.get_or_insert(0) += n,
+            "Skipped" | "Ignored" => ignored += n,
+            _ => return None,
+        }
+    }
+    Some((passed?, failed?, ignored))
 }
 
 /// What `--print-errorlogs` shows for `name`, between a `――― ✀ ―――` rule and the next one. Used
@@ -721,13 +755,14 @@ pub fn parse_meson_test(stdout: &str, testlog: Option<&str>) -> Option<TestSumma
     let mut summary = TestSummary::default();
     let mut failed: Vec<(String, String)> = Vec::new();
     let results = meson_results(stdout);
-    if results.is_empty() {
+    let totals = meson_totals(stdout);
+    if results.is_empty() && totals.is_none_or(|t| t == (0, 0, 0)) {
         return None;
     }
     for (name, status) in results {
         match status.split(' ').next() {
             Some("OK" | "EXPECTEDFAIL") => summary.passed += 1,
-            Some("SKIP") => summary.ignored += 1,
+            Some("SKIP" | "IGNORED") => summary.ignored += 1,
             _ => {
                 summary.failed += 1;
                 failed.push((name, status));
@@ -755,6 +790,10 @@ pub fn parse_meson_test(stdout: &str, testlog: Option<&str>) -> Option<TestSumma
             format!("{status}\n{}", clip_test_output(&strip_ansi(&printed)))
         };
         summary.failures.push(TestFailure::new(name, message));
+    }
+    if let Some(totals) = totals {
+        (summary.passed, summary.failed, summary.ignored) = totals;
+        summary.failures_omitted = (summary.failed as usize).saturating_sub(summary.failures.len());
     }
     Some(summary)
 }
@@ -862,6 +901,27 @@ mod runner_output_tests {
         assert_eq!((t.passed, t.failed, t.failures.len()), (2, 1, 1));
         assert!(t.failures[0].message.contains("Assertion `x' failed."), "{t:?}");
         assert!(!t.failures[0].message.contains("UBSAN_OPTIONS"));
+    }
+
+    #[test]
+    fn meson_totals_count_the_tests_that_quiet_hides() {
+        let lines = "2/4 m / xp      UNEXPECTEDPASS  0.01s\n3/4 m / bad     FAIL            0.01s   exit status 1\n";
+        // What a test printed is not a total.
+        let printed = "――― ✀  ―――\nOk:   70\nFail:   7\n\nFull log written to elsewhere\n――――――\n";
+        let end = "\nFull log written to /w/meson-logs/testlog.txt\n";
+        let old = "\n\nOk:                 2   \nExpected Fail:      1   \nFail:               1   \nUnexpected Pass:    1   \nSkipped:            4   \nTimeout:            0   \n";
+        let new = "\nOk:                2   \nExpected Fail:     1   \nFail:              1   \nUnexpected Pass:   1   \nSkipped:           4   \n";
+        for totals in [old, new] {
+            let t = parse_meson_test(&format!("{lines}{printed}{totals}{end}"), None).unwrap();
+            assert_eq!((t.passed, t.failed, t.ignored), (3, 2, 4), "{totals}");
+            assert_eq!((t.failures.len(), t.failures_omitted), (2, 0));
+        }
+        // Nothing but totals, as when every test passes; and a run cut before them.
+        let t = parse_meson_test(&format!("\nOk:    5   \nFail:    0   \n{end}"), None).unwrap();
+        assert_eq!((t.passed, t.failed), (5, 0));
+        let t = parse_meson_test(lines, None).unwrap();
+        assert_eq!((t.passed, t.failed), (0, 2));
+        assert!(parse_meson_test("ninja: no work to do.\n", None).is_none());
     }
 
     #[test]

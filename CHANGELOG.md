@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.1
+
+### C++ rename
+
+- Renaming a class or function behind `using ns::Name;` is complete in projects of any size. When a call runs out of time nothing is written; call again and it continues.
+- A rename that cannot be done by changing names alone, such as one overload behind a shared `using`, is refused with the place that prevents it.
+- Uses that clangd cannot resolve, in code that does not compile, are reported with `complete: false`.
+- clangd uses less memory after a large rename and leaves no `preamble-*.pch` files behind.
+
+### Tests
+
+- `cargo test` with `-v` names the test binaries that crash or exit early. Targets with `harness = false` that fail, and crashes before a hang, are always named.
+- `meson test` with `-q` reports the real totals.
+- `make test` says so when no sub-make had anything to do, also with `-s`, `.SILENT:` and wrapped calls.
+
+### Debugging
+
+- GDB passes `env` values with leading or trailing blanks unchanged. LLDB accepts `stdin` with any temporary directory.
+
 ## 0.2.0
 
 This release fixes the findings of a full functional audit. The main theme: an answer never claims success, completeness or a total that is not true.
