@@ -23,16 +23,20 @@ enum MakeTarget {
 }
 
 fn probe_make_target(make: &Path, target: &str, req: &CcBuildRequest, ctx: &CallContext) -> Result<MakeTarget, String> {
-    let mut cmd = Command::new(make);
     // What each sub-make says must follow the command that called it, and not be silenced.
-    let silent = ["-s", "--silent", "--quiet", "--no-print-directory"];
-    cmd.args(["-n", "-w", target])
-        .args(req.extra_args.iter().filter(|a| !silent.contains(&a.as_str())))
-        .arg("-j1")
-        .current_dir(&req.workspace)
-        // Set when this server was itself started by Make; the messages would be off by a level.
-        .env_remove("MAKELEVEL");
-    let cap = run_cmd(&mut cmd, req.timeout, "make -n", None, &req.env, ctx)?;
+    let args = without_silence(&req.extra_args);
+    let dry_run = |goal: &[&str]| {
+        let mut cmd = Command::new(make);
+        cmd.args(["-n", "-w"])
+            .args(goal)
+            .args(&args)
+            .arg("-j1")
+            .current_dir(&req.workspace)
+            // Set when this server was itself started by Make; the messages would be off by a level.
+            .env_remove("MAKELEVEL");
+        run_cmd(&mut cmd, req.timeout, "make -n", None, &req.env, ctx)
+    };
+    let cap = dry_run(&[target])?;
     if cap.stderr.contains(&format!("No rule to make target '{target}'")) {
         return Ok(MakeTarget::Missing);
     }
@@ -40,7 +44,49 @@ fn probe_make_target(make: &Path, target: &str, req: &CcBuildRequest, ctx: &Call
     if !cap.success() {
         return Ok(MakeTarget::Runs);
     }
-    Ok(classify_dry_run(&cap.stdout, target))
+    let found = classify_dry_run(&cap.stdout, target, !cap.stderr.contains("*** "));
+    // A silent Make does not say that it has nothing to do, and what the makefile prints while it
+    // is read looks like a command. A goal without a recipe prints just that. Another goal in
+    // `extra_args` would be in both outputs.
+    let has_goals = args.iter().any(|a| !a.starts_with('-') && !a.contains('='));
+    if found == MakeTarget::Runs && !has_goals && !cap.stdout.lines().any(|l| make_message(l).is_some_and(|m| m.0 > 0))
+    {
+        let own_text = |out: &str| -> Vec<String> {
+            let own = out.lines().filter(|l| make_message(l).is_none());
+            own.map(str::to_string).collect()
+        };
+        let empty = dry_run(&["--eval=anvil-empty-goal: ;", "anvil-empty-goal"])?;
+        if empty.success() && own_text(&empty.stdout) == own_text(&cap.stdout) {
+            return Ok(MakeTarget::Nothing);
+        }
+    }
+    Ok(found)
+}
+
+/// `args` of Make without those that silence its messages, alone or as in `-sj4`.
+fn without_silence(args: &[String]) -> Vec<String> {
+    let long = ["--silent", "--quiet", "--no-print-directory"];
+    let mut out = Vec::new();
+    for a in args {
+        if a.starts_with("--") {
+            // They may be abbreviated.
+            if a.len() < 5 || !long.iter().any(|l| l.starts_with(a.as_str())) {
+                out.push(a.clone());
+            }
+            continue;
+        }
+        let Some(letters) = a.strip_prefix('-').filter(|l| !l.is_empty()) else {
+            out.push(a.clone());
+            continue;
+        };
+        // The rest of the word is the value of any of these options.
+        let end = letters.find(|c| "CEIOWfjlo".contains(c)).unwrap_or(letters.len());
+        let kept = letters[..end].replace('s', "") + &letters[end..];
+        if !kept.is_empty() {
+            out.push(format!("-{kept}"));
+        }
+    }
+    out
 }
 
 /// Level (0 for the outermost) and text of a message of Make itself, as in
@@ -67,8 +113,9 @@ enum Awaiting {
 
 /// Read what `make -n <target>` printed. A sub-make without work, such as the one of a `doc`
 /// directory, says nothing about the others: the target does nothing only when its commands just
-/// call Make and every sub-make said that it had nothing to do.
-fn classify_dry_run(stdout: &str, target: &str) -> MakeTarget {
+/// call Make and every sub-make had nothing to do. One that is silent does not say so, but it would
+/// print its commands: `clean` tells that no sub-make failed instead.
+fn classify_dry_run(stdout: &str, target: &str, clean: bool) -> MakeTarget {
     let idle = |text: &str| text.starts_with("Nothing to be done for ") || text.ends_with(" is up to date.");
     let own = [
         format!("Nothing to be done for '{target}'."),
@@ -77,7 +124,7 @@ fn classify_dry_run(stdout: &str, target: &str) -> MakeTarget {
     let mut awaiting = Awaiting::Nothing;
     // Sub-makes that started, how many of them are still open, and calls to Make.
     let (mut started, mut depth, mut calls) = (0usize, 0usize, 0usize);
-    // Whether any sub-make spoke, a call had no answer, and a sub-make did not say what it does.
+    // Whether any sub-make spoke, a call had no answer, and a sub-make may have failed.
     let (mut in_sub, mut unanswered, mut mute) = (false, false, false);
     // Whether calls are in a loop, and commands do more than call Make, or than that and `echo`.
     let (mut in_loop, mut own_steps, mut real_steps) = (false, false, false);
@@ -85,11 +132,13 @@ fn classify_dry_run(stdout: &str, target: &str) -> MakeTarget {
     // what it prints looks like a command.
     let mut talkers: Vec<Option<String>> = vec![None];
     let mut doubt = false;
+    let mut printed = false;
     let mut command = String::new();
     for line in stdout.lines() {
         let message = make_message(line).filter(|_| command.is_empty());
         match message {
-            Some((0, text)) if own.iter().any(|o| o == text) => return MakeTarget::Nothing,
+            // After a call, a sub-make that `env -i` made forget its level.
+            Some((0, text)) if calls == 0 && own.iter().any(|o| o == text) => return MakeTarget::Nothing,
             Some((0, _)) => {}
             Some((_, text)) => {
                 in_sub = true;
@@ -99,7 +148,7 @@ fn classify_dry_run(stdout: &str, target: &str) -> MakeTarget {
                     talkers.push(None);
                 } else if text.starts_with("Leaving directory ") {
                     unanswered |= awaiting == Awaiting::SubMake;
-                    mute |= awaiting == Awaiting::Work;
+                    mute |= awaiting == Awaiting::Work && !clean;
                     (depth, awaiting) = (depth.saturating_sub(1), Awaiting::Nothing);
                 } else if idle(text) {
                     awaiting = Awaiting::Nothing;
@@ -107,6 +156,7 @@ fn classify_dry_run(stdout: &str, target: &str) -> MakeTarget {
             }
             None if command.is_empty() && (line.trim().is_empty() || line.starts_with("Making ")) => {}
             None => {
+                printed = true;
                 if let Some(part) = line.strip_suffix('\\') {
                     command.push_str(part);
                     command.push(' ');
@@ -141,14 +191,21 @@ fn classify_dry_run(stdout: &str, target: &str) -> MakeTarget {
                     return MakeTarget::Runs;
                 }
                 own_steps = true;
-                real_steps |= !only_prints;
+                real_steps |= if makes > 0 {
+                    does_more_than_make(&command)
+                } else {
+                    !only_prints
+                };
             }
         }
     }
     unanswered |= awaiting == Awaiting::SubMake;
     // The makefile may ask for parallel jobs, which mixes the calls with the answers.
     let all_answered = !unanswered || (!in_loop && started >= calls);
-    if calls == 0 && !in_sub {
+    if !printed && !in_sub {
+        // Every command shows in a dry run, `@` or not.
+        MakeTarget::Nothing
+    } else if calls == 0 && !in_sub {
         MakeTarget::Runs
     } else if !all_answered || mute {
         if real_steps {
@@ -170,21 +227,72 @@ fn is_automake_recursion(command: &str) -> bool {
     command.contains("-recursive | sed s/-recursive//`")
 }
 
+/// `command` with the spaces and operators inside quotes replaced, so that it can be split at the
+/// others.
+fn mask_quoted(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut quote = None;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) if c.is_whitespace() || ";|&()<>".contains(c) => {
+                out.push('_');
+                continue;
+            }
+            None if c == '"' || c == '\'' => quote = Some(c),
+            _ => {}
+        }
+        out.push(c);
+        if c == '\\' && quote != Some('\'') {
+            out.extend(chars.next().map(|_| '_'));
+        }
+    }
+    // An apostrophe in a comment.
+    if quote.is_some() {
+        return command.to_string();
+    }
+    out
+}
+
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=')
+        .is_some_and(|(k, _)| k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+/// The program that a step of a shell command runs, if any: not `env`, but what it runs.
+fn step_program(step: &str) -> Option<&str> {
+    let mut words = step.split_whitespace();
+    let mut env = None;
+    while let Some(word) = words.next() {
+        if matches!(word, "do" | "then") || is_assignment(word) {
+            continue;
+        }
+        if matches!(word, "env" | "/usr/bin/env" | "/bin/env") {
+            env = Some(word);
+        } else if env.is_some() && word.starts_with('-') {
+            if matches!(word, "-u" | "--unset" | "-C" | "--chdir") {
+                words.next();
+            }
+        } else {
+            return Some(word);
+        }
+    }
+    env
+}
+
+fn split_steps(command: &str) -> Vec<String> {
+    let steps = command.replace("&&", ";").replace("||", ";").replace(['(', ')'], ";");
+    steps.split(';').map(str::to_string).collect()
+}
+
 /// The program that each step of a shell command runs, if any.
 fn step_programs(command: &str) -> Vec<String> {
-    let steps = command.replace("&&", ";").replace("||", ";").replace(['(', ')'], ";");
-    let is_assignment = |w: &str| {
-        w.split_once('=')
-            .is_some_and(|(k, _)| k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-    };
+    let steps = split_steps(&mask_quoted(command));
     steps
-        .split(';')
-        .filter_map(|step| {
-            let mut words = step
-                .split_whitespace()
-                .skip_while(|w| matches!(*w, "do" | "then") || is_assignment(w));
-            words.next().map(str::to_string)
-        })
+        .iter()
+        .filter_map(|s| step_program(s))
+        .map(str::to_string)
         .collect()
 }
 
@@ -197,7 +305,45 @@ fn make_calls(command: &str) -> usize {
     if is_automake_recursion(command) {
         return 1;
     }
-    step_programs(command).iter().filter(|p| is_make(p)).count()
+    let programs = step_programs(command);
+    let direct = programs.iter().filter(|p| is_make(p)).count();
+    if direct > 0 {
+        return direct;
+    }
+    // Behind another program or a keyword, as in `nice make`, `if ! make` or `sh -c "make"`.
+    let only_names_it = |p: &str| matches!(p, "echo" | "printf" | "cd" | "test" | "[" | "for");
+    if programs.iter().all(|p| only_names_it(p)) {
+        return 0;
+    }
+    let calls = |step: &String| {
+        step_program(step).is_some_and(|p| !only_names_it(p))
+            && step.split_whitespace().any(|w| is_make(w.trim_matches(['"', '\''])))
+    };
+    split_steps(command).iter().filter(|s| calls(s)).count()
+}
+
+/// Whether a command that calls Make also runs a program that may be a test.
+fn does_more_than_make(command: &str) -> bool {
+    const NO_TEST: [&str; 18] = [
+        "for", "done", "fi", "}", "true", ":", "set", "cd", "exit", "test", "[", "echo", "printf", "cat", "tee",
+        "grep", "sed", "export",
+    ];
+    if is_automake_recursion(command) {
+        return false;
+    }
+    let runs_other = |step: &str| {
+        let before = |w: &&str| {
+            matches!(*w, "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "!" | "{")
+                || matches!(*w, "env" | "exec" | "command" | "time" | "nice" | "nohup")
+                || is_assignment(w)
+                || w.starts_with(['-', '>', '<'])
+                // `nice -n 5`, `2>&1`.
+                || w.chars().all(|c| c.is_ascii_digit())
+        };
+        let program = step.split_whitespace().find(|w| !before(w));
+        program.is_some_and(|p| !is_make(p) && !NO_TEST.contains(&p))
+    };
+    mask_quoted(command).split([';', '|', '&', '(', ')']).any(runs_other)
 }
 
 /// Whether a command surely does nothing but call Make in other directories, or run `also`.
@@ -280,7 +426,7 @@ fn test_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
 }
 
 /// `name, name, ... (+N more)`.
-fn name_list(names: &[String]) -> String {
+pub(super) fn name_list(names: &[String]) -> String {
     const SHOWN: usize = 12;
     let more = names.len().saturating_sub(SHOWN);
     let mut out = names[..names.len() - more].join(", ");
@@ -1039,8 +1185,111 @@ mod runner_tests {
                 "make -C a test\nmake -C b test\nmake[1]: Entering directory '/w/a'\nmake[1]: Nothing to be done for 'test'.\nmake[1]: Leaving directory '/w/a'\n".into(),
                 MakeTarget::Unknown,
             ),
+            // A silent Make: neither the target nor the sub-makes say that they have nothing to do.
+            ("".into(), MakeTarget::Nothing),
+            (
+                "env -u X A=1 make -C a test\nmake[1]: Entering directory '/w/a'\nmake[1]: Leaving directory '/w/a'\n".into(),
+                MakeTarget::Nothing,
+            ),
+            ("make -C a test > log 2>&1\n".into(), MakeTarget::Unknown),
+            ("make -C a test > log 2>&1; ./run_tests\n".into(), MakeTarget::Runs),
+            ("./run_tests --with make\n".into(), MakeTarget::Runs),
         ] {
-            assert_eq!(classify_dry_run(&text, "check"), expected, "{text}");
+            assert_eq!(classify_dry_run(&text, "check", true), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_silent_make_does_not_hide_that_a_target_is_empty() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (given, kept) in [
+            (args(&["-s", "-sj4", "-ks", "--quiet", "--sil"]), args(&["-j4", "-k"])),
+            (
+                args(&["-fs.mk", "-C", "s", "-Csub", "A=-s", "--stop", "--no-print"]),
+                args(&["-fs.mk", "-C", "s", "-Csub", "A=-s", "--stop"]),
+            ),
+        ] {
+            assert_eq!(without_silence(&given), kept, "{given:?}");
+        }
+        if !have_tools(&["make"]) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let ctx = CallContext::default();
+        let mut req = test_request(ws);
+        for (head, extra) in [
+            ("MAKEFLAGS += -s\n", &[][..]),
+            (".SILENT:\n", &[]),
+            ("", &["-sj4"]),
+            ("MAKEFLAGS += -s\n$(info loading)\n", &[]),
+        ] {
+            req.build.extra_args = args(extra);
+            // Prints at least a line, or the build itself would be the empty one.
+            let root = |rest: &str| format!("all: ;\n{head}{rest}");
+            write(ws, &[("Makefile", &root("test:\n"))]);
+            let err = run_cc_test(&req, &ctx).unwrap_err();
+            assert!(err.contains("nothing to do"), "{head}{extra:?}: {err}");
+            write(ws, &[("Makefile", &root("test:\ncheck:\n\t@echo PASS: real\n"))]);
+            let rep = run_cc_test(&req, &ctx).unwrap();
+            assert!(rep.ok && rep.stdout.contains("PASS: real"), "{head}{extra:?}: {rep:?}");
+            // A real target stays the first choice.
+            write(
+                ws,
+                &[("Makefile", &root("test:\n\t@echo PASS: first\ncheck:\n\t@false\n"))],
+            );
+            let rep = run_cc_test(&req, &ctx).unwrap();
+            assert!(rep.ok && rep.stdout.contains("PASS: first"), "{head}{extra:?}: {rep:?}");
+            assert!(rep.warnings.is_empty(), "{rep:?}");
+        }
+    }
+
+    #[test]
+    fn empty_sub_makes_are_noticed_however_they_are_called() {
+        if !have_tools(&["make"]) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        for dir in ["a", "b"] {
+            std::fs::create_dir(ws.join(dir)).unwrap();
+        }
+        let ctx = CallContext::default();
+        let mut req = test_request(ws);
+        let sub = |a: &str, b: &str| write(ws, &[("a/Makefile", a), ("b/Makefile", b)]);
+        let real = "test:\n\t@echo PASS: real | tee ../ran\n";
+        for (sure, recipe) in [
+            (true, "env VAR=x $(MAKE) -C $@ test"),
+            (true, "env -u X Y=1 $(MAKE) -C $@ test"),
+            (false, "env -i PATH=\"$$PATH\" $(MAKE) -C $@ test"),
+            (true, "VAR=\"x y\" $(MAKE) -C $@ test"),
+            (false, "nice $(MAKE) -C $@ test"),
+            (false, "$(MAKE) -C $@ test | cat"),
+            (false, "$(MAKE) -C $@ test > $@.log 2>&1"),
+            (false, "if [ -d $@ ]; then $(MAKE) -C $@ test; fi"),
+        ] {
+            for (head, extra) in [("", ""), ("", "-sj3"), ("MAKEFLAGS += -s\n", "")] {
+                req.build.extra_args = Some(extra.to_string()).filter(|e| !e.is_empty()).into_iter().collect();
+                let root =
+                    format!("{head}all: ;\nSUB = a b\n.PHONY: $(SUB) test\ntest: $(SUB)\n$(SUB):\n\t@{recipe}\n");
+                write(ws, &[("Makefile", &root)]);
+                sub("test:\n", "test:\n");
+                match run_cc_test(&req, &ctx) {
+                    Ok(rep) => assert!(
+                        (!sure || !head.is_empty()) && !rep.warnings.is_empty(),
+                        "{head}{extra} {recipe}: {rep:?}"
+                    ),
+                    Err(e) => assert!(e.contains("nothing to do"), "{head}{extra} {recipe}: {e}"),
+                }
+                for (a, b) in [(real, "test:\n"), ("test:\n", real)] {
+                    sub(a, b);
+                    let _ = std::fs::remove_file(ws.join("ran"));
+                    let rep = run_cc_test(&req, &ctx).unwrap_or_else(|e| panic!("{head}{extra} {recipe}: {e}"));
+                    assert!(rep.ok && ws.join("ran").exists(), "{head}{extra} {recipe}: {rep:?}");
+                    let nothing = |w: &String| w.contains("had nothing to do");
+                    assert!(!rep.warnings.iter().any(nothing), "{head}{extra} {recipe}: {rep:?}");
+                }
+            }
         }
     }
 
