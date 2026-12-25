@@ -267,6 +267,8 @@ fn normalize_sanitizers_handles_aliases_and_rejects_conflicts() {
     std::fs::create_dir_all(target_bin.parent().unwrap()).unwrap();
     std::fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
     std::fs::write(&target_bin, b"fake").unwrap();
+    assert!(!is_rust_binary(&target_bin), "the path alone says nothing");
+    std::fs::write(&target_bin, b"\0GCC: (GNU) 16\0rustc version 1.90.0\0").unwrap();
     assert!(is_rust_binary(&target_bin));
     if find_tool("rust-lldb").is_some() {
         let (dbg, is_gdb) = resolve_debugger(None, &target_bin).unwrap();
