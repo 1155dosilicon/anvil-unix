@@ -15,10 +15,10 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::diag::{
-    absolutize_diagnostics, first_error_line, parse_cargo_json_diagnostics, parse_clang_diagnostics, parse_ctest,
-    parse_gdb, parse_libtest, parse_lldb, parse_meson_test, parse_rustfmt_check, parse_strace, parse_valgrind,
-    compact_sanitizer_report, sanitizer_summary, strip_ansi, CompilerDiagnostic, Frame, LldbOutcome, StraceReport, TestSummary, GDB_VARS_BEGIN,
-    GDB_VARS_END,
+    absolutize_diagnostics, compact_sanitizer_report, first_error_line, parse_cargo_json_diagnostics,
+    parse_clang_diagnostics, parse_ctest, parse_gdb, parse_libtest, parse_lldb, parse_meson_test, parse_rustfmt_check,
+    parse_strace, parse_valgrind, sanitizer_summary, strip_ansi, CompilerDiagnostic, Frame, LldbOutcome, StraceReport,
+    TestSummary, GDB_VARS_BEGIN, GDB_VARS_END,
 };
 
 const MAX_STDOUT_CHARS: usize = 16_000;
@@ -220,9 +220,9 @@ fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunReport {
         .or_else(|| sanitizer_summary(&p.stderr))
         .or_else(|| sanitizer_summary(&p.stdout));
 
-    let ok = p.ok_override.unwrap_or_else(|| {
-        p.cap.success() && crash.is_none() && san.is_none()
-    });
+    let ok = p
+        .ok_override
+        .unwrap_or_else(|| p.cap.success() && crash.is_none() && san.is_none());
 
     // Prioritize errors ahead of warnings so warnings never crowd out errors.
     p.diagnostics.sort_by_key(|d| match d.level.as_str() {
@@ -364,10 +364,7 @@ fn build_summary(
     }
     if let Some(t) = &p.tests {
         if ok {
-            return format!(
-                "{} passed ({} passed, {} ignored).",
-                p.action, t.passed, t.ignored
-            );
+            return format!("{} passed ({} passed, {} ignored).", p.action, t.passed, t.ignored);
         }
         if t.failed > 0 {
             let first = t
@@ -375,20 +372,13 @@ fn build_summary(
                 .first()
                 .map(|f| format!(" First failure: {}", f.name))
                 .unwrap_or_default();
-            return format!(
-                "{} failed ({} failed, {} passed).{first}",
-                p.action, t.failed, t.passed
-            );
+            return format!("{} failed ({} failed, {} passed).{first}", p.action, t.failed, t.passed);
         }
         // Test runner exited non-zero without recording a failed test (e.g. SIGABRT/SIGSEGV crash).
         let detail = first_error_line(&[&p.stderr, &p.stdout])
             .map(|l| format!(": {}", clip_line(&l, 160)))
             .unwrap_or_default();
-        let code = p
-            .cap
-            .code()
-            .map(|c| format!("; exit {c}"))
-            .unwrap_or_default();
+        let code = p.cap.code().map(|c| format!("; exit {c}")).unwrap_or_default();
         return format!(
             "{} failed abnormally ({} passed before failure{code}){detail}",
             p.action, t.passed
@@ -423,11 +413,7 @@ fn build_summary(
     let detail = first_error_line(&[&p.stderr, &p.stdout])
         .map(|l| format!(": {}", clip_line(&l, 160)))
         .unwrap_or_default();
-    let code = p
-        .cap
-        .code()
-        .map(|c| format!(" (exit {c})"))
-        .unwrap_or_default();
+    let code = p.cap.code().map(|c| format!(" (exit {c})")).unwrap_or_default();
     format!("{} failed{code}{detail}", p.action)
 }
 
@@ -604,14 +590,20 @@ pub struct CcBuildRequest {
 
 fn is_cpp_source(path: &Path) -> bool {
     matches!(
-        path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
         Some("cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "ixx" | "cppm")
     )
 }
 
 fn is_nasm_source(path: &Path) -> bool {
     matches!(
-        path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
         Some("asm" | "nasm")
     )
 }
@@ -818,7 +810,11 @@ fn compile_nasm_files(
             tmp.path().join(format!("{stem}_{idx}.o"))
         } else if nasm_files.len() == 1 && cc_files.is_empty() {
             if let Some(p) = req.output.clone().or_else(|| extra_out.clone()) {
-                if p.is_absolute() { p } else { req.workspace.join(p) }
+                if p.is_absolute() {
+                    p
+                } else {
+                    req.workspace.join(p)
+                }
             } else {
                 asm.with_extension("o")
             }
@@ -826,13 +822,7 @@ fn compile_nasm_files(
             asm.with_extension("o")
         };
 
-        let mut nasm_args = vec![
-            "-f".into(),
-            "elf64".into(),
-            "-g".into(),
-            "-F".into(),
-            "dwarf".into(),
-        ];
+        let mut nasm_args = vec!["-f".into(), "elf64".into(), "-g".into(), "-F".into(), "dwarf".into()];
         // Forward preprocessor/include flags (`-I`, `-D`) to NASM so `%include` and macros work.
         let mut extra_it = req.extra_args.iter();
         while let Some(arg) = extra_it.next() {
@@ -845,11 +835,7 @@ fn compile_nasm_files(
                 nasm_args.push(arg.clone());
             }
         }
-        nasm_args.extend([
-            asm.display().to_string(),
-            "-o".into(),
-            obj.display().to_string(),
-        ]);
+        nasm_args.extend([asm.display().to_string(), "-o".into(), obj.display().to_string()]);
         last_cmd = full_command(&nasm, &nasm_args);
         all_cmds.push(last_cmd.clone());
         let mut cmd = Command::new(&nasm);
@@ -891,7 +877,14 @@ fn compile_nasm_files(
 
     if compile_only && cc_files.is_empty() {
         let mut fake_cmd = Command::new("true");
-        let mut cap = run_cmd(&mut fake_cmd, Duration::from_secs(5), "nasm", None, &BTreeMap::new(), ctx)?;
+        let mut cap = run_cmd(
+            &mut fake_cmd,
+            Duration::from_secs(5),
+            "nasm",
+            None,
+            &BTreeMap::new(),
+            ctx,
+        )?;
         cap.elapsed = started.elapsed();
         absolutize_diagnostics(&mut diagnostics, &[req.workspace.as_path()]);
         let output = (obj_paths.len() == 1).then(|| obj_paths[0].clone());
@@ -923,7 +916,11 @@ fn compile_nasm_files(
     let first = &req.files[0];
     let stem = first.file_stem().and_then(|s| s.to_str()).unwrap_or("a.out");
     let out_path = if let Some(p) = req.output.clone().or_else(|| extra_out.clone()) {
-        if p.is_absolute() { p } else { req.workspace.join(p) }
+        if p.is_absolute() {
+            p
+        } else {
+            req.workspace.join(p)
+        }
     } else {
         first.parent().unwrap_or(&req.workspace).join(stem)
     };
@@ -969,7 +966,11 @@ fn compile_nasm_files(
             args.push(format!("-fsanitize={}", sanitizers.join(",")));
             args.push("-fno-omit-frame-pointer".into());
         }
-        if !req.extra_args.iter().any(|a| matches!(a.as_str(), "-pie" | "-no-pie" | "-shared")) {
+        if !req
+            .extra_args
+            .iter()
+            .any(|a| matches!(a.as_str(), "-pie" | "-no-pie" | "-shared"))
+        {
             args.push("-no-pie".into());
         }
         for f in cc_files {
@@ -989,7 +990,14 @@ fn compile_nasm_files(
 
     let mut link_cmd = Command::new(&linker);
     link_cmd.args(&link_args).current_dir(&req.workspace);
-    let mut cap = run_cmd(&mut link_cmd, req.timeout, &format!("nasm+{tool_name}"), None, &req.env, ctx)?;
+    let mut cap = run_cmd(
+        &mut link_cmd,
+        req.timeout,
+        &format!("nasm+{tool_name}"),
+        None,
+        &req.env,
+        ctx,
+    )?;
     cap.elapsed = started.elapsed();
     let out = clean_text(&cap.stdout);
     let err = clean_text(&cap.stderr);
@@ -1216,7 +1224,9 @@ fn compiler_matches_cache(cached: &str, requested: &str) -> bool {
         .to_ascii_lowercase();
     match requested.trim().to_ascii_lowercase().as_str() {
         "clang" | "clang++" => base.starts_with("clang"),
-        "gcc" | "g++" => base.starts_with("gcc") || base.starts_with("g++") || base.ends_with("-gcc") || base.ends_with("-g++"),
+        "gcc" | "g++" => {
+            base.starts_with("gcc") || base.starts_with("g++") || base.ends_with("-gcc") || base.ends_with("-g++")
+        }
         _ => true,
     }
 }
@@ -1366,7 +1376,9 @@ fn build_cmake_project(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolch
             "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON".into(),
         ];
         if let Some(gen) = desired_generator {
-            let keep_cached = cached_generator.as_deref().is_some_and(|c| c != gen && !req.reconfigure && !compiler_changed);
+            let keep_cached = cached_generator
+                .as_deref()
+                .is_some_and(|c| c != gen && !req.reconfigure && !compiler_changed);
             if !keep_cached {
                 cfg_args.extend(["-G".into(), gen.into()]);
             }
@@ -1416,7 +1428,11 @@ fn build_cmake_project(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolch
             if !req.extra_args.iter().any(|a| a.starts_with("-DCMAKE_EXE_LINKER_FLAGS")) {
                 cfg_args.push(format!("-DCMAKE_EXE_LINKER_FLAGS={sf}"));
             }
-            if !req.extra_args.iter().any(|a| a.starts_with("-DCMAKE_SHARED_LINKER_FLAGS")) {
+            if !req
+                .extra_args
+                .iter()
+                .any(|a| a.starts_with("-DCMAKE_SHARED_LINKER_FLAGS"))
+            {
                 cfg_args.push(format!("-DCMAKE_SHARED_LINKER_FLAGS={sf}"));
             }
         }
@@ -1677,9 +1693,7 @@ fn build_make_project(req: &CcBuildRequest, ctx: &CallContext) -> Result<Toolcha
     }
     let sanitizers = normalize_sanitizers(&req.sanitizers)?;
     let make = require_tool("make")?;
-    let jobs = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
+    let jobs = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let mut args = vec![format!("-j{jobs}")];
     if let Some(target) = &req.target {
         args.push(target.clone());
@@ -2095,7 +2109,9 @@ pub fn run_cc_lint_format(req: &CcLintFormatRequest, ctx: &CallContext) -> Resul
                 },
             ))
         }
-        other => Err(format!("unsupported tool `{other}` (use `clang-format` or `clang-tidy`)")),
+        other => Err(format!(
+            "unsupported tool `{other}` (use `clang-format` or `clang-tidy`)"
+        )),
     }
 }
 
@@ -2143,7 +2159,11 @@ pub fn resolve_program(program: &Path, cwd: &Path) -> Result<PathBuf, String> {
             joined.display()
         ));
     }
-    Err(format!("program not found: {} (checked {})", program.display(), joined.display()))
+    Err(format!(
+        "program not found: {} (checked {})",
+        program.display(),
+        joined.display()
+    ))
 }
 
 pub fn run_program(req: &ProgramRequest, ctx: &CallContext) -> Result<ToolchainRunReport, String> {
@@ -2171,7 +2191,8 @@ pub fn run_program(req: &ProgramRequest, ctx: &CallContext) -> Result<ToolchainR
             let stderr = clean_text(&cap.stderr);
             let mut warnings = Vec::new();
             if stderr.contains("error while loading shared libraries:") {
-                warnings.push("missing shared library detected; inspect with `ldd` or check LD_LIBRARY_PATH/RPATH".into());
+                warnings
+                    .push("missing shared library detected; inspect with `ldd` or check LD_LIBRARY_PATH/RPATH".into());
             }
 
             Ok(finish_report(
@@ -2200,8 +2221,8 @@ pub fn run_program(req: &ProgramRequest, ctx: &CallContext) -> Result<ToolchainR
         }
         "valgrind" => {
             let valgrind = require_tool("valgrind")?;
-            let log_file = tempfile::NamedTempFile::new()
-                .map_err(|e| format!("failed to create valgrind log file: {e}"))?;
+            let log_file =
+                tempfile::NamedTempFile::new().map_err(|e| format!("failed to create valgrind log file: {e}"))?;
             let log_path = log_file.path().to_path_buf();
             let mut vg_args: Vec<String> = vec![
                 "--leak-check=full".into(),
@@ -2232,7 +2253,8 @@ pub fn run_program(req: &ProgramRequest, ctx: &CallContext) -> Result<ToolchainR
             absolutize_diagnostics(&mut diagnostics, &[req.cwd.as_path()]);
             let mut warnings = vg.leak_summary;
             if stderr.contains("error while loading shared libraries:") {
-                warnings.push("missing shared library detected; inspect with `ldd` or check LD_LIBRARY_PATH/RPATH".into());
+                warnings
+                    .push("missing shared library detected; inspect with `ldd` or check LD_LIBRARY_PATH/RPATH".into());
             }
             let has_vg_err = vg.error_count > 0 || !diagnostics.is_empty();
             let issue_override = has_vg_err.then(|| {
@@ -2247,7 +2269,8 @@ pub fn run_program(req: &ProgramRequest, ctx: &CallContext) -> Result<ToolchainR
                 }
                 stderr.push_str(&clean_text(&raw_log));
             }
-            let ok_override = Some(cap.success() && !has_vg_err && cap.status.and_then(describe_crash_status).is_none());
+            let ok_override =
+                Some(cap.success() && !has_vg_err && cap.status.and_then(describe_crash_status).is_none());
             Ok(finish_report(
                 ctx,
                 RunParts {
@@ -2274,8 +2297,8 @@ pub fn run_program(req: &ProgramRequest, ctx: &CallContext) -> Result<ToolchainR
         }
         "strace" => {
             let strace = require_tool("strace")?;
-            let trace_file = tempfile::NamedTempFile::new()
-                .map_err(|e| format!("failed to create strace log file: {e}"))?;
+            let trace_file =
+                tempfile::NamedTempFile::new().map_err(|e| format!("failed to create strace log file: {e}"))?;
             let trace_path = trace_file.path().to_path_buf();
             let mut st_args: Vec<String> = vec![
                 "-f".into(),
@@ -2310,7 +2333,8 @@ pub fn run_program(req: &ProgramRequest, ctx: &CallContext) -> Result<ToolchainR
             }
             let mut warnings = Vec::new();
             if stderr.contains("error while loading shared libraries:") {
-                warnings.push("missing shared library detected; inspect with `ldd` or check LD_LIBRARY_PATH/RPATH".into());
+                warnings
+                    .push("missing shared library detected; inspect with `ldd` or check LD_LIBRARY_PATH/RPATH".into());
             }
             Ok(finish_report(
                 ctx,
@@ -2386,7 +2410,10 @@ pub struct DebugReport {
 }
 
 fn escape_lldb_arg(s: &str) -> String {
-    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '=')) {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '='))
+    {
         return s.to_string();
     }
     format!("\"{}\"", s.replace('\\', r"\\").replace('"', "\\\""))
@@ -2575,7 +2602,8 @@ fn is_rust_binary(exe: &Path) -> bool {
     if f.read_exact(&mut buf).is_err() {
         return false;
     }
-    buf.windows(b"rust_eh_personality".len()).any(|w| w == b"rust_eh_personality")
+    buf.windows(b"rust_eh_personality".len())
+        .any(|w| w == b"rust_eh_personality")
         || buf.windows(b"rustc/".len()).any(|w| w == b"rustc/")
 }
 
@@ -2663,7 +2691,14 @@ pub fn run_debug(req: &DebugRequest, ctx: &CallContext) -> Result<DebugReport, S
         (String::new(), !transcript_full.trim().is_empty())
     };
 
-    let summary = debug_summary(&outcome, ok, cap.timed_out(), cap.cancelled, req.timeout, &transcript_full);
+    let summary = debug_summary(
+        &outcome,
+        ok,
+        cap.timed_out(),
+        cap.cancelled,
+        req.timeout,
+        &transcript_full,
+    );
     Ok(DebugReport {
         ok,
         summary,
@@ -2911,7 +2946,10 @@ mod tests {
         let rep = run_cc_build(&req, &CallContext::default()).unwrap();
         assert!(rep.ok, "{}", rep.summary);
         assert!(compiler_matches_cache(&cached("CMAKE_C_COMPILER"), "gcc"));
-        assert_eq!((cached("FOO").as_str(), cached("CMAKE_BUILD_TYPE").as_str()), ("ON", "Release"));
+        assert_eq!(
+            (cached("FOO").as_str(), cached("CMAKE_BUILD_TYPE").as_str()),
+            ("ON", "Release")
+        );
         assert_eq!(configured_cmake_build_type(&req).as_deref(), Some("Release"));
 
         // An explicit compiler switch needs a new cache, but keeps the user's options.
@@ -2919,13 +2957,18 @@ mod tests {
         let rep = run_cc_build(&req, &CallContext::default()).unwrap();
         assert!(rep.ok, "{}", rep.summary);
         assert!(compiler_matches_cache(&cached("CMAKE_C_COMPILER"), "clang"));
-        assert_eq!((cached("FOO").as_str(), cached("CMAKE_BUILD_TYPE").as_str()), ("ON", "Release"));
+        assert_eq!(
+            (cached("FOO").as_str(), cached("CMAKE_BUILD_TYPE").as_str()),
+            ("ON", "Release")
+        );
     }
 
     #[test]
     fn has_sanitizer_flag_catches_cmake_wrapped_flags() {
         assert!(has_sanitizer_flag(&["-fsanitize=address".into()]));
-        assert!(has_sanitizer_flag(&["-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined".into()]));
+        assert!(has_sanitizer_flag(&[
+            "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined".into()
+        ]));
         assert!(!has_sanitizer_flag(&["-O2".into()]));
     }
 
@@ -3022,7 +3065,10 @@ mod tests {
         )
         .unwrap();
         assert!(direct.ok, "{direct:?}");
-        assert!(direct.stdout.contains("IN=stdin_ok") && direct.stdout.contains("ENV=from_anvil_42"), "{direct:?}");
+        assert!(
+            direct.stdout.contains("IN=stdin_ok") && direct.stdout.contains("ENV=from_anvil_42"),
+            "{direct:?}"
+        );
 
         // 2. Strace runner extracts failed openat while keeping stdout clean.
         if find_tool("strace").is_some() {
@@ -3069,7 +3115,10 @@ mod tests {
             .unwrap();
             assert!(!vg.ok, "valgrind leak must fail ok: {vg:?}");
             assert!(vg.crash.as_deref().unwrap_or("").starts_with("Valgrind:"), "{vg:?}");
-            assert!(vg.diagnostics.iter().any(|d| d.code.as_deref() == Some("valgrind")), "{vg:?}");
+            assert!(
+                vg.diagnostics.iter().any(|d| d.code.as_deref() == Some("valgrind")),
+                "{vg:?}"
+            );
         }
 
         // 4. debug_run forwards stdin + env and surfaces unresolved_breakpoints.
@@ -3077,7 +3126,10 @@ mod tests {
             if find_tool(dbg_name).is_none() {
                 continue;
             }
-            let verbose_ctx = CallContext { verbose: true, ..CallContext::default() };
+            let verbose_ctx = CallContext {
+                verbose: true,
+                ..CallContext::default()
+            };
             let rep = run_debug(
                 &DebugRequest {
                     program: bin.clone(),
@@ -3094,8 +3146,15 @@ mod tests {
             )
             .unwrap();
             assert!(rep.ok, "{dbg_name}: {rep:?}");
-            assert!(!rep.unresolved_breakpoints.is_empty(), "{dbg_name} missed unresolved bp: {rep:?}");
-            assert!(rep.summary.contains("unresolved breakpoint"), "{dbg_name}: {}", rep.summary);
+            assert!(
+                !rep.unresolved_breakpoints.is_empty(),
+                "{dbg_name} missed unresolved bp: {rep:?}"
+            );
+            assert!(
+                rep.summary.contains("unresolved breakpoint"),
+                "{dbg_name}: {}",
+                rep.summary
+            );
             assert!(
                 rep.transcript.contains("IN=dbg_in") && rep.transcript.contains("ENV=from_anvil_42"),
                 "{dbg_name} did not forward stdin/env: {}",
@@ -3154,7 +3213,10 @@ mod tests {
                 &ctx,
             )
             .unwrap();
-            assert!(!run.ok && run.crash.as_deref().unwrap_or("").contains("AddressSanitizer"), "{run:?}");
+            assert!(
+                !run.ok && run.crash.as_deref().unwrap_or("").contains("AddressSanitizer"),
+                "{run:?}"
+            );
         }
         if find_tool("gcc").is_some() {
             let tmp = tempfile::tempdir().unwrap();
@@ -3223,7 +3285,11 @@ mod tests {
             )
             .unwrap();
             assert!(b.ok, "{b:?}");
-            assert_eq!(b.commands.len(), 2, "verbose NASM build should include assemble + link commands: {b:?}");
+            assert_eq!(
+                b.commands.len(),
+                2,
+                "verbose NASM build should include assemble + link commands: {b:?}"
+            );
             assert!(b.commands[0][0].contains("nasm"), "{b:?}");
             let r = run_program(
                 &ProgramRequest {
@@ -3316,7 +3382,10 @@ mod tests {
             )
             .unwrap();
             assert!(b.ok, "{b:?}");
-            assert!(b.refresh_clangd, "initial CMake configure should trigger clangd refresh");
+            assert!(
+                b.refresh_clangd,
+                "initial CMake configure should trigger clangd refresh"
+            );
             assert!(
                 b.compile_commands
                     .as_ref()
@@ -3330,8 +3399,11 @@ mod tests {
         if find_tool("gcc").is_some() {
             let tmp = tempfile::tempdir().unwrap();
             let src = tmp.path().join("undef.c");
-            std::fs::write(&src, "extern void missing_sym(void); int main(void) { missing_sym(); return 0; }\n")
-                .unwrap();
+            std::fs::write(
+                &src,
+                "extern void missing_sym(void); int main(void) { missing_sym(); return 0; }\n",
+            )
+            .unwrap();
             let rep = run_cc_build(
                 &CcBuildRequest {
                     workspace: tmp.path().to_path_buf(),

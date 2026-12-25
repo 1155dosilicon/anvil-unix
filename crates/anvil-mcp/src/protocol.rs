@@ -225,22 +225,20 @@ fn serve_stdio_with_grace<R: BufRead + Send, W: Write + Send>(
             Ok(())
         };
 
-        let finish_one = |fin: FinishedCall,
-                          in_flight: &mut Vec<InFlightCall>,
-                          writer: &Shared<'_, W>|
-         -> io::Result<()> {
-            if let Some(pos) = in_flight.iter().position(|c| c.id == fin.id) {
-                in_flight.remove(pos);
-            }
-            // A cancelled request gets no response (MCP spec).
-            if !fin.cancel.load(Ordering::Relaxed) {
-                if let Err(e) = write_msg(writer, &tool_result(fin.id, &fin.outcome)) {
-                    cancel_all(in_flight);
-                    return Err(e);
+        let finish_one =
+            |fin: FinishedCall, in_flight: &mut Vec<InFlightCall>, writer: &Shared<'_, W>| -> io::Result<()> {
+                if let Some(pos) = in_flight.iter().position(|c| c.id == fin.id) {
+                    in_flight.remove(pos);
                 }
-            }
-            Ok(())
-        };
+                // A cancelled request gets no response (MCP spec).
+                if !fin.cancel.load(Ordering::Relaxed) {
+                    if let Err(e) = write_msg(writer, &tool_result(fin.id, &fin.outcome)) {
+                        cancel_all(in_flight);
+                        return Err(e);
+                    }
+                }
+                Ok(())
+            };
 
         loop {
             flush_progress(&progress_rx, &in_flight, &writer)?;
@@ -278,8 +276,7 @@ fn serve_stdio_with_grace<R: BufRead + Send, W: Write + Send>(
                         if let Some(call) = parse_tool_call(l) {
                             let read_only = registry.is_concurrent_read_only(&call.name, &call.args);
                             let can_start = if read_only {
-                                in_flight.len() < MAX_CONCURRENT_READS
-                                    && in_flight.iter().all(|c| c.is_read_only)
+                                in_flight.len() < MAX_CONCURRENT_READS && in_flight.iter().all(|c| c.is_read_only)
                             } else {
                                 in_flight.is_empty()
                             };
@@ -288,21 +285,14 @@ fn serve_stdio_with_grace<R: BufRead + Send, W: Write + Send>(
                             }
                             let _ = queue.pop_front();
                             // Drop call if a pre-queued `notifications/cancelled` already targets it.
-                            if let Some(pos) = queue.iter().position(|queued| {
-                                matches!(queued, Incoming::Line(ql) if cancels(ql, &call.id))
-                            }) {
+                            if let Some(pos) = queue
+                                .iter()
+                                .position(|queued| matches!(queued, Incoming::Line(ql) if cancels(ql, &call.id)))
+                            {
                                 queue.remove(pos);
                                 continue;
                             }
-                            spawn_tool_call(
-                                scope,
-                                registry,
-                                call,
-                                read_only,
-                                &done_tx,
-                                &progress_tx,
-                                &mut in_flight,
-                            );
+                            spawn_tool_call(scope, registry, call, read_only, &done_tx, &progress_tx, &mut in_flight);
                         } else {
                             let Some(Incoming::Line(line)) = queue.pop_front() else {
                                 unreachable!();
@@ -739,7 +729,10 @@ mod tests {
         // Ids 1..=4 must all finish BEFORE the mutating barrier id 5, and id 6 after id 5.
         let pos5 = ids.iter().position(|&id| id == 5).unwrap();
         let pos6 = ids.iter().position(|&id| id == 6).unwrap();
-        assert_eq!(pos5, 4, "barrier id 5 must wait for all 4 preceding read-only calls: {ids:?}");
+        assert_eq!(
+            pos5, 4,
+            "barrier id 5 must wait for all 4 preceding read-only calls: {ids:?}"
+        );
         assert_eq!(pos6, 5, "post-barrier call id 6 must run after id 5: {ids:?}");
     }
 }

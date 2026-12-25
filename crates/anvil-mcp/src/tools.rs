@@ -8,14 +8,14 @@ use anvil_agents::{detect_all, skills as agent_skills, AgentContext};
 use anvil_core::doctor::run_system_doctor;
 use anvil_core::{AnvilLayout, EnvMode};
 use anvil_lsp::{
-    attach_location_snippets, clean_posix_path, resolve_symbol_column, CallDirection, CallHierarchyEntry,
-    LanguageKind, LocationItem, LspPool, SymbolItem,
+    attach_location_snippets, clean_posix_path, resolve_symbol_column, CallDirection, CallHierarchyEntry, LanguageKind,
+    LocationItem, LspPool, SymbolItem,
 };
 use serde_json::{json, Value};
 
 use crate::toolchain::{
-    configured_cmake_build_type, run_cargo, run_cc_build, run_cc_lint_format, run_cc_test, run_debug, run_program, CallContext, CargoRequest,
-    CcBuildRequest, CcLintFormatRequest, CcTestRequest, DebugRequest, ProgramRequest,
+    configured_cmake_build_type, run_cargo, run_cc_build, run_cc_lint_format, run_cc_test, run_debug, run_program,
+    CallContext, CargoRequest, CcBuildRequest, CcLintFormatRequest, CcTestRequest, DebugRequest, ProgramRequest,
 };
 
 /// Default location results kept for `lsp_references` and `lsp_implementation`.
@@ -85,10 +85,7 @@ fn compact_doc_symbol(sym: &mut SymbolItem) {
 
 /// Filter and rank document symbols against a user `query` (exact > prefix > substring on name/container).
 fn filter_doc_symbols(symbols: Vec<SymbolItem>, query: &str) -> Vec<SymbolItem> {
-    let q = query
-        .trim()
-        .trim_matches(|c| c == '#' || c == '*')
-        .to_lowercase();
+    let q = query.trim().trim_matches(|c| c == '#' || c == '*').to_lowercase();
     if q.is_empty() {
         return symbols;
     }
@@ -158,10 +155,7 @@ fn rank_workspace_symbols(
     }
     // Strip rust-analyzer workspace-symbol modifiers (`#` for all symbols, `*` for deps)
     // so ranking still prefers exact/prefix/substring matches on the actual identifier.
-    let q = query
-        .trim()
-        .trim_matches(|c| c == '#' || c == '*')
-        .to_lowercase();
+    let q = query.trim().trim_matches(|c| c == '#' || c == '*').to_lowercase();
     let in_ws = |s: &anvil_lsp::SymbolItem| {
         s.file.as_deref().is_some_and(|f| {
             let fk = path_key(f);
@@ -957,7 +951,8 @@ impl ToolRegistry {
         let col_opt = match args.get("col") {
             None | Some(Value::Null) => None,
             Some(_) => Some(
-                u32_arg(args, "col").ok_or_else(|| "invalid 1-based parameter `col` (expected integer >= 1)".to_string())?,
+                u32_arg(args, "col")
+                    .ok_or_else(|| "invalid 1-based parameter `col` (expected integer >= 1)".to_string())?,
             ),
         };
         let occ_opt = match args.get("occurrence") {
@@ -1104,7 +1099,10 @@ impl ToolRegistry {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
-        match self.lsp.type_definition_with_cancel(&path, line, col, Some(&ctx.cancel)) {
+        match self
+            .lsp
+            .type_definition_with_cancel(&path, line, col, Some(&ctx.cancel))
+        {
             Ok(mut locations) => {
                 attach_location_snippets(&mut locations);
                 let total = locations.len();
@@ -1365,9 +1363,7 @@ impl ToolRegistry {
             args.get("apply").filter(|v| !v.is_null()),
         ) {
             (Some(_), Some(_)) => {
-                return ToolCallOutcome::err(
-                    "pass either `action_index` or its alias `apply`, not both",
-                );
+                return ToolCallOutcome::err("pass either `action_index` or its alias `apply`, not both");
             }
             (Some(v), None) => Some(("action_index", v)),
             (None, Some(v)) => Some(("apply", v)),
@@ -1567,7 +1563,9 @@ fn env_map_checked(args: &Value, key: &str) -> Result<BTreeMap<String, String>, 
             }
             Ok(out)
         }
-        Some(_) => Err(format!("invalid parameter `{key}`: expected an object mapping strings to strings")),
+        Some(_) => Err(format!(
+            "invalid parameter `{key}`: expected an object mapping strings to strings"
+        )),
     }
 }
 
@@ -1579,11 +1577,7 @@ fn string_vec_checked(args: &Value, key: &str) -> Result<Vec<String>, String> {
             for item in arr {
                 match item.as_str() {
                     Some(s) => out.push(s.to_string()),
-                    None => {
-                        return Err(format!(
-                            "invalid parameter `{key}`: every element must be a string"
-                        ))
-                    }
+                    None => return Err(format!("invalid parameter `{key}`: every element must be a string")),
                 }
             }
             Ok(out)
@@ -1699,10 +1693,7 @@ mod tests {
             compact_doc_symbol(sym);
             assert!(sym.file.is_none(), "document symbols must omit redundant file");
         }
-        assert_eq!(
-            docs[0].detail.as_deref(),
-            Some("fn( a: usize, b: usize, ) -> usize")
-        );
+        assert_eq!(docs[0].detail.as_deref(), Some("fn( a: usize, b: usize, ) -> usize"));
         let clipped = docs[1].detail.as_deref().unwrap();
         assert!(clipped.ends_with('…') && clipped.chars().count() == MAX_SYMBOL_DETAIL_CHARS);
 
@@ -1766,12 +1757,12 @@ mod tests {
         assert!(both_idx.is_error);
         assert!(both_idx.payload["error"].as_str().unwrap().contains("not both"));
 
-        let bad_extra = registry.call_tool(
-            "rust_cargo",
-            &json!({ "action": "check", "extra_args": "--all" }),
-        );
+        let bad_extra = registry.call_tool("rust_cargo", &json!({ "action": "check", "extra_args": "--all" }));
         assert!(bad_extra.is_error);
-        assert!(bad_extra.payload["error"].as_str().unwrap().contains("array of strings"));
+        assert!(bad_extra.payload["error"]
+            .as_str()
+            .unwrap()
+            .contains("array of strings"));
 
         // lsp_symbols({}) without `file` or `query` returns a clear usage error.
         let sym = registry.call_tool("lsp_symbols", &json!({}));
@@ -1818,11 +1809,7 @@ mod tests {
         // Schemas expose all new tools and parameters.
         let tools = registry.list_tools();
         let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
-        for name in [
-            "lsp_implementation",
-            "lsp_type_definition",
-            "lsp_call_hierarchy",
-        ] {
+        for name in ["lsp_implementation", "lsp_type_definition", "lsp_call_hierarchy"] {
             assert!(tools.iter().any(|t| t["name"] == name), "missing tool {name}");
             assert!(
                 tool(name)["inputSchema"]["properties"]["symbol"].is_object(),
@@ -1950,7 +1937,11 @@ mod tests {
         // 3. Re-query diagnostics: clangd now sees inc/greeter.hpp with zero errors!
         let after = registry.call_tool("lsp_diagnostics", &json!({ "file": "src/main.cpp" }));
         assert!(!after.is_error, "{:?}", after.payload);
-        assert_eq!(after.payload["error_count"], 0, "clangd must reload compile_commands after cc_build: {}", after.payload);
+        assert_eq!(
+            after.payload["error_count"], 0,
+            "clangd must reload compile_commands after cc_build: {}",
+            after.payload
+        );
 
         // 4. `lsp_definition` using `symbol` (no `col`!) returns a `snippet`.
         let def = registry.call_tool(
@@ -1974,7 +1965,9 @@ mod tests {
         assert!(!tdef.is_error, "{}", tdef.payload);
         let tlocs = tdef.payload["locations"].as_array().unwrap();
         assert!(
-            tlocs.iter().any(|l| l["snippet"].as_str().unwrap_or("").contains("FormalGreeter")),
+            tlocs
+                .iter()
+                .any(|l| l["snippet"].as_str().unwrap_or("").contains("FormalGreeter")),
             "{}",
             tdef.payload
         );
@@ -1987,7 +1980,9 @@ mod tests {
         assert!(!imp.is_error, "{}", imp.payload);
         let ilocs = imp.payload["locations"].as_array().unwrap();
         assert!(
-            ilocs.iter().any(|l| l["snippet"].as_str().unwrap_or("").contains("FormalGreeter")),
+            ilocs
+                .iter()
+                .any(|l| l["snippet"].as_str().unwrap_or("").contains("FormalGreeter")),
             "{}",
             imp.payload
         );
@@ -2024,10 +2019,7 @@ mod tests {
         );
 
         // 8. `lsp_symbols` with `file` + `query` filters document symbols and omits per-item `file`.
-        let doc_syms = registry.call_tool(
-            "lsp_symbols",
-            &json!({ "file": "src/main.cpp", "query": "call_it" }),
-        );
+        let doc_syms = registry.call_tool("lsp_symbols", &json!({ "file": "src/main.cpp", "query": "call_it" }));
         assert!(!doc_syms.is_error, "{}", doc_syms.payload);
         let syms = doc_syms.payload["symbols"].as_array().unwrap();
         assert_eq!(syms.len(), 1, "{}", doc_syms.payload);
@@ -2039,9 +2031,7 @@ mod tests {
 
     #[test]
     fn live_rust_analyzer_workspace_symbols_includes_functions() {
-        if anvil_core::tools::find_tool("rust-analyzer").is_none()
-            || anvil_core::tools::find_tool("cargo").is_none()
-        {
+        if anvil_core::tools::find_tool("rust-analyzer").is_none() || anvil_core::tools::find_tool("cargo").is_none() {
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
@@ -2088,8 +2078,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("loose_c");
         std::fs::create_dir_all(&ws).unwrap();
-        std::fs::write(ws.join("warn.c"), "int main(void) {\n    int unused = 42;\n    return 0;\n}\n").unwrap();
-        std::fs::write(ws.join("missing.c"), "int main(void) {\n    printf(\"hi\\n\");\n    return 0;\n}\n").unwrap();
+        std::fs::write(
+            ws.join("warn.c"),
+            "int main(void) {\n    int unused = 42;\n    return 0;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("missing.c"),
+            "int main(void) {\n    printf(\"hi\\n\");\n    return 0;\n}\n",
+        )
+        .unwrap();
 
         let registry = ToolRegistry::new(
             AnvilLayout::new(tmp.path().join("anvil")),
@@ -2127,7 +2125,10 @@ mod tests {
         assert!(!syms.is_error, "{}", syms.payload);
         if syms.payload["total"].as_u64() == Some(0) {
             assert!(
-                syms.payload["note"].as_str().unwrap_or("").contains("compile_commands.json"),
+                syms.payload["note"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("compile_commands.json"),
                 "{}",
                 syms.payload
             );

@@ -45,8 +45,7 @@ impl AgentPaths {
     }
 
     pub fn real() -> Result<Self> {
-        let home = env_dir("HOME")
-            .ok_or_else(|| AgentError::Environment("the user home directory ($HOME)".into()))?;
+        let home = env_dir("HOME").ok_or_else(|| AgentError::Environment("the user home directory ($HOME)".into()))?;
         let config_home = env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
         Ok(Self {
             config_home,

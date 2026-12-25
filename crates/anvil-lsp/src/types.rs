@@ -315,9 +315,9 @@ pub fn attach_location_snippets(locations: &mut [LocationItem]) {
         if loc.snippet.is_some() || loc.line == 0 {
             continue;
         }
-        let lines = cache.entry(loc.file.clone()).or_insert_with(|| {
-            read_text_lossy(&loc.file).map(|t| t.lines().map(str::to_string).collect())
-        });
+        let lines = cache
+            .entry(loc.file.clone())
+            .or_insert_with(|| read_text_lossy(&loc.file).map(|t| t.lines().map(str::to_string).collect()));
         if let Some(lines) = lines {
             if let Some(raw) = lines.get((loc.line - 1) as usize) {
                 loc.snippet = clip_snippet(raw);
@@ -405,10 +405,7 @@ pub fn resolve_symbol_column(
         let preview = clip_snippet(line_text).unwrap_or_else(|| "<empty line>".into());
         let mut nearby: Vec<u32> = Vec::new();
         for delta in 1..=5u32 {
-            for cand in [line.checked_sub(delta), line.checked_add(delta)]
-                .into_iter()
-                .flatten()
-            {
+            for cand in [line.checked_sub(delta), line.checked_add(delta)].into_iter().flatten() {
                 if cand >= 1 {
                     if let Some(cand_line) = lines.get((cand - 1) as usize) {
                         if !find_symbol_byte_offsets(cand_line.trim_end_matches('\r'), symbol).is_empty() {
@@ -423,12 +420,7 @@ pub fn resolve_symbol_column(
         let hint = if nearby.is_empty() {
             String::new()
         } else {
-            let list = nearby
-                .iter()
-                .take(3)
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
+            let list = nearby.iter().take(3).map(u32::to_string).collect::<Vec<_>>().join(", ");
             format!("; found on nearby line(s): {list}")
         };
         return Err(format!(
@@ -450,10 +442,7 @@ pub fn resolve_symbol_column(
             )
         })
     } else if let Some(hint) = hint_col {
-        Ok(*cols
-            .iter()
-            .min_by_key(|&&c| c.abs_diff(hint))
-            .expect("non-empty cols"))
+        Ok(*cols.iter().min_by_key(|&&c| c.abs_diff(hint)).expect("non-empty cols"))
     } else {
         Ok(cols[0])
     }
@@ -566,7 +555,11 @@ mod tests {
     fn workspace_root_ignores_commented_workspace_and_respects_local_cmake() {
         // Commented `# [workspace]` in parent Cargo.toml must not hijack child crate.
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("Cargo.toml"), "# [workspace]\n[package]\nname = \"outer\"\n").unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "# [workspace]\n[package]\nname = \"outer\"\n",
+        )
+        .unwrap();
         let inner = dir.path().join("inner");
         std::fs::create_dir_all(inner.join("src")).unwrap();
         std::fs::write(inner.join("Cargo.toml"), "[package]\nname = \"inner\"\n").unwrap();

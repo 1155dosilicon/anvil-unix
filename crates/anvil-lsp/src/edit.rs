@@ -302,15 +302,13 @@ impl EditPolicy {
             return false;
         };
         self.roots.iter().any(|r| {
-            comparable(r)
-                .filter(|r| !r.is_empty())
-                .is_some_and(|r| {
-                    if r == "/" {
-                        p.starts_with('/') && p.len() > 1
-                    } else {
-                        p.starts_with(&format!("{r}/"))
-                    }
-                })
+            comparable(r).filter(|r| !r.is_empty()).is_some_and(|r| {
+                if r == "/" {
+                    p.starts_with('/') && p.len() > 1
+                } else {
+                    p.starts_with(&format!("{r}/"))
+                }
+            })
         })
     }
 

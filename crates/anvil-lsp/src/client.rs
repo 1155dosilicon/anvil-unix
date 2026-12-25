@@ -104,11 +104,7 @@ impl SharedState {
             None
         } else {
             let text = String::from_utf8_lossy(&raw);
-            let lines: Vec<&str> = text
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .collect();
+            let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
             if lines.is_empty() {
                 None
             } else {
@@ -454,8 +450,7 @@ impl LspClient {
         let uri = path_to_uri(file)?;
         // Tolerate legacy non-UTF-8 bytes (e.g. Latin-1 comments in C/C++ files).
         let bytes = std::fs::read(file)?;
-        let raw_text = String::from_utf8(bytes)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        let raw_text = String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
         let content = without_bom(raw_text);
         // Hold `open_docs` across `notify` so concurrent calls never send `didChange` before `didOpen`.
         // `reader_loop` never touches `open_docs`, so lock order is strictly `open_docs -> stdin`.
@@ -823,10 +818,7 @@ impl LspClient {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<CallHierarchyEntry>> {
-        let caller_file = raw_item
-            .get("uri")
-            .and_then(Value::as_str)
-            .and_then(uri_to_path);
+        let caller_file = raw_item.get("uri").and_then(Value::as_str).and_then(uri_to_path);
         let val = self.request_with_cancel(
             "callHierarchy/outgoingCalls",
             json!({ "item": raw_item }),
@@ -1627,10 +1619,11 @@ fn parse_symbol_information(val: &Value) -> Option<SymbolItem> {
         .map(str::to_string);
     let loc = val.get("location").and_then(parse_one_location);
     // LSP 3.17 `WorkspaceSymbol` may omit `range` and provide only `location.uri`.
-    let file = loc
-        .as_ref()
-        .map(|l| l.file.clone())
-        .or_else(|| val.pointer("/location/uri").and_then(Value::as_str).and_then(uri_to_path));
+    let file = loc.as_ref().map(|l| l.file.clone()).or_else(|| {
+        val.pointer("/location/uri")
+            .and_then(Value::as_str)
+            .and_then(uri_to_path)
+    });
     Some(SymbolItem {
         name,
         kind,

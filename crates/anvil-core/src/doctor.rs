@@ -130,9 +130,7 @@ fn probe_version(path: &Path, args: &[&str]) -> ProbeResult {
         Err(e) => return ProbeResult::Failed(format!("failed to execute: {e}")),
     };
     if !cap.success() {
-        let detail = cap
-            .first_line()
-            .unwrap_or_else(|| cap.describe_failure());
+        let detail = cap.first_line().unwrap_or_else(|| cap.describe_failure());
         return ProbeResult::Failed(detail);
     }
     ProbeResult::Ok(extract_version_line(&cap.stdout, &cap.stderr))
@@ -286,7 +284,10 @@ fn smoke_c(dir: &Path) -> SmokeCheck {
         Ok(out) if out == "anvil-c-ok" => SmokeCheck {
             name: "c".into(),
             status: SmokeStatus::Passed,
-            detail: format!("compiled and ran with {}", cc.file_name().unwrap_or_default().to_string_lossy()),
+            detail: format!(
+                "compiled and ran with {}",
+                cc.file_name().unwrap_or_default().to_string_lossy()
+            ),
             elapsed_ms: started.elapsed().as_millis() as u64,
         },
         Ok(out) => SmokeCheck {
@@ -339,7 +340,10 @@ fn smoke_cpp(dir: &Path) -> SmokeCheck {
         Ok(out) if out == "anvil-cpp-3" => SmokeCheck {
             name: "cpp".into(),
             status: SmokeStatus::Passed,
-            detail: format!("compiled and ran with {}", cxx.file_name().unwrap_or_default().to_string_lossy()),
+            detail: format!(
+                "compiled and ran with {}",
+                cxx.file_name().unwrap_or_default().to_string_lossy()
+            ),
             elapsed_ms: started.elapsed().as_millis() as u64,
         },
         Ok(out) => SmokeCheck {
@@ -544,7 +548,11 @@ mod tests {
     fn broken_proxy_fails_version_probe() {
         let tmp = tempfile::tempdir().unwrap();
         let proxy = tmp.path().join("rust-analyzer");
-        fs::write(&proxy, "#!/bin/sh\necho \"error: 'rust-analyzer' is not installed\" >&2\nexit 1\n").unwrap();
+        fs::write(
+            &proxy,
+            "#!/bin/sh\necho \"error: 'rust-analyzer' is not installed\" >&2\nexit 1\n",
+        )
+        .unwrap();
         fs::set_permissions(&proxy, fs::Permissions::from_mode(0o755)).unwrap();
         match probe_version(&proxy, &["--version"]) {
             ProbeResult::Failed(msg) => assert!(msg.contains("not installed"), "{msg}"),
@@ -571,7 +579,11 @@ mod tests {
         assert!(opt.contains(&"clang".to_string()));
 
         // Rust-only setup (rustc + cargo) is healthy.
-        let mut rust_only = vec![mk_check("rustc", true), mk_check("cargo", true), mk_check("clang", false)];
+        let mut rust_only = vec![
+            mk_check("rustc", true),
+            mk_check("cargo", true),
+            mk_check("clang", false),
+        ];
         let (req, _) = evaluate_requirements(&mut rust_only);
         assert!(req.is_empty(), "rust-only should be ok: {req:?}");
 
@@ -581,7 +593,11 @@ mod tests {
         assert_eq!(req, vec!["cargo".to_string()]);
 
         // Zero compilers at all fails doctor.
-        let mut empty = vec![mk_check("clang", false), mk_check("gcc", false), mk_check("rustc", false)];
+        let mut empty = vec![
+            mk_check("clang", false),
+            mk_check("gcc", false),
+            mk_check("rustc", false),
+        ];
         let (req, _) = evaluate_requirements(&mut empty);
         assert!(!req.is_empty());
     }

@@ -313,10 +313,7 @@ fn run(cli: Cli) -> Result<bool> {
                     println!("{}", serde_json::to_string_pretty(&agents)?);
                 } else {
                     for a in &agents {
-                        println!(
-                            "{:<14} detected={:<5} configured={:<5}",
-                            a.id, a.detected, a.configured
-                        );
+                        println!("{:<14} detected={:<5} configured={:<5}", a.id, a.detected, a.configured);
                         for p in a.problems() {
                             eprintln!("  warning: {p}");
                         }
@@ -348,7 +345,9 @@ fn run(cli: Cli) -> Result<bool> {
                     println!("{}", serde_json::to_string_pretty(&reports)?);
                 } else {
                     if reports.is_empty() {
-                        println!("No supported agents detected (pass `--all` or `--only <agent>` to configure anyway).");
+                        println!(
+                            "No supported agents detected (pass `--all` or `--only <agent>` to configure anyway)."
+                        );
                     } else {
                         println!("Configured {} agent(s):", reports.len());
                         for r in &reports {

@@ -408,6 +408,9 @@ mod tests {
         // Ordinary exit codes (0, 1, 130=SIGINT) are not misclassified as crashes.
         assert_eq!(describe_crash_status(ExitStatus::from_raw(0)), None);
         assert_eq!(describe_crash_status(ExitStatus::from_raw(1 << 8)), None);
-        assert_eq!(describe_crash_status(ExitStatus::from_raw((128 + libc::SIGINT) << 8)), None);
+        assert_eq!(
+            describe_crash_status(ExitStatus::from_raw((128 + libc::SIGINT) << 8)),
+            None
+        );
     }
 }

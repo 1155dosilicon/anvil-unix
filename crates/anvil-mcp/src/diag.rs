@@ -726,8 +726,8 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
                     }
                 }
                 GnuLdLine::Diag(mut d) => {
-                    let attach_ctx = d.message.starts_with("undefined reference")
-                        || d.message.starts_with("multiple definition");
+                    let attach_ctx =
+                        d.message.starts_with("undefined reference") || d.message.starts_with("multiple definition");
                     if attach_ctx {
                         if let Some(ctx) = &ld_context {
                             d.push_note(ctx.clone());
@@ -754,8 +754,7 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
     if out.iter().any(|d| d.code.as_deref() == Some("linker")) {
         out.retain(|d| {
             !(d.code.as_deref() == Some("driver")
-                && (d.message.starts_with("linker command failed")
-                    || d.message.starts_with("ld returned ")))
+                && (d.message.starts_with("linker command failed") || d.message.starts_with("ld returned ")))
         });
     }
     for d in &mut out {
@@ -786,7 +785,10 @@ pub fn linker_error_hints(text: &str) -> Vec<String> {
     }
 
     // 2. Common POSIX standard library flags omitted (`-lm`, `-pthread`, `-ldl`).
-    let math_syms = ["`sin'", "`cos'", "`tan'", "`sqrt'", "`pow'", "`log'", "`exp'", "`floor'", "`ceil'", "`fabs'", " sin", " cos", " sqrt", " pow"];
+    let math_syms = [
+        "`sin'", "`cos'", "`tan'", "`sqrt'", "`pow'", "`log'", "`exp'", "`floor'", "`ceil'", "`fabs'", " sin", " cos",
+        " sqrt", " pow",
+    ];
     if (lower.contains("undefined reference") || lower.contains("undefined symbol"))
         && math_syms.iter().any(|s| lower.contains(s))
     {
@@ -810,13 +812,19 @@ pub fn linker_error_hints(text: &str) -> Vec<String> {
         );
     }
     if lower.contains("recompile with -fpic") || lower.contains("cannot be used when making a pie") {
-        hints.push("hint: object was built without position-independent code: compile with `-fPIC` or link with `-no-pie`".into());
+        hints.push(
+            "hint: object was built without position-independent code: compile with `-fPIC` or link with `-no-pie`"
+                .into(),
+        );
     }
 
     // 4. Output file cannot be written on Unix (`Permission denied`, `Text file busy`, `Is a directory`).
     if is_output_write_error(&lower) {
         if lower.contains("text file busy") {
-            hints.push("hint: output binary is currently running (`ETXTBSY`): stop the running process before relinking".into());
+            hints.push(
+                "hint: output binary is currently running (`ETXTBSY`): stop the running process before relinking"
+                    .into(),
+            );
         } else if lower.contains("is a directory") {
             hints.push("hint: output path is an existing directory: choose a different `-o` / `output` path".into());
         } else {
@@ -829,9 +837,8 @@ pub fn linker_error_hints(text: &str) -> Vec<String> {
 
 /// True when linker output indicates the output binary could not be opened for writing on Unix.
 pub fn is_output_write_error(lower: &str) -> bool {
-    let open_err = lower.contains("cannot open output file")
-        || lower.contains("failed to open")
-        || lower.contains("cannot open ");
+    let open_err =
+        lower.contains("cannot open output file") || lower.contains("failed to open") || lower.contains("cannot open ");
     let cause = lower.contains("permission denied")
         || lower.contains("text file busy")
         || lower.contains("read-only file system")
@@ -1473,9 +1480,7 @@ pub fn parse_lldb(transcript: &str) -> LldbOutcome {
             continue;
         }
         if t.contains("no locations (pending)") || t.contains("Unable to resolve breakpoint to any actual locations") {
-            let label = last_bp_spec
-                .clone()
-                .unwrap_or_else(|| t.to_string());
+            let label = last_bp_spec.clone().unwrap_or_else(|| t.to_string());
             if !out.unresolved_breakpoints.contains(&label) {
                 out.unresolved_breakpoints.push(label);
             }
@@ -2052,7 +2057,10 @@ mod tests {
         let perm = "ld.lld: error: cannot open output file /tmp/out: Permission denied\n";
         let d = parse_clang_diagnostics(perm);
         assert!(d[0].notes.iter().any(|n| n.contains("permissions")), "{d:?}");
-        assert!(!d[0].notes.iter().any(|n| n.contains("Windows Defender") || n.contains("Add-MpPreference")));
+        assert!(!d[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("Windows Defender") || n.contains("Add-MpPreference")));
 
         let busy = "/usr/bin/ld: cannot open output file ./app: Text file busy\n";
         let d = parse_clang_diagnostics(busy);
@@ -2361,7 +2369,10 @@ mod tests {
 
         let gdb_bp = "Function \"ghost_fn\" not defined.\n[Inferior 1 (process 2) exited normally]\n";
         let go = parse_gdb(gdb_bp);
-        assert_eq!(go.unresolved_breakpoints, vec!["Function \"ghost_fn\" not defined.".to_string()]);
+        assert_eq!(
+            go.unresolved_breakpoints,
+            vec!["Function \"ghost_fn\" not defined.".to_string()]
+        );
     }
 
     #[test]
@@ -2405,6 +2416,9 @@ mod tests {
         );
         assert_eq!(compact_sanitizer_report(asan).as_deref(), Some(expected));
         // Ordinary program output is never touched.
-        assert_eq!(compact_sanitizer_report("Shadow bytes around the buggy address:\n  0x1: 00\n"), None);
+        assert_eq!(
+            compact_sanitizer_report("Shadow bytes around the buggy address:\n  0x1: 00\n"),
+            None
+        );
     }
 }

@@ -48,8 +48,8 @@ pub fn path_to_uri(path: &Path) -> Result<String> {
     let abs = if path.is_absolute() {
         clean_posix_path(path)
     } else {
-        let joined = std::path::absolute(path)
-            .map_err(|e| LspError::InvalidPath(format!("{}: {e}", path.display())))?;
+        let joined =
+            std::path::absolute(path).map_err(|e| LspError::InvalidPath(format!("{}: {e}", path.display())))?;
         clean_posix_path(&joined)
     };
 

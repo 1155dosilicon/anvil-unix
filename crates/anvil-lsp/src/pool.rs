@@ -162,7 +162,9 @@ impl LspPool {
             let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
             let keys: Vec<_> = map
                 .iter()
-                .filter(|(_, e)| !e.client.is_alive() || now.saturating_duration_since(e.client.last_used()) >= self.idle_timeout)
+                .filter(|(_, e)| {
+                    !e.client.is_alive() || now.saturating_duration_since(e.client.last_used()) >= self.idle_timeout
+                })
                 .map(|(k, _)| k.clone())
                 .collect();
             keys.iter().filter_map(|k| map.remove(k).map(|e| e.client)).collect()
@@ -790,7 +792,10 @@ impl LspPool {
         // Edits (or refusals) the server pushed back through `workspace/applyEdit`.
         let (pushed, apply_err) = client.take_applied_result();
         for ch in pushed {
-            if !changes.iter().any(|c: &FileChange| c.file == ch.file && c.kind == ch.kind) {
+            if !changes
+                .iter()
+                .any(|c: &FileChange| c.file == ch.file && c.kind == ch.kind)
+            {
                 changes.push(ch);
             }
         }
@@ -844,14 +849,15 @@ impl LspPool {
     fn client_for(&self, kind: LanguageKind, root: &Path) -> Result<Arc<LspClient>> {
         self.evict_stale();
         let key = (kind, pool_root_key(root));
-        let current_cc_dir = (kind == LanguageKind::Cpp).then(|| find_compile_commands_dir(root)).flatten();
+        let current_cc_dir = (kind == LanguageKind::Cpp)
+            .then(|| find_compile_commands_dir(root))
+            .flatten();
         let mut stale_to_shutdown: Option<Arc<LspClient>> = None;
         {
             let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = map.get(&key) {
-                let cc_appeared = kind == LanguageKind::Cpp
-                    && entry.compile_commands_dir.is_none()
-                    && current_cc_dir.is_some();
+                let cc_appeared =
+                    kind == LanguageKind::Cpp && entry.compile_commands_dir.is_none() && current_cc_dir.is_some();
                 if entry.client.is_alive() && !cc_appeared {
                     return Ok(Arc::clone(&entry.client));
                 }
@@ -890,12 +896,7 @@ impl LspPool {
         Ok(active)
     }
 
-    fn resolve_server_command(
-        &self,
-        kind: LanguageKind,
-        _root: &Path,
-        cc_dir: Option<&Path>,
-    ) -> Result<ServerCommand> {
+    fn resolve_server_command(&self, kind: LanguageKind, _root: &Path, cc_dir: Option<&Path>) -> Result<ServerCommand> {
         if let Some(over) = self.overrides.get(&kind) {
             return Ok(over.clone());
         }

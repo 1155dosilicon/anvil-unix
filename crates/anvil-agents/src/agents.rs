@@ -927,7 +927,13 @@ mod tests {
         assert_eq!(fs::read_to_string(&user_skill).unwrap(), "# My custom rust skill\n");
 
         // Removal cleans only anvil's entry and managed skills, leaving `other` and user skill intact.
-        let rem = remove_agent(&ctx, AgentId::Antigravity, RemoveOptions { only_this_install: true });
+        let rem = remove_agent(
+            &ctx,
+            AgentId::Antigravity,
+            RemoveOptions {
+                only_this_install: true,
+            },
+        );
         assert!(rem.ok, "{rem:?}");
         assert_eq!(rem.mcp[0].action, Action::Removed);
         let after = fs::read_to_string(&ag_cfg).unwrap();
