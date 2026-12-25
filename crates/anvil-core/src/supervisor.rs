@@ -232,6 +232,10 @@ pub fn interrupt_traced(root: u32) -> usize {
 /// on to `exec` the command.
 unsafe fn split_supervisor(life: RawFd, report: RawFd) -> io::Result<()> {
     unsafe {
+        // Ignoring SIGCHLD is inherited, and discards the exit status of every child.
+        let mut default: libc::sigaction = std::mem::zeroed();
+        default.sa_sigaction = libc::SIG_DFL;
+        libc::sigaction(libc::SIGCHLD, &default, std::ptr::null_mut());
         // Own session: terminal signals for anvil-unix do not reach it, and the command cannot
         // stop on a `/dev/tty` password prompt nobody can answer.
         libc::setsid();
@@ -487,7 +491,7 @@ unsafe fn read_stat(proc_fd: RawFd, name: *const u8) -> Option<(i32, i32, [u8; C
         if fd < 0 {
             return None;
         }
-        let mut buf = [0u8; 256];
+        let mut buf = [0u8; 512];
         let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
         libc::close(fd);
         let stat = buf.get(..usize::try_from(n).ok()?)?;
@@ -499,12 +503,18 @@ unsafe fn read_stat(proc_fd: RawFd, name: *const u8) -> Option<(i32, i32, [u8; C
             *dst = src;
         }
         let mut rest = stat.get(close + 2..)?.split(|&b| b == b' ');
-        if matches!(rest.next()?, b"Z" | b"X") {
+        let number = |field: &[u8]| {
+            field.iter().fold(0i32, |n, &d| {
+                n.wrapping_mul(10).wrapping_add(i32::from(d.wrapping_sub(b'0')))
+            })
+        };
+        let state = rest.next()?;
+        let ppid = number(rest.next()?);
+        // `Z` is also the state of a process whose main thread ended while others still run.
+        // `num_threads` is the 20th field.
+        if state == b"X" || (state == b"Z" && rest.nth(15).is_none_or(|threads| number(threads) <= 1)) {
             return None;
         }
-        let ppid = rest.next()?.iter().fold(0i32, |n, &d| {
-            n.wrapping_mul(10).wrapping_add(i32::from(d.wrapping_sub(b'0')))
-        });
         Some((pid, ppid, comm))
     }
 }

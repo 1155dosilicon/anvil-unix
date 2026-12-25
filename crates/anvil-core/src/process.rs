@@ -404,7 +404,8 @@ pub fn run_captured(cmd: &mut Command, opts: &RunOptions<'_>) -> io::Result<Capt
     let mut next_tick = started.checked_add(opts.tick_every);
     let mut cancelled = false;
     let mut interrupted = false;
-    let ended = loop {
+    let mut killed = false;
+    let mut ended = loop {
         if let Some(ended) = supervision.wait(Duration::from_millis(15)) {
             break Some(ended);
         }
@@ -419,6 +420,7 @@ pub fn run_captured(cmd: &mut Command, opts: &RunOptions<'_>) -> io::Result<Capt
             }
         }
         if cancelled || expired {
+            killed = true;
             supervision.kill_all();
             break supervision.wait(KILL_WAIT);
         }
@@ -434,6 +436,11 @@ pub fn run_captured(cmd: &mut Command, opts: &RunOptions<'_>) -> io::Result<Capt
             }
         }
     };
+    // Something outside sent a signal to the supervisor, which then killed the command: neither a
+    // timeout nor a cancellation.
+    if let Some(e) = ended.as_mut().filter(|e| !killed && e.status.is_none()) {
+        e.status = Some(ExitStatus::from_raw(libc::SIGKILL));
+    }
     let (status, leftover, survivors) = match ended {
         Some(e) => {
             // A command that ended just as the limit was reached did end by itself.
@@ -595,6 +602,108 @@ mod tests {
             assert_eq!(alive("3003.5"), Vec::<String>::new());
             assert_eq!(other.join().unwrap().stdout, "done\n");
         });
+    }
+
+    /// Runs the ignored test `name` of this module in a process of its own.
+    fn helper(name: &str) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--ignored",
+            "--exact",
+            "--nocapture",
+            &format!("process::tests::{name}"),
+        ])
+        .env("ANVIL_TEST_HELPER", "1");
+        cmd
+    }
+
+    fn is_helper() -> bool {
+        std::env::var_os("ANVIL_TEST_HELPER").is_some()
+    }
+
+    #[test]
+    fn a_background_process_whose_main_thread_ended_is_killed() {
+        let cap = run_with_timeout(&mut helper("helper_main_thread_ends"), Duration::from_secs(20)).unwrap();
+        let pid = cap.stdout.lines().find_map(|l| l.split_once("daemon=")).unwrap().1;
+        assert_eq!(cap.code(), Some(0), "{cap:?}");
+        assert_eq!(cap.leftover.len(), 1, "{cap:?}");
+        assert!(cap.leftover[0].ends_with(&format!("(pid {pid})")), "{cap:?}");
+        // At most the zombie is left, until its new parent reaps it.
+        let threads = std::fs::read_dir(format!("/proc/{pid}/task")).map_or(0, Iterator::count);
+        assert!(threads <= 1, "{threads} threads");
+    }
+
+    #[test]
+    #[ignore = "started by a_background_process_whose_main_thread_ended_is_killed"]
+    fn helper_main_thread_ends() {
+        if !is_helper() {
+            return;
+        }
+        let mut fds = [0; 2];
+        // SAFETY: system calls on memory and descriptors of our own. The forked child has one
+        // thread, its main thread, which ends alone.
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            let pid = libc::fork();
+            if pid == 0 {
+                libc::setsid();
+                thread::spawn(|| loop {
+                    libc::pause();
+                });
+                libc::write(fds[1], [0u8].as_ptr().cast(), 1);
+                libc::syscall(libc::SYS_exit, 0);
+            }
+            assert!(pid > 0);
+            assert_eq!(libc::read(fds[0], [0u8].as_mut_ptr().cast(), 1), 1);
+            while !std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .unwrap()
+                .contains(") Z ")
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            println!("\ndaemon={pid}");
+        }
+    }
+
+    #[test]
+    fn commands_work_when_the_client_ignores_sigchld() {
+        let mut cmd = helper("helper_sigchld_ignored");
+        let out = cmd.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "started by commands_work_when_the_client_ignores_sigchld"]
+    fn helper_sigchld_ignored() {
+        if !is_helper() {
+            return;
+        }
+        // SAFETY: plain system call, in a process that runs only this test.
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+        // The command must not inherit it either: it would lose the status of its own children.
+        let cap = run_with_timeout(
+            &mut sh("grep SigIgn /proc/self/status; exit 3"),
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        assert_eq!((cap.code(), cap.timed_out()), (Some(3), false), "{cap:?}");
+        let ignored = u64::from_str_radix(cap.stdout.split_whitespace().last().unwrap(), 16).unwrap();
+        assert_eq!(ignored >> (libc::SIGCHLD - 1) & 1, 0, "{cap:?}");
+    }
+
+    #[test]
+    fn a_supervisor_stopped_from_outside_is_not_a_timeout() {
+        // `$PPID` is the supervisor.
+        let cap = run_with_timeout(&mut sh("kill -TERM $PPID; sleep 3016.5"), Duration::from_secs(60)).unwrap();
+        assert!(!cap.success() && !cap.timed_out() && !cap.cancelled, "{cap:?}");
+        assert_eq!(cap.signal(), Some(libc::SIGKILL));
+        assert!(!cap.describe_failure().contains("timed out"), "{cap:?}");
+        assert_eq!(alive("3016.5"), Vec::<String>::new());
     }
 
     #[test]

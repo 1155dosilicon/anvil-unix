@@ -24,10 +24,10 @@ description: Build, test, lint, sanitize and debug Rust on Linux/Unix with `anvi
 
 Pass `symbol` and `line` rather than `col`. `lsp_implementation` finds the `impl`s
 of a trait, `lsp_type_definition` the inferred type, `lsp_call_hierarchy` the
-callers. `lsp_hover(expand_macro: true)` expands the macro call on that line;
-rust-analyzer cannot expand built-in derives (`Debug`, `Clone`), so use
-`cargo expand` for those. After `lsp_rename`, run `check`: uses inside macros may
-be missed.
+callers. `lsp_hover(file, line, symbol: "my_macro", expand_macro: true)` expands the
+call of `my_macro!` on that line; rust-analyzer cannot expand built-in derives
+(`Debug`, `Clone`), so use `cargo expand` for those. After `lsp_rename`, run
+`check`: uses inside macros may be missed.
 
 rust-analyzer runs the project's build scripts and proc-macros. For code you do not
 trust, start the server with `ANVIL_UNTRUSTED=1`.

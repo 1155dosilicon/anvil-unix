@@ -180,7 +180,11 @@ impl ToolRegistry {
     pub fn call_tool_with(&self, name: &str, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
         let args = match normalize_args(name, args) {
             Ok(v) => v,
-            Err(e) => return ToolCallOutcome::err(e),
+            Err(e) => {
+                let mut outcome = ToolCallOutcome::err(e);
+                cap_payload(&mut outcome.payload, false);
+                return outcome;
+            }
         };
         let mut ctx = ctx.clone();
         ctx.verbose = bool_arg(&args, "verbose").unwrap_or(false);

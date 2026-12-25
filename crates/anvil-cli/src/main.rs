@@ -227,7 +227,17 @@ fn print_backups(report: &AgentReport) {
     }
 }
 
+/// A client may start us with SIGCHLD ignored. That is inherited, and the kernel then discards the
+/// exit status of every child.
+fn restore_child_status() {
+    // SAFETY: restores a default disposition, before any thread or child exists.
+    unsafe {
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+    }
+}
+
 fn main() -> ExitCode {
+    restore_child_status();
     let cli = Cli::parse();
     let json_out = cli.json;
     match run(cli) {
