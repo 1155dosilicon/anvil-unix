@@ -120,7 +120,7 @@ fn build_props() -> Value {
         "compiler": with(one_of(&["clang", "gcc"], ""), "x-also", json!(["clang++", "g++"])),
         "sanitizers": strings("address, undefined, leak, thread, memory."),
         "build_dir": string("Default `build`, or `build-san` with sanitizers."),
-        "build_type": string("Default: the configured one, else Debug."),
+        "build_type": string("Default: the configured one, else Debug (CMake) or the project's (Meson). Sets -O for `files`."),
         "static_link": flag(""),
         "reconfigure": flag("")
     })
@@ -234,7 +234,7 @@ fn build_catalogue() -> Vec<Value> {
                 json!({
                     "filter": with(string("Test name or regex."), "x-alias", json!(["test_filter"])),
                     "build": flag("Default true."),
-                    "extra_args": strings(""),
+                    "extra_args": strings("Test runner flags, e.g. -j4; -D... and --preset go to configure."),
                     "env": env(),
                     "timeout_secs": timeout(180),
                     "verbose": verbose()
@@ -300,7 +300,8 @@ fn build_catalogue() -> Vec<Value> {
             json!({
                 "file": string(""),
                 "limit": integer("Default 30, max 200; errors first.", 1),
-                "wait_ms": with(integer("Default 15000 Rust, 8000 C/C++.", 0), "maximum", json!(120_000))
+                "wait_ms": with(integer("Default 15000 Rust, 8000 C/C++.", 0), "maximum", json!(120_000)),
+                "verbose": verbose()
             }),
             &["file"],
         ),
@@ -363,7 +364,8 @@ fn build_catalogue() -> Vec<Value> {
                         "x-also",
                         json!(["in", "callers", "out", "callees", "all"])
                     ),
-                    "include_external": flag("Include stdlib/deps.")
+                    "include_external": flag("Include stdlib/deps."),
+                    "verbose": verbose()
                 }),
             ),
             &["file", "line"],
@@ -388,7 +390,7 @@ fn build_catalogue() -> Vec<Value> {
         ),
         tool(
             "lsp_rename",
-            "Rename a symbol across the project and write the files; `apply: false` (or `dry_run: true`) only previews. Refuses when the result may be incomplete.",
+            "Rename a symbol across the project and write the files; `apply: false` (or `dry_run: true`) only previews. Refuses unsafe edits. Fix any `leftovers` by hand.",
             Effect::Edit,
             merge(
                 position_props(),

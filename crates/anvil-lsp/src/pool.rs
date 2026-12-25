@@ -1,9 +1,9 @@
 //! Pool of lazy-started LSP clients keyed by `(LanguageKind, workspace_root)`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anvil_core::tools::{find_tool, tool_env_vars};
@@ -11,14 +11,20 @@ use anvil_core::tools::{find_tool, tool_env_vars};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::client::{parse_call_hierarchy_item, DiagnosticsResult, LspClient, ServerCommand};
+use crate::client::{
+    parse_call_hierarchy_item, DiagnosticsResult, LspClient, Refresh, ServerCommand, SYMBOL_SEARCH_LIMIT,
+};
 use crate::edit::{
-    apply_changes, describe_changes, edit_items, plan_workspace_edit, touched_files, EditItem, EditPolicy, FileChange,
+    apply_changes, apply_checked, describe_changes, edit_items, edited_files, merge_aliases, plan_workspace_edit,
+    touched_files, verify_rename, Change, EditItem, EditPolicy, FileChange, RenameCheck,
 };
 use crate::error::{LspError, Result};
+use crate::leftover::{self, LeftoverKind, Leftovers};
+use crate::scan::{hash_bytes, Stamp};
 use crate::types::{
-    attach_location_snippets, discover_workspace_root, read_line_snippet, CallDirection, CallHierarchyEntry,
-    CallHierarchyResult, ExpandedMacro, HoverInfo, LanguageKind, LocationItem, SymbolItem,
+    attach_location_snippets, discover_workspace_root, identifier_at, is_cpp_header, outside_cargo_project,
+    read_line_snippet, CallDirection, CallHierarchyEntry, CallHierarchyResult, ExpandedMacro, HoverInfo, LanguageKind,
+    LocationItem, SymbolItem,
 };
 use crate::uri::clean_posix_path;
 
@@ -30,23 +36,155 @@ const DEFAULT_DIAG_WAIT: Duration = Duration::from_millis(8_000);
 const DEFAULT_RUST_DIAG_WAIT: Duration = Duration::from_millis(15_000);
 /// Longest wait for a cold server to finish loading before a position query.
 const DEFAULT_READY_WAIT: Duration = Duration::from_secs(15);
+const LOOSE_RUST_FILE: &str =
+    "this file is outside any Cargo package, so rust-analyzer does not analyse it; add it to a crate or compile it with rustc";
+const NO_COMPILE_DB: &str = "no compile_commands.json: clangd only knows the open files, so uses in other files are missing (generate one with CMake, Meson or `bear -- make`)";
 const MAX_LISTED_EDITS: usize = 100;
-const MAX_CALL_HIERARCHY_ENTRIES: usize = 50;
 /// How long to wait for clangd's background index to start after opening a first file.
 const INDEX_START_GRACE: Duration = Duration::from_secs(3);
 
+/// Language servers kept running at once (each one can take over 500 MB).
+const DEFAULT_MAX_SERVERS: usize = 3;
+/// Files opened to complete a rename clangd's index has only part of.
+const MAX_READ_MORE: usize = 40;
+/// Attempts to get a rename that matches the files on disk before refusing it.
+const RENAME_ATTEMPTS: u32 = 4;
+
+/// The `compile_commands.json` a clangd was started with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompileDb {
+    dir: PathBuf,
+    stamp: Option<Stamp>,
+    hash: u64,
+}
+
+impl CompileDb {
+    fn find(root: &Path) -> Option<Self> {
+        let dir = find_compile_commands_dir(root)?;
+        let (stamp, hash) = Self::read(&dir)?;
+        Some(Self { dir, stamp, hash })
+    }
+
+    fn read(dir: &Path) -> Option<(Option<Stamp>, u64)> {
+        let file = dir.join("compile_commands.json");
+        let stamp = Stamp::of(&std::fs::metadata(&file).ok()?).settled();
+        Some((stamp, hash_bytes(&std::fs::read(&file).ok()?)))
+    }
+
+    /// Whether the database on disk now has other content (a deleted one does not count).
+    fn is_outdated(&mut self) -> bool {
+        let Ok(meta) = std::fs::metadata(self.dir.join("compile_commands.json")) else {
+            return false;
+        };
+        if self.stamp == Some(Stamp::of(&meta)) {
+            return false;
+        }
+        let Some((stamp, hash)) = Self::read(&self.dir) else {
+            return false;
+        };
+        if hash == self.hash {
+            self.stamp = stamp;
+        }
+        hash != self.hash
+    }
+}
+
 struct PoolEntry {
     client: Arc<LspClient>,
-    /// For `clangd`, the `compile_commands.json` directory passed at spawn time.
-    compile_commands_dir: Option<PathBuf>,
+    compile_db: Option<CompileDb>,
+}
+
+impl PoolEntry {
+    /// Nobody outside the pool holds the client. Clients are only handed out under the map lock.
+    fn is_idle(&self) -> bool {
+        Arc::strong_count(&self.client) == 1
+    }
+}
+
+/// How an attempt to start a server ended, for the calls that waited for it.
+#[derive(Clone)]
+enum Started {
+    Ready(Arc<LspClient>),
+    Failed(String),
+    /// The call that was starting it went away: someone else has to try.
+    Abandoned,
+}
+
+#[derive(Default)]
+struct Starting {
+    outcome: Mutex<Option<Started>>,
+    done: Condvar,
+}
+
+impl Starting {
+    fn finish(&self, outcome: Started) {
+        let mut slot = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        slot.get_or_insert(outcome);
+        self.done.notify_all();
+    }
+
+    fn wait(&self, cancel: Option<&AtomicBool>) -> Result<Started> {
+        let mut slot = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(outcome) = slot.as_ref() {
+                return Ok(outcome.clone());
+            }
+            check_cancel(cancel)?;
+            slot = self
+                .done
+                .wait_timeout(slot, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}
+
+type PoolKey = (LanguageKind, String);
+
+#[derive(Default)]
+struct Servers {
+    ready: HashMap<PoolKey, PoolEntry>,
+    starting: HashMap<PoolKey, Arc<Starting>>,
+}
+
+/// Clears the `starting` entry however the attempt ends (even by panicking).
+struct StartGuard<'a> {
+    pool: &'a LspPool,
+    key: PoolKey,
+    starting: Arc<Starting>,
+}
+
+impl Drop for StartGuard<'_> {
+    fn drop(&mut self) {
+        self.pool.servers().starting.remove(&self.key);
+        self.starting.finish(Started::Abandoned);
+    }
+}
+
+/// Where a symbol can be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// Local variable or parameter.
+    Function,
+    /// Internal linkage in a source file.
+    File,
+    Project,
+    /// Like `Project`, in the global namespace of C/C++: its name means the same everywhere.
+    Global,
+}
+
+impl Scope {
+    fn is_shared(self) -> bool {
+        matches!(self, Self::Project | Self::Global)
+    }
 }
 
 /// Result of [`LspPool::rename`].
 #[derive(Debug, Clone, Serialize)]
 pub struct RenameOutcome {
     pub applied: bool,
-    /// `false` when the language server was still indexing the workspace: uses in
-    /// files it has not indexed yet may be missing, so nothing was written.
+    /// `false` when uses may be missing: either nothing was written (see `note`), or the
+    /// edits were written and `leftovers` lists uses to fix by hand.
     pub complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -55,6 +193,17 @@ pub struct RenameOutcome {
     /// Individual edits (first 100), 1-based. Omitted after apply unless verbose.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub edits: Vec<EditItem>,
+    /// Textual uses of the old name the server did not include.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leftovers: Option<Leftovers>,
+}
+
+/// Result of [`LspPool::workspace_symbols`].
+#[derive(Debug, Clone, Default)]
+pub struct SymbolSearch {
+    pub symbols: Vec<SymbolItem>,
+    /// The server stopped at its own limit: more symbols match.
+    pub capped: bool,
 }
 
 /// One entry of [`LspPool::code_actions`].
@@ -122,7 +271,8 @@ fn describe_action(index: usize, a: &Value) -> CodeActionItem {
 pub struct LspPool {
     default_workspace: Option<PathBuf>,
     overrides: HashMap<LanguageKind, ServerCommand>,
-    clients: Mutex<HashMap<(LanguageKind, String), PoolEntry>>,
+    servers: Mutex<Servers>,
+    max_servers: usize,
     idle_timeout: Duration,
     init_timeout: Duration,
     req_timeout: Duration,
@@ -134,7 +284,8 @@ impl LspPool {
         Self {
             default_workspace,
             overrides: HashMap::new(),
-            clients: Mutex::new(HashMap::new()),
+            servers: Mutex::new(Servers::default()),
+            max_servers: DEFAULT_MAX_SERVERS,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             init_timeout: DEFAULT_INIT_TIMEOUT,
             req_timeout: DEFAULT_REQ_TIMEOUT,
@@ -155,20 +306,59 @@ impl LspPool {
         self
     }
 
-    /// Evict servers that have been idle longer than `idle_timeout` or have exited.
+    /// Keep at most `max` servers running (more only while all of them are in use).
+    pub fn with_max_servers(mut self, max: usize) -> Self {
+        self.max_servers = max.max(1);
+        self
+    }
+
+    fn servers(&self) -> std::sync::MutexGuard<'_, Servers> {
+        self.servers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Number of servers currently running or starting.
+    pub fn server_count(&self) -> usize {
+        let servers = self.servers();
+        servers.ready.len() + servers.starting.len()
+    }
+
+    /// Evict servers that have exited, that have been idle longer than `idle_timeout`, or
+    /// that exceed the limit (least recently used first). Servers in use are kept.
     pub fn evict_stale(&self) {
+        self.evict(0);
+    }
+
+    /// [`Self::evict_stale`], also making room for `incoming` new servers.
+    fn evict(&self, incoming: usize) {
         let now = Instant::now();
-        let stale: Vec<Arc<LspClient>> = {
-            let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            let keys: Vec<_> = map
+        let mut stale: Vec<Arc<LspClient>> = Vec::new();
+        {
+            let mut servers = self.servers();
+            let expired: Vec<PoolKey> = servers
+                .ready
                 .iter()
                 .filter(|(_, e)| {
-                    !e.client.is_alive() || now.saturating_duration_since(e.client.last_used()) >= self.idle_timeout
+                    !e.client.is_alive()
+                        || (e.is_idle() && now.saturating_duration_since(e.client.last_used()) >= self.idle_timeout)
                 })
                 .map(|(k, _)| k.clone())
                 .collect();
-            keys.iter().filter_map(|k| map.remove(k).map(|e| e.client)).collect()
-        };
+            stale.extend(expired.iter().filter_map(|k| servers.ready.remove(k)).map(|e| e.client));
+            // The caller's own entry in `starting` is part of `incoming`.
+            let starting = servers.starting.len().saturating_sub(incoming);
+            while servers.ready.len() + starting + incoming > self.max_servers {
+                let oldest = servers
+                    .ready
+                    .iter()
+                    .filter(|(_, e)| e.is_idle())
+                    .min_by_key(|(_, e)| e.client.last_used())
+                    .map(|(k, _)| k.clone());
+                let Some(entry) = oldest.and_then(|k| servers.ready.remove(&k)) else {
+                    break;
+                };
+                stale.push(entry.client);
+            }
+        }
         // Shutting a server down can take a while: never do it while holding the map lock.
         for client in stale {
             client.shutdown();
@@ -181,8 +371,9 @@ impl LspPool {
         let target = pool_root_key(workspace);
         let target_slash = format!("{}/", target.trim_end_matches('/'));
         let removed: Vec<Arc<LspClient>> = {
-            let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            let keys: Vec<_> = map
+            let mut servers = self.servers();
+            let keys: Vec<_> = servers
+                .ready
                 .keys()
                 .filter(|(k, root)| {
                     if *k != kind {
@@ -193,7 +384,9 @@ impl LspPool {
                 })
                 .cloned()
                 .collect();
-            keys.iter().filter_map(|k| map.remove(k).map(|e| e.client)).collect()
+            keys.iter()
+                .filter_map(|k| servers.ready.remove(k).map(|e| e.client))
+                .collect()
         };
         let count = removed.len();
         for client in removed {
@@ -204,10 +397,7 @@ impl LspPool {
 
     /// Shut down every active language server cleanly.
     pub fn shutdown_all(&self) {
-        let clients: Vec<Arc<LspClient>> = {
-            let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            map.drain().map(|(_, e)| e.client).collect()
-        };
+        let clients: Vec<Arc<LspClient>> = self.servers().ready.drain().map(|(_, e)| e.client).collect();
         for client in clients {
             client.shutdown();
         }
@@ -225,9 +415,15 @@ impl LspPool {
     ) -> Result<DiagnosticsResult> {
         check_cancel(cancel)?;
         let abs = resolve_file(file, self.default_workspace.as_deref())?;
-        let (kind, root) = self.classify_file(&abs)?;
-        let client = self.client_for(kind, &root)?;
-        let default_wait = match kind {
+        if outside_cargo_project(&abs) {
+            return Ok(DiagnosticsResult {
+                items: Vec::new(),
+                complete: false,
+                problem: Some(LOOSE_RUST_FILE.into()),
+            });
+        }
+        let client = self.current_client(&abs, cancel)?;
+        let default_wait = match client.kind() {
             LanguageKind::Rust => DEFAULT_RUST_DIAG_WAIT,
             LanguageKind::Cpp => DEFAULT_DIAG_WAIT,
         };
@@ -238,6 +434,9 @@ impl LspPool {
     /// or not started). Never starts a server.
     pub fn busy(&self, file: &Path) -> Option<String> {
         let abs = resolve_file(file, self.default_workspace.as_deref()).ok()?;
+        if outside_cargo_project(&abs) {
+            return None;
+        }
         let (kind, root) = self.classify_file(&abs).ok()?;
         self.existing_client(kind, &root)?.busy()
     }
@@ -255,6 +454,60 @@ impl LspPool {
             return false;
         };
         kind == LanguageKind::Cpp && find_compile_commands_dir(&root).is_none()
+    }
+
+    /// Why references, implementations or callers of the symbol at `(line, col)` may be
+    /// missing for a reason that calling again does not fix (`None` = they are all there).
+    pub fn cross_file_note(&self, file: &Path, line: u32, col: u32, cancel: Option<&AtomicBool>) -> Option<String> {
+        let abs = resolve_file(file, self.default_workspace.as_deref()).ok()?;
+        let (kind, root) = self.classify_file(&abs).ok()?;
+        let client = self.existing_client(kind, &root)?;
+        match kind {
+            LanguageKind::Rust => client.problem().filter(|p| p.fatal).map(|p| p.message),
+            LanguageKind::Cpp if has_compile_db(&root, &abs) => (client.unparsed_documents() > 0)
+                .then(|| "clangd is still parsing changed files; call again in a few seconds".to_string()),
+            LanguageKind::Cpp => self
+                .scope(&client, &abs, (line, col), &[], cancel)
+                .is_shared()
+                .then(|| NO_COMPILE_DB.to_string()),
+        }
+    }
+
+    /// Which files can use the symbol at `(line, col)`. `plan`: the edits of its rename, if known.
+    fn scope(
+        &self,
+        client: &LspClient,
+        file: &Path,
+        (line, col): (u32, u32),
+        plan: &[Change],
+        cancel: Option<&AtomicBool>,
+    ) -> Scope {
+        match client.kind() {
+            LanguageKind::Cpp => client
+                .symbol_usr(file, line, col, self.req_timeout, cancel)
+                .ok()
+                .flatten()
+                .map_or(Scope::Project, |usr| usr_scope(&usr, file)),
+            LanguageKind::Rust => {
+                let [Change::Edit { file: edited, edits }] = plan else {
+                    return Scope::Project;
+                };
+                let ranges = client
+                    .function_ranges(edited, self.req_timeout, cancel)
+                    .unwrap_or_default();
+                let local = ranges.iter().any(|f| {
+                    edits.iter().all(|e| {
+                        let at = (e.start_line, e.start_char);
+                        f.start <= at && at < f.end && at != f.name
+                    })
+                });
+                if local {
+                    Scope::Function
+                } else {
+                    Scope::Project
+                }
+            }
+        }
     }
 
     /// Wait (bounded) for the server to finish loading before position queries, so a
@@ -287,6 +540,8 @@ impl LspPool {
                 std::thread::sleep(Duration::from_millis(50));
             }
             let _ = client.wait_ready_with_cancel(self.ready_wait, cancel)?;
+            // Text sent to clangd reaches its index only once the file is parsed.
+            let _ = client.wait_parsed(self.ready_wait, cancel)?;
             Ok(())
         } else {
             self.settle(client, true, cancel)
@@ -295,10 +550,21 @@ impl LspPool {
 
     /// Why a cross-file answer from `client` may be incomplete (`None` = complete).
     fn cross_file_gap(client: &LspClient) -> Option<String> {
-        client.busy().or_else(|| {
-            client
-                .index_start_pending(INDEX_START_GRACE)
-                .then(|| "clangd has not started indexing the project yet".to_string())
+        let retry = |why: String| format!("{why}: uses in other files may be missing; call again in a few seconds");
+        if let Some(busy) = client.busy() {
+            return Some(retry(busy));
+        }
+        if client.index_start_pending(INDEX_START_GRACE) {
+            return Some(retry("clangd has not started indexing the project yet".to_string()));
+        }
+        if client.unparsed_documents() > 0 {
+            return Some(retry("clangd is still parsing changed files".to_string()));
+        }
+        client.problem().filter(|p| p.fatal).map(|p| {
+            format!(
+                "rust-analyzer could not load the project ({}): fix that first",
+                p.message
+            )
         })
     }
 
@@ -318,11 +584,36 @@ impl LspPool {
         EditPolicy::requested(unique)
     }
 
-    fn file_client(&self, file: &Path) -> Result<(PathBuf, Arc<LspClient>)> {
+    /// Server for `file`, brought up to date with the files on disk.
+    fn file_client(&self, file: &Path, cancel: Option<&AtomicBool>) -> Result<(PathBuf, Arc<LspClient>)> {
         let abs = resolve_file(file, self.default_workspace.as_deref())?;
-        let (kind, root) = self.classify_file(&abs)?;
-        let client = self.client_for(kind, &root)?;
+        if outside_cargo_project(&abs) {
+            return Err(LspError::Invalid(format!("{}: {LOOSE_RUST_FILE}", abs.display())));
+        }
+        let client = self.current_client(&abs, cancel)?;
         Ok((abs, client))
+    }
+
+    fn current_client(&self, abs: &Path, cancel: Option<&AtomicBool>) -> Result<Arc<LspClient>> {
+        let (kind, root) = self.classify_file(abs)?;
+        self.refreshed_client(kind, &root, cancel)
+    }
+
+    fn refreshed_client(&self, kind: LanguageKind, root: &Path, cancel: Option<&AtomicBool>) -> Result<Arc<LspClient>> {
+        let client = self.client_for(kind, root, cancel)?;
+        if client.refresh(cancel)? == Refresh::Current {
+            return Ok(client);
+        }
+        // Forget this server; it exits when the last call using it returns.
+        {
+            let mut servers = self.servers();
+            let key = (kind, pool_root_key(root));
+            if servers.ready.get(&key).is_some_and(|e| Arc::ptr_eq(&e.client, &client)) {
+                servers.ready.remove(&key);
+            }
+        }
+        drop(client);
+        self.client_for(kind, root, cancel)
     }
 
     pub fn hover(&self, file: &Path, line: u32, col: u32) -> Result<Option<HoverInfo>> {
@@ -337,7 +628,7 @@ impl LspPool {
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<HoverInfo>> {
         check_cancel(cancel)?;
-        let (abs, client) = self.file_client(file)?;
+        let (abs, client) = self.file_client(file, cancel)?;
         self.settle(&client, false, cancel)?;
         client.hover_with_cancel(&abs, line, col, self.req_timeout, cancel)
     }
@@ -356,13 +647,12 @@ impl LspPool {
     ) -> Result<Option<ExpandedMacro>> {
         check_cancel(cancel)?;
         let abs = resolve_file(file, self.default_workspace.as_deref())?;
-        let (kind, root) = self.classify_file(&abs)?;
-        if kind != LanguageKind::Rust {
+        if self.classify_file(&abs)?.0 != LanguageKind::Rust {
             return Err(LspError::Invalid(
                 "macro expansion (`rust-analyzer/expandMacro`) is only supported for Rust files".into(),
             ));
         }
-        let client = self.client_for(kind, &root)?;
+        let (abs, client) = self.file_client(&abs, cancel)?;
         self.settle(&client, false, cancel)?;
         client.expand_macro_with_cancel(&abs, line, col, self.req_timeout, cancel)
     }
@@ -379,7 +669,7 @@ impl LspPool {
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<LocationItem>> {
         check_cancel(cancel)?;
-        let (abs, client) = self.file_client(file)?;
+        let (abs, client) = self.file_client(file, cancel)?;
         self.settle(&client, false, cancel)?;
         client.definition_with_cancel(&abs, line, col, self.req_timeout, cancel)
     }
@@ -396,9 +686,11 @@ impl LspPool {
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<LocationItem>> {
         check_cancel(cancel)?;
-        let (abs, client) = self.file_client(file)?;
+        let (abs, client) = self.file_client(file, cancel)?;
         self.settle_cross_file(&client, &abs, cancel)?;
-        client.implementation_with_cancel(&abs, line, col, self.req_timeout, cancel)
+        self.existing_locations(&client, &abs, cancel, || {
+            client.implementation_with_cancel(&abs, line, col, self.req_timeout, cancel)
+        })
     }
 
     pub fn type_definition(&self, file: &Path, line: u32, col: u32) -> Result<Vec<LocationItem>> {
@@ -413,7 +705,7 @@ impl LspPool {
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<LocationItem>> {
         check_cancel(cancel)?;
-        let (abs, client) = self.file_client(file)?;
+        let (abs, client) = self.file_client(file, cancel)?;
         self.settle(&client, false, cancel)?;
         client.type_definition_with_cancel(&abs, line, col, self.req_timeout, cancel)
     }
@@ -439,7 +731,7 @@ impl LspPool {
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<CallHierarchyResult>> {
         check_cancel(cancel)?;
-        let (abs, client) = self.file_client(file)?;
+        let (abs, client) = self.file_client(file, cancel)?;
         self.settle_cross_file(&client, &abs, cancel)?;
         let prepared = client.prepare_call_hierarchy_with_cancel(&abs, line, col, self.req_timeout, cancel)?;
         let Some(raw_item) = prepared.first() else {
@@ -483,7 +775,6 @@ impl LspPool {
             external_omitted += before - entries.len();
         };
 
-        let mut truncated = false;
         let mut unsupported: Vec<&str> = Vec::new();
         let mut incoming = if matches!(direction, CallDirection::Incoming | CallDirection::Both) {
             match client.incoming_calls_with_cancel(raw_item, self.req_timeout, cancel) {
@@ -532,16 +823,9 @@ impl LspPool {
         });
         filter_external(&mut incoming);
         filter_external(&mut outgoing);
-        if incoming.len() > MAX_CALL_HIERARCHY_ENTRIES {
-            incoming.truncate(MAX_CALL_HIERARCHY_ENTRIES);
-            truncated = true;
-        }
-        if outgoing.len() > MAX_CALL_HIERARCHY_ENTRIES {
-            outgoing.truncate(MAX_CALL_HIERARCHY_ENTRIES);
-            truncated = true;
-        }
         let enrich = |entries: &mut [CallHierarchyEntry]| {
-            for e in entries {
+            // Callers list at most this many.
+            for e in entries.iter_mut().take(200) {
                 if e.item.detail.as_deref().is_some_and(|d| !d.trim().is_empty()) {
                     e.item.detail = e.item.detail.as_deref().map(compact_detail);
                 } else {
@@ -557,7 +841,6 @@ impl LspPool {
             incoming,
             outgoing,
             external_omitted,
-            truncated,
             note,
         }))
     }
@@ -575,9 +858,34 @@ impl LspPool {
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<LocationItem>> {
         check_cancel(cancel)?;
-        let (abs, client) = self.file_client(file)?;
+        let (abs, client) = self.file_client(file, cancel)?;
         self.settle_cross_file(&client, &abs, cancel)?;
-        client.references_with_cancel(&abs, line, col, include_declaration, self.req_timeout, cancel)
+        self.existing_locations(&client, &abs, cancel, || {
+            client.references_with_cancel(&abs, line, col, include_declaration, self.req_timeout, cancel)
+        })
+    }
+
+    /// Run a cross-file query, again if its answer names files deleted meanwhile: servers
+    /// notice a deletion on their own schedule.
+    fn existing_locations(
+        &self,
+        client: &LspClient,
+        file: &Path,
+        cancel: Option<&AtomicBool>,
+        query: impl Fn() -> Result<Vec<LocationItem>>,
+    ) -> Result<Vec<LocationItem>> {
+        let mut found = query()?;
+        for attempt in 1..=3u32 {
+            if found.iter().all(|l| l.file.exists()) {
+                return Ok(found);
+            }
+            std::thread::sleep(Duration::from_millis(150) * attempt);
+            client.refresh(cancel)?;
+            self.settle_cross_file(client, file, cancel)?;
+            found = query()?;
+        }
+        found.retain(|l| l.file.exists());
+        Ok(found)
     }
 
     pub fn document_symbols(&self, file: &Path) -> Result<Vec<SymbolItem>> {
@@ -586,7 +894,7 @@ impl LspPool {
 
     pub fn document_symbols_with_cancel(&self, file: &Path, cancel: Option<&AtomicBool>) -> Result<Vec<SymbolItem>> {
         check_cancel(cancel)?;
-        let (abs, client) = self.file_client(file)?;
+        let (abs, client) = self.file_client(file, cancel)?;
         self.settle(&client, false, cancel)?;
         client.document_symbols_with_cancel(&abs, self.req_timeout, cancel)
     }
@@ -596,7 +904,7 @@ impl LspPool {
         query: &str,
         workspace: Option<&Path>,
         language_hint: Option<LanguageKind>,
-    ) -> Result<Vec<SymbolItem>> {
+    ) -> Result<SymbolSearch> {
         self.workspace_symbols_with_cancel(query, workspace, language_hint, None)
     }
 
@@ -606,19 +914,30 @@ impl LspPool {
         workspace: Option<&Path>,
         language_hint: Option<LanguageKind>,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Vec<SymbolItem>> {
+    ) -> Result<SymbolSearch> {
         check_cancel(cancel)?;
         let (kind, root) = self.workspace_target(workspace, language_hint)?;
-        let client = self.client_for(kind, &root)?;
+        let client = self.refreshed_client(kind, &root, cancel)?;
         // clangd loads compile_commands.json, and starts its background index, only
         // when a file is opened: a cold server would answer every search with nothing.
         let primed = kind == LanguageKind::Cpp
             && client.open_document_count() == 0
             && first_compile_db_source(&root).is_some_and(|f| client.sync_document(&f).is_ok());
         self.settle(&client, true, cancel)?;
-        let symbols = client.workspace_symbols_with_cancel(query, self.req_timeout, cancel)?;
-        if !primed || !symbols.is_empty() {
-            return Ok(symbols);
+        let _ = client.wait_parsed(self.ready_wait, cancel)?;
+        let search = || -> Result<SymbolSearch> {
+            let symbols = client.workspace_symbols_with_cancel(query, self.req_timeout, cancel)?;
+            Ok(SymbolSearch {
+                capped: symbols.len() >= symbol_limit(kind),
+                symbols: symbols
+                    .into_iter()
+                    .filter(|s| s.file.as_deref().is_none_or(Path::exists))
+                    .collect(),
+            })
+        };
+        let found = search()?;
+        if !primed || !found.symbols.is_empty() {
+            return Ok(found);
         }
         // Indexing begins a moment after the first didOpen: wait for it to start and finish.
         let start = Instant::now();
@@ -627,7 +946,7 @@ impl LspPool {
             std::thread::sleep(Duration::from_millis(100));
         }
         let _ = client.wait_ready_with_cancel(self.ready_wait.min(Duration::from_secs(20)), cancel)?;
-        client.workspace_symbols_with_cancel(query, self.req_timeout, cancel)
+        search()
     }
 
     /// Rename the symbol at 1-based `(line, col)` across the workspace. With
@@ -646,43 +965,130 @@ impl LspPool {
         cancel: Option<&AtomicBool>,
     ) -> Result<RenameOutcome> {
         check_cancel(cancel)?;
-        let (abs, client) = self.file_client(file)?;
-        self.settle_cross_file(&client, &abs, cancel)?;
-        let edit = client.rename_with_cancel(&abs, line, col, new_name, self.req_timeout, cancel)?;
-        if edit.is_null() {
-            return Err(LspError::Invalid(format!(
+        let (abs, client) = self.file_client(file, cancel)?;
+        let nothing = || {
+            LspError::Invalid(format!(
                 "nothing to rename at {}:{line}:{col} (put line/col on an identifier)",
                 abs.display()
-            )));
-        }
-        let plan = plan_workspace_edit(&edit)?;
+            ))
+        };
+        let check = RenameCheck {
+            old: identifier_at(&abs, line, col).ok_or_else(nothing)?,
+        };
+        let has_db = client.kind() == LanguageKind::Rust || has_compile_db(client.workspace_root(), &abs);
+        let mut attempt = 0;
+        let mut read_more = client.kind() == LanguageKind::Cpp && has_db;
+        let (plan, scope, leftovers) = loop {
+            attempt += 1;
+            self.settle_cross_file(&client, &abs, cancel)?;
+            let edit = client.rename_with_cancel(&abs, line, col, new_name, self.req_timeout, cancel)?;
+            if edit.is_null() {
+                return Err(nothing());
+            }
+            let plan = merge_aliases(plan_workspace_edit(&edit)?);
+            // The server may still be catching up with a file that just changed.
+            if let Err(e) = verify_rename(&plan, &check) {
+                if attempt >= RENAME_ATTEMPTS {
+                    return Err(e);
+                }
+                check_cancel(cancel)?;
+                std::thread::sleep(Duration::from_millis(200) * attempt);
+                client.refresh(cancel)?;
+                continue;
+            }
+            let scope = self.scope(&client, &abs, (line, col), &plan, cancel);
+            let leftovers = self.leftovers(&client, &abs, &check, scope, &plan);
+            // clangd's index misses headers reached through links and files outside the
+            // build: open the ones that mention the name and ask once more.
+            let unread = &leftovers.unread;
+            if std::mem::take(&mut read_more) && !unread.is_empty() && unread.len() <= MAX_READ_MORE {
+                client.resync(&unread.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+                continue;
+            }
+            break (plan, scope, leftovers);
+        };
+        let leftovers = Some(leftovers)
+            .filter(|l| l.total > 0 || l.search_truncated)
+            .map(|mut l| {
+                // A name shared by many symbols (`new`, `len`): the count is enough.
+                if l.likely == 0 {
+                    l.items.truncate(if l.total > 10 { 0 } else { 3 });
+                }
+                l
+            });
         let mut edits = edit_items(&plan);
         let total_edits = edits.len();
+        if total_edits == 0 {
+            return Err(nothing());
+        }
         edits.truncate(MAX_LISTED_EDITS);
+        let policy = self.edit_policy(&client, &abs);
+
         // A partial rename compiles nowhere: never write one.
-        let gap = Self::cross_file_gap(&client);
+        let local = client.kind() == LanguageKind::Cpp && scope == Scope::Function;
+        let gap = Self::cross_file_gap(&client).filter(|_| !local).or_else(|| {
+            // Without a compilation database, a symbol other files can see is safe to rename
+            // only if no other file mentions its name.
+            let elsewhere = leftovers
+                .as_ref()
+                .is_some_and(|l| l.in_other_files > 0 || l.search_truncated);
+            (!has_db && scope.is_shared() && elsewhere).then(|| NO_COMPILE_DB.to_string())
+        });
         let applied = apply && gap.is_none();
         let changes = if applied {
-            let changes = apply_changes(&plan, &self.edit_policy(&client, &abs))?;
+            let changes = apply_checked(&plan, &policy, Some(&check))?;
             client.resync(&touched_files(&changes));
             changes
         } else {
             describe_changes(&plan)
         };
-        let note = gap.map(|why| {
-            format!(
-                "{why}: this edit list may miss uses in other files{}; call again in a few seconds",
-                if apply { ", so nothing was written" } else { "" }
-            )
-        });
+        let likely = leftovers.as_ref().is_some_and(|l| l.likely > 0);
+        let complete = gap.is_none() && !likely;
+        let note = match (gap, &leftovers) {
+            (Some(why), _) if apply => Some(format!("nothing was written: {why}")),
+            (Some(why), _) => Some(why),
+            (None, Some(l)) => Some(leftover_note(&check.old, l)),
+            (None, None) => None,
+        };
         Ok(RenameOutcome {
             applied,
-            complete: note.is_none(),
+            complete,
             note,
             total_edits,
             changes,
             edits,
+            leftovers,
         })
+    }
+
+    /// Uses of the old name that the rename `plan` does not cover.
+    fn leftovers(
+        &self,
+        client: &LspClient,
+        file: &Path,
+        check: &RenameCheck,
+        scope: Scope,
+        plan: &[Change],
+    ) -> Leftovers {
+        if scope == Scope::Function {
+            return Leftovers::default();
+        }
+        let root = client.workspace_root();
+        let built = match client.kind() {
+            LanguageKind::Cpp => compile_db_sources(root),
+            LanguageKind::Rust => HashSet::new(),
+        };
+        leftover::find(
+            &leftover::Search {
+                kind: client.kind(),
+                roots: &[root.to_path_buf()],
+                name: &check.old,
+                only: (scope == Scope::File).then_some(file),
+                built: Some(&built).filter(|b| !b.is_empty()),
+                global: scope == Scope::Global,
+            },
+            plan,
+        )
     }
 
     /// List the code actions (quick fixes, refactorings) available for a 1-based range.
@@ -698,12 +1104,14 @@ impl LspPool {
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<CodeActionItem>> {
         check_cancel(cancel)?;
-        let (abs, client) = self.file_client(file)?;
+        let (abs, client) = self.file_client(file, cancel)?;
         self.settle(&client, false, cancel)?;
         if client.kind() == LanguageKind::Cpp {
             // clangd attaches quickfixes to published diagnostics; wait for initial/updated parse
             // so cold-start `lsp_code_actions` sees diagnostics in `context.diagnostics`.
             let _ = client.diagnostics_with_cancel(&abs, DEFAULT_DIAG_WAIT, cancel)?;
+        } else {
+            client.recheck_if_changed(&abs)?;
         }
         let actions = client.code_actions_with_cancel(&abs, start, end, self.req_timeout, cancel)?;
         Ok(actions.iter().enumerate().map(|(i, a)| describe_action(i, a)).collect())
@@ -731,10 +1139,12 @@ impl LspPool {
         cancel: Option<&AtomicBool>,
     ) -> Result<CodeActionOutcome> {
         check_cancel(cancel)?;
-        let (abs, client) = self.file_client(file)?;
+        let (abs, client) = self.file_client(file, cancel)?;
         self.settle(&client, false, cancel)?;
         if client.kind() == LanguageKind::Cpp {
             let _ = client.diagnostics_with_cancel(&abs, DEFAULT_DIAG_WAIT, cancel)?;
+        } else {
+            client.recheck_if_changed(&abs)?;
         }
         let actions = client.code_actions_with_cancel(&abs, start, end, self.req_timeout, cancel)?;
         let picked = match (index, title) {
@@ -782,7 +1192,14 @@ impl LspPool {
                 action = client.resolve_code_action_with_cancel(&action, self.req_timeout, cancel)?;
             }
             if let Some(edit) = action.get("edit") {
-                changes = apply_changes(&plan_workspace_edit(edit)?, &self.edit_policy(&client, &abs))?;
+                let plan = merge_aliases(plan_workspace_edit(edit)?);
+                if let Some(stale) = edited_files(&plan).find(|f| client.is_stale(f)) {
+                    return Err(LspError::Edit(format!(
+                        "{} changed on disk while the action was computed; nothing was changed, call again",
+                        stale.display()
+                    )));
+                }
+                changes = apply_changes(&plan, &self.edit_policy(&client, &abs))?;
             }
             if let Some(cmd) = action.get("command").filter(|c| c.is_object()) {
                 command_name = cmd.get("command").and_then(Value::as_str).map(str::to_string);
@@ -835,65 +1252,95 @@ impl LspPool {
         let root = clean_posix_path(&root);
         let kind = language_hint
             .or_else(|| detect_workspace_language(&root))
-            .ok_or_else(|| LspError::UnsupportedFile { path: root.clone() })?;
+            .ok_or_else(|| {
+                LspError::Invalid(format!(
+                    "cannot tell the language of workspace {}: pass `language` (rust, c or cpp), or `workspace` with the project directory",
+                    root.display()
+                ))
+            })?;
         Ok((kind, root))
     }
 
     fn existing_client(&self, kind: LanguageKind, root: &Path) -> Option<Arc<LspClient>> {
-        let map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&(kind, pool_root_key(root)))
+        let servers = self.servers();
+        servers
+            .ready
+            .get(&(kind, pool_root_key(root)))
             .filter(|e| e.client.is_alive())
             .map(|e| Arc::clone(&e.client))
     }
 
-    fn client_for(&self, kind: LanguageKind, root: &Path) -> Result<Arc<LspClient>> {
+    /// The running server for a project, started if needed. Concurrent calls for the same
+    /// project share one start.
+    fn client_for(&self, kind: LanguageKind, root: &Path, cancel: Option<&AtomicBool>) -> Result<Arc<LspClient>> {
         self.evict_stale();
         let key = (kind, pool_root_key(root));
-        let current_cc_dir = (kind == LanguageKind::Cpp)
-            .then(|| find_compile_commands_dir(root))
-            .flatten();
-        let mut stale_to_shutdown: Option<Arc<LspClient>> = None;
-        {
-            let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = map.get(&key) {
-                let cc_appeared =
-                    kind == LanguageKind::Cpp && entry.compile_commands_dir.is_none() && current_cc_dir.is_some();
-                if entry.client.is_alive() && !cc_appeared {
-                    return Ok(Arc::clone(&entry.client));
+        loop {
+            check_cancel(cancel)?;
+            let mut outdated: Option<PoolEntry> = None;
+            let (starting, ours) = {
+                let mut servers = self.servers();
+                if let Some(entry) = servers.ready.get_mut(&key) {
+                    let db_changed = kind == LanguageKind::Cpp
+                        && match &mut entry.compile_db {
+                            Some(db) => db.is_outdated(),
+                            None => find_compile_commands_dir(root).is_some(),
+                        };
+                    if entry.client.is_alive() && !db_changed {
+                        return Ok(Arc::clone(&entry.client));
+                    }
+                    outdated = servers.ready.remove(&key);
                 }
-                if cc_appeared {
-                    stale_to_shutdown = map.remove(&key).map(|e| e.client);
+                match servers.starting.get(&key) {
+                    Some(s) => (Arc::clone(s), false),
+                    None => {
+                        let s = Arc::new(Starting::default());
+                        servers.starting.insert(key.clone(), Arc::clone(&s));
+                        (s, true)
+                    }
+                }
+            };
+            // Exits now, or when the last call still using it returns.
+            drop(outdated);
+            if !ours {
+                match starting.wait(cancel)? {
+                    Started::Ready(client) => return Ok(client),
+                    Started::Failed(message) => return Err(LspError::Invalid(message)),
+                    Started::Abandoned => continue,
                 }
             }
+            let guard = StartGuard {
+                pool: self,
+                key: key.clone(),
+                starting,
+            };
+            // Free memory before taking more.
+            self.evict(1);
+            let compile_db = (kind == LanguageKind::Cpp).then(|| CompileDb::find(root)).flatten();
+            let db_dir = compile_db.as_ref().map(|db| db.dir.as_path());
+            let started = self.resolve_server_command(kind, root, db_dir).and_then(|cmd| {
+                let includes = db_dir.map(|_| outside_include_dirs(root)).unwrap_or_default();
+                LspClient::start_with_cancel(kind, root.to_path_buf(), &cmd, self.init_timeout, includes, cancel)
+            });
+            return match started {
+                Ok(client) => {
+                    let client = Arc::new(client);
+                    let entry = PoolEntry {
+                        client: Arc::clone(&client),
+                        compile_db,
+                    };
+                    self.servers().ready.insert(key, entry);
+                    guard.starting.finish(Started::Ready(Arc::clone(&client)));
+                    Ok(client)
+                }
+                Err(e) => {
+                    if !matches!(e, LspError::Cancelled) {
+                        guard.starting.finish(Started::Failed(e.to_string()));
+                    }
+                    Err(e)
+                }
+            };
         }
-        if let Some(old) = stale_to_shutdown {
-            old.shutdown();
-        }
-        let cmd = self.resolve_server_command(kind, root, current_cc_dir.as_deref())?;
-        let client = Arc::new(LspClient::start(kind, root.to_path_buf(), &cmd, self.init_timeout)?);
-        let (active, to_shutdown) = {
-            let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = map.get(&key).filter(|e| e.client.is_alive()) {
-                // Another caller started a live server for the same workspace concurrently:
-                // keep it and shut down our duplicate outside the lock.
-                (Arc::clone(&existing.client), Some(client))
-            } else {
-                let dead = map
-                    .insert(
-                        key,
-                        PoolEntry {
-                            client: Arc::clone(&client),
-                            compile_commands_dir: current_cc_dir,
-                        },
-                    )
-                    .map(|e| e.client);
-                (client, dead)
-            }
-        };
-        if let Some(old) = to_shutdown {
-            old.shutdown();
-        }
-        Ok(active)
     }
 
     fn resolve_server_command(&self, kind: LanguageKind, _root: &Path, cc_dir: Option<&Path>) -> Result<ServerCommand> {
@@ -908,6 +1355,7 @@ impl LspPool {
         let mut args = Vec::new();
         if kind == LanguageKind::Cpp {
             args.push("--background-index".to_string());
+            args.extend(clangd_limit_args(&program));
             if let Some(cc_dir) = cc_dir {
                 args.push(format!("--compile-commands-dir={}", cc_dir.display()));
             }
@@ -939,6 +1387,99 @@ fn pool_root_key(root: &Path) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+/// clangd stops at 100 symbols, 1000 references and renames in 50 files unless told
+/// otherwise. Old versions refuse to start with a flag they do not know, so ask first.
+fn clangd_limit_args(program: &Path) -> Vec<String> {
+    static HELP: OnceLock<String> = OnceLock::new();
+    let help = HELP.get_or_init(|| {
+        let mut cmd = std::process::Command::new(program);
+        cmd.arg("--help");
+        anvil_core::process::run_with_timeout(&mut cmd, Duration::from_secs(5))
+            .map(|out| out.stdout)
+            .unwrap_or_default()
+    });
+    [
+        ("--limit-results", SYMBOL_SEARCH_LIMIT),
+        ("--limit-references", 0),
+        ("--rename-file-limit", 0),
+    ]
+    .iter()
+    .filter(|(flag, _)| help.contains(&format!("{flag}=")))
+    .map(|(flag, value)| format!("{flag}={value}"))
+    .collect()
+}
+
+/// Matches at which the server for `kind` cuts a symbol search.
+fn symbol_limit(kind: LanguageKind) -> usize {
+    match kind {
+        LanguageKind::Rust => SYMBOL_SEARCH_LIMIT,
+        LanguageKind::Cpp => match find_tool(kind.server_tool()) {
+            Some(p) if clangd_limit_args(&p).iter().any(|a| a.starts_with("--limit-results")) => SYMBOL_SEARCH_LIMIT,
+            _ => 100,
+        },
+    }
+}
+
+/// Linkage from a clang USR: `c:a.c@62@F@main#@x` is a local variable of `a.c`,
+/// `c:a.c@F@f` a static function, `c:@F@f` visible everywhere.
+fn usr_scope(usr: &str, file: &Path) -> Scope {
+    let Some((owner, rest)) = usr.strip_prefix("c:").and_then(|u| u.split_once('@')) else {
+        return Scope::Project;
+    };
+    if owner.is_empty() {
+        // `@name` or `@F@name#args#`; nested names (`@S@Type@FI@field`) have more parts.
+        let name = rest.split_once('@').map_or(rest, |(_, name)| name);
+        let plain = !name.split('#').next().unwrap_or("").contains('@') && !rest.starts_with("N@");
+        return if plain { Scope::Global } else { Scope::Project };
+    }
+    if file.file_name().is_none_or(|n| n.to_string_lossy() != owner) {
+        return Scope::Project;
+    }
+    let after_offset = rest
+        .split_once('@')
+        .filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .map(|(_, r)| r);
+    match after_offset {
+        // A name nested in a function: `F@name#...@local`.
+        Some(r) if r.starts_with("F@") && r[2..].contains('@') => Scope::Function,
+        _ if is_cpp_header(file) => Scope::Project,
+        _ => Scope::File,
+    }
+}
+
+fn leftover_note(old: &str, l: &Leftovers) -> String {
+    let mut parts = Vec::new();
+    if l.likely > 0 {
+        let has = |k: LeftoverKind| l.items.iter().any(|i| i.kind == k);
+        let mut places = Vec::new();
+        if has(LeftoverKind::Macro) {
+            places.push("macro bodies");
+        }
+        if has(LeftoverKind::NotInBuild) {
+            places.push("files missing from compile_commands.json");
+        }
+        if has(LeftoverKind::Code) && l.likely == l.total {
+            places.push("code the server did not link to it");
+        }
+        if has(LeftoverKind::DocTest) {
+            places.push("doc examples");
+        }
+        parts.push(format!(
+            "`{old}` is still used in {}, which the language server did not rename: fix those by hand if they mean this symbol",
+            places.join(" and ")
+        ));
+    } else if l.total > 0 {
+        parts.push(format!(
+            "`{old}` still appears {} time(s) in code the server did not link to this symbol: another symbol with the same name, or code disabled by cfg/#if",
+            l.total
+        ));
+    }
+    if l.search_truncated {
+        parts.push("the project is too large to search completely for leftover uses".to_string());
+    }
+    parts.join("; ")
 }
 
 fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
@@ -979,7 +1520,28 @@ fn detect_workspace_language(root: &Path) -> Option<LanguageKind> {
     {
         return Some(LanguageKind::Cpp);
     }
-    None
+    // No project file: go by the sources, if they all speak the same language.
+    let mut kinds: Vec<LanguageKind> = [root.to_path_buf(), root.join("src")]
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flat_map(|entries| entries.flatten().take(1_000))
+        .filter_map(|e| LanguageKind::from_path(&e.path()))
+        .collect();
+    kinds.dedup();
+    match kinds[..] {
+        [LanguageKind::Cpp] => Some(LanguageKind::Cpp),
+        _ => None,
+    }
+}
+
+/// Whether clangd has build information for `file`: found by us below `root`, or by clangd
+/// itself in a directory above the file.
+fn has_compile_db(root: &Path, file: &Path) -> bool {
+    find_compile_commands_dir(root).is_some()
+        || file
+            .ancestors()
+            .skip(1)
+            .any(|a| a.join("compile_commands.json").is_file() || a.join("build/compile_commands.json").is_file())
 }
 
 fn find_compile_commands_dir(root: &Path) -> Option<PathBuf> {
@@ -1006,25 +1568,113 @@ fn find_compile_commands_dir(root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// First existing source file listed in the workspace's `compile_commands.json`
-/// (`file` resolved against the entry's `directory`).
+/// `(directory, entry)` of every entry in the workspace's `compile_commands.json`.
+fn compile_db_entries(root: &Path) -> Vec<(PathBuf, Value)> {
+    let Some(dir) = find_compile_commands_dir(root) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(dir.join("compile_commands.json")) else {
+        return Vec::new();
+    };
+    let Ok(Value::Array(entries)) = serde_json::from_str(&text) else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .map(|e| {
+            let base = e.get("directory").and_then(Value::as_str).map(PathBuf::from);
+            (base.unwrap_or_default(), e)
+        })
+        .collect()
+}
+
+/// Source file of an entry, resolved against its `directory`.
+fn entry_source((dir, entry): &(PathBuf, Value)) -> Option<PathBuf> {
+    // `join` keeps an absolute `file` as it is.
+    Some(dir.join(entry.get("file")?.as_str()?)).filter(|p| p.is_file())
+}
+
+/// First existing source file listed in the workspace's `compile_commands.json`.
 fn first_compile_db_source(root: &Path) -> Option<PathBuf> {
-    let db = find_compile_commands_dir(root)?.join("compile_commands.json");
-    let entries: Value = serde_json::from_str(&std::fs::read_to_string(db).ok()?).ok()?;
-    entries.as_array()?.iter().find_map(|e| {
-        let file = Path::new(e.get("file")?.as_str()?);
-        let path = if file.is_absolute() {
-            file.to_path_buf()
-        } else {
-            Path::new(e.get("directory")?.as_str()?).join(file)
+    compile_db_entries(root).iter().find_map(entry_source)
+}
+
+/// Canonical paths of the sources in the workspace's `compile_commands.json`.
+fn compile_db_sources(root: &Path) -> HashSet<PathBuf> {
+    compile_db_entries(root)
+        .iter()
+        .filter_map(entry_source)
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect()
+}
+
+/// Include directories of the project that are outside `root` and not system ones: headers
+/// there matter as much as the project's own.
+fn outside_include_dirs(root: &Path) -> Vec<PathBuf> {
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for (base, entry) in compile_db_entries(root) {
+        let args: Vec<&str> = match (entry.get("arguments"), entry.get("command")) {
+            (Some(Value::Array(a)), _) => a.iter().filter_map(Value::as_str).collect(),
+            (_, Some(Value::String(c))) => c.split_whitespace().collect(),
+            _ => continue,
         };
-        path.is_file().then_some(path)
-    })
+        for (i, arg) in args.iter().enumerate() {
+            let dir = match arg.strip_prefix("-I").or_else(|| arg.strip_prefix("-iquote")) {
+                Some("") => args.get(i + 1).copied(),
+                other => other,
+            };
+            let Some(dir) = dir.and_then(|d| std::fs::canonicalize(base.join(d)).ok()) else {
+                continue;
+            };
+            let system = ["/usr", "/opt", "/nix"].iter().any(|s| dir.starts_with(s)) || dir.parent().is_none();
+            if !system && !dir.starts_with(&canon_root) && !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clangd_usrs_tell_the_scope() {
+        for (usr, file, scope) in [
+            ("c:main.c@62@F@main@s", "main.c", Scope::Function),
+            ("c:main.cpp@62@F@main#@s", "main.cpp", Scope::Function),
+            ("c:main.c@F@helper", "main.c", Scope::File),
+            ("c:util.h@F@helper", "util.h", Scope::Project),
+            ("c:geo.h@12@macro@D", "geo.h", Scope::Project),
+            ("c:@F@escala", "main.c", Scope::Global),
+            ("c:@F@escala#I#I#", "main.cpp", Scope::Global),
+            ("c:@counter", "main.c", Scope::Global),
+            ("c:@S@Quad@F@area#1", "geo.hpp", Scope::Project),
+            ("c:@S@P@FI@x", "p.c", Scope::Project),
+            ("c:@N@ns@F@f#", "a.cpp", Scope::Project),
+            ("garbage", "a.c", Scope::Project),
+        ] {
+            assert_eq!(usr_scope(usr, Path::new("/p").join(file).as_path()), scope, "{usr}");
+        }
+    }
+
+    #[test]
+    fn include_directories_outside_the_project_are_watched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        for d in ["proj/build", "proj/inc", "common"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let root = base.join("proj");
+        let db = serde_json::json!([
+            { "directory": root.join("build"), "file": "a.c", "command": "cc -I../inc -I ../../common -I/usr/include -c a.c" },
+            { "directory": root.join("build"), "file": "b.c", "arguments": ["cc", "-I../../common"] },
+        ]);
+        std::fs::write(root.join("compile_commands.json"), db.to_string()).unwrap();
+        assert_eq!(outside_include_dirs(&root), [base.join("common")]);
+    }
 
     #[test]
     fn first_compile_db_source_resolves_relative_entries() {
@@ -1069,5 +1719,379 @@ mod tests {
         std::fs::create_dir_all(&mk).unwrap();
         std::fs::write(mk.join("Makefile"), "all:\n\t@true\n").unwrap();
         assert_eq!(detect_workspace_language(&mk), Some(LanguageKind::Cpp));
+    }
+
+    fn has_tools(names: &[&str]) -> bool {
+        let missing: Vec<_> = names.iter().filter(|n| find_tool(n).is_none()).collect();
+        if !missing.is_empty() {
+            eprintln!("skipped: {missing:?} not installed");
+        }
+        missing.is_empty()
+    }
+
+    /// Write `files` under a new directory and return it (canonical, so paths compare equal).
+    fn project(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        for (name, text) in files {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        (tmp, root)
+    }
+
+    fn read(root: &Path, name: &str) -> String {
+        std::fs::read_to_string(root.join(name)).unwrap()
+    }
+
+    fn compile_db(root: &Path, files: &[&str]) -> String {
+        let entries: Vec<Value> = files
+            .iter()
+            .map(|f| serde_json::json!({ "directory": root, "file": f, "command": format!("cc -Iinclude -c {f}") }))
+            .collect();
+        Value::Array(entries).to_string()
+    }
+
+    /// Rename, waiting for a server that is still indexing.
+    fn rename_ready(pool: &LspPool, file: &Path, at: (u32, u32), new_name: &str) -> RenameOutcome {
+        for _ in 0..30 {
+            let out = pool.rename(file, at.0, at.1, new_name, true).unwrap();
+            if out.applied || !out.note.as_deref().unwrap_or("").contains("call again") {
+                return out;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        panic!("server never became ready");
+    }
+
+    /// A minimal LSP server: appends its pid to `starts`, answers every request with null.
+    /// `deaf`: stop reading after the handshake.
+    fn fake_server(root: &Path, deaf: bool) -> Option<ServerCommand> {
+        let python = find_tool("python3").or_else(|| {
+            eprintln!("skipped: python3 not installed");
+            None
+        })?;
+        let script = r#"
+import json, os, sys, time
+open(sys.argv[1], "a").write(f"{os.getpid()}\n")
+inp, out = sys.stdin.buffer, sys.stdout.buffer
+time.sleep(0.4)
+while True:
+    size = 0
+    while (line := inp.readline().strip()):
+        if line.lower().startswith(b"content-length:"):
+            size = int(line.split(b":")[1])
+    if not size:
+        break
+    msg = json.loads(inp.read(size))
+    if msg.get("method") == "exit":
+        break
+    if "id" in msg:
+        body = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {} if msg["method"] == "initialize" else None}).encode()
+        out.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+        out.flush()
+    if msg.get("method") == "initialized" and sys.argv[2] == "deaf":
+        time.sleep(60)
+"#;
+        let mode = if deaf { "deaf" } else { "ok" };
+        Some(ServerCommand {
+            program: python,
+            args: vec![
+                "-c".into(),
+                script.into(),
+                root.join("starts").display().to_string(),
+                mode.into(),
+            ],
+            env: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn concurrent_calls_share_one_server_and_the_pool_is_bounded() {
+        let (_tmp, root) = project(&[]);
+        let Some(cmd) = fake_server(&root, false) else { return };
+        for i in 0..4 {
+            std::fs::create_dir_all(root.join(format!("p{i}"))).unwrap();
+            std::fs::write(root.join(format!("p{i}/CMakeLists.txt")), "").unwrap();
+            std::fs::write(root.join(format!("p{i}/a.c")), "int a;\n").unwrap();
+        }
+        let pool = LspPool::new(Some(root.clone()))
+            .with_server_override(LanguageKind::Cpp, cmd)
+            .with_max_servers(2);
+        let starts = || read(&root, "starts").lines().count();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| pool.hover(&root.join("p0/a.c"), 1, 5).unwrap());
+            }
+        });
+        assert_eq!(starts(), 1, "eight cold calls start one server");
+
+        // Least recently used first: p1 is dropped for p2, p0 stays.
+        pool.hover(&root.join("p1/a.c"), 1, 5).unwrap();
+        pool.hover(&root.join("p0/a.c"), 1, 5).unwrap();
+        pool.hover(&root.join("p2/a.c"), 1, 5).unwrap();
+        assert_eq!((starts(), pool.server_count()), (3, 2));
+        pool.hover(&root.join("p0/a.c"), 1, 5).unwrap();
+        assert_eq!(starts(), 3, "p0 was still running");
+
+        // A server in use is never stopped to make room.
+        let held = pool.client_for(LanguageKind::Cpp, &root.join("p0"), None).unwrap();
+        let held2 = pool.client_for(LanguageKind::Cpp, &root.join("p2"), None).unwrap();
+        pool.hover(&root.join("p3/a.c"), 1, 5).unwrap();
+        assert!(held.is_alive() && held2.is_alive());
+        drop((held, held2));
+        pool.evict_stale();
+        assert_eq!(pool.server_count(), 2);
+    }
+
+    #[test]
+    fn a_failed_start_is_reported_to_every_waiting_call() {
+        let (_tmp, root) = project(&[("a.c", "int a;\n")]);
+        let cmd = ServerCommand {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "sleep 0.3; echo broken >&2; exit 3".into()],
+            env: Vec::new(),
+        };
+        let pool = LspPool::new(Some(root.clone())).with_server_override(LanguageKind::Cpp, cmd);
+        let errors: Vec<String> = std::thread::scope(|s| {
+            let calls: Vec<_> = (0..3)
+                .map(|_| s.spawn(|| pool.hover(&root.join("a.c"), 1, 5).unwrap_err().to_string()))
+                .collect();
+            calls.into_iter().map(|c| c.join().unwrap()).collect()
+        });
+        assert!(errors.iter().all(|e| e.contains("exited unexpectedly")), "{errors:?}");
+        assert_eq!(pool.server_count(), 0);
+    }
+
+    #[test]
+    fn a_server_that_stops_reading_cannot_hang_a_call() {
+        // Larger than any pipe buffer.
+        let text = "int a;\n".repeat(200_000);
+        let (_tmp, root) = project(&[("a.c", &text)]);
+        let Some(cmd) = fake_server(&root, true) else { return };
+        let pool = LspPool::new(Some(root.clone()))
+            .with_server_override(LanguageKind::Cpp, cmd)
+            .with_timeouts(
+                Duration::from_secs(10),
+                Duration::from_millis(500),
+                Duration::from_secs(600),
+            );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(pool.hover(&root.join("a.c"), 1, 5).map(|_| ()));
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("the call respects its timeout");
+        assert!(matches!(result, Err(LspError::Timeout { .. })), "{result:?}");
+    }
+
+    #[test]
+    fn workspace_language_comes_from_sources_or_a_clear_error() {
+        let (_tmp, root) = project(&[("c/a.c", ""), ("empty/notes.txt", "")]);
+        assert_eq!(detect_workspace_language(&root.join("c")), Some(LanguageKind::Cpp));
+        let pool = LspPool::new(Some(root.join("empty")));
+        let err = pool.workspace_symbols("x", None, None).unwrap_err().to_string();
+        assert!(err.contains("pass `language`"), "{err}");
+    }
+
+    #[test]
+    fn live_clangd_follows_edits_made_behind_its_back() {
+        if !has_tools(&["clangd"]) {
+            return;
+        }
+        let (_tmp, root) = project(&[
+            (
+                "include/geo.h",
+                "int escala(int v, int f);\n#define DOBRO(x) escala((x), 2)\n",
+            ),
+            (
+                "src/geo.c",
+                "#include \"geo.h\"\nint escala(int v, int f) { return v * f; }\n",
+            ),
+            (
+                "src/main.c",
+                "#include \"geo.h\"\nint usa(void);\nint main(void) { return escala(1, 2) + usa(); }\n",
+            ),
+            (
+                "src/uso.c",
+                "#include \"geo.h\"\nint usa(void) { return escala(3, 4); }\n",
+            ),
+            ("CMakeLists.txt", ""),
+        ]);
+        std::fs::write(
+            root.join("compile_commands.json"),
+            compile_db(&root, &["src/geo.c", "src/main.c", "src/uso.c"]),
+        )
+        .unwrap();
+        let pool = LspPool::new(Some(root.clone()));
+        let main = root.join("src/main.c");
+        let at = (3, 25);
+        assert!(pool.hover(&root.join("src/uso.c"), 2, 24).unwrap().is_some());
+        let clean = pool.diagnostics(&main, None).unwrap();
+        assert!(clean.complete && clean.items.is_empty(), "{clean:?}");
+
+        // Diagnostics follow a header, in both directions, although `main.c` never changes.
+        let header = read(&root, "include/geo.h");
+        std::fs::write(root.join("include/geo.h"), header.replace("int v, int f", "int v")).unwrap();
+        let broken = pool.diagnostics(&main, None).unwrap();
+        assert!(broken.items.iter().any(|d| d.severity == "error"), "{broken:?}");
+        std::fs::write(root.join("include/geo.h"), &header).unwrap();
+        let fixed = pool.diagnostics(&main, None).unwrap();
+        assert!(fixed.complete && fixed.items.is_empty(), "{fixed:?}");
+
+        // One open and one never opened file change: positions move and a use appears.
+        for f in ["src/uso.c", "src/geo.c"] {
+            std::fs::write(
+                root.join(f),
+                format!("// one line\n// another line\n{}", read(&root, f)),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            root.join("src/uso.c"),
+            read(&root, "src/uso.c") + "int mais(void) { return escala(9, 9); }\n",
+        )
+        .unwrap();
+        let refs = pool.references(&main, at.0, at.1, true).unwrap();
+        for r in &refs {
+            let line = read(&root, r.file.strip_prefix(&root).unwrap().to_str().unwrap());
+            let line = line.lines().nth(r.line as usize - 1).unwrap().to_string();
+            assert!(line.contains("escala"), "{}:{}: {line}", r.file.display(), r.line);
+        }
+        let uses = |n: &str| refs.iter().filter(|r| r.file.ends_with(n)).count();
+        assert_eq!((uses("uso.c"), uses("geo.c")), (2, 1), "{refs:?}");
+
+        let out = rename_ready(&pool, &main, at, "fator");
+        assert!(out.applied, "{out:?}");
+        assert!(read(&root, "src/uso.c").starts_with("// one line\n// another line\n"));
+        assert!(read(&root, "src/uso.c").contains("mais(void) { return fator(9, 9)"));
+        assert!(!read(&root, "src/geo.c").contains("escala"));
+        // The macro body is out of clangd's reach: say so.
+        let left = out.leftovers.unwrap();
+        assert!(!out.complete && left.total == 1, "{left:?}");
+        assert_eq!((left.items[0].kind, left.items[0].line), (LeftoverKind::Macro, 2));
+    }
+
+    #[test]
+    fn live_clangd_without_a_compile_db_never_writes_a_partial_rename() {
+        if !has_tools(&["clangd"]) {
+            return;
+        }
+        let main_c = "#include \"geo.h\"\nstatic int own(int n) { return n; }\nint main(void) { int k = escala(1, 2); return own(k); }\n";
+        let (_tmp, root) = project(&[
+            ("geo.h", "int escala(int v, int f);\n"),
+            (
+                "geo.c",
+                "#include \"geo.h\"\nint escala(int v, int f) { return v * f; }\n",
+            ),
+            ("main.c", main_c),
+            ("Makefile", "all:\n"),
+        ]);
+        let pool = LspPool::new(Some(root.clone()));
+        let main = root.join("main.c");
+        let out = pool.rename(&main, 3, 27, "fator", true).unwrap();
+        assert!(!out.applied && !out.complete, "{out:?}");
+        assert!(out.note.unwrap().contains("compile_commands.json"));
+        assert_eq!(read(&root, "main.c"), main_c);
+        for (at, local) in [((3, 27), false), ((3, 22), true), ((2, 12), true)] {
+            let note = pool.cross_file_note(&main, at.0, at.1, None);
+            assert_eq!(note.is_none(), local, "{at:?}: {note:?}");
+        }
+        // Symbols other files cannot see are still renamed.
+        assert!(rename_ready(&pool, &main, (3, 22), "total").complete);
+        assert!(rename_ready(&pool, &main, (2, 12), "same").complete);
+        assert_eq!(
+            read(&root, "main.c"),
+            main_c
+                .replace("own", "same")
+                .replace("int k", "int total")
+                .replace("(k)", "(total)")
+        );
+    }
+
+    #[test]
+    fn live_rust_analyzer_follows_edits_and_reports_what_it_cannot_check() {
+        if !has_tools(&["rust-analyzer", "cargo"]) {
+            return;
+        }
+        let manifest = "[workspace]\n[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let lib = "mod uso;\npub fn soma(a: i32) -> i32 { a }\nmacro_rules! m { () => { soma(1) }; }\npub fn n() -> i32 { m!() }\n";
+        let uso = "use crate::soma;\npub struct P { pub r#type: i32 }\npub fn p(r#type: i32) -> P { let _ = soma(r#type); P { r#type } }\n";
+        let (_tmp, root) = project(&[("Cargo.toml", manifest), ("src/lib.rs", lib), ("src/uso.rs", uso)]);
+        let pool = LspPool::new(Some(root.clone())).with_timeouts(
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_secs(600),
+        );
+        let file = |n: &str| root.join(n);
+        for _ in 0..60 {
+            if pool.hover(&file("src/uso.rs"), 3, 38).unwrap().is_some() && pool.busy(&file("src/uso.rs")).is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+
+        // An open file changes on disk, and a new one appears.
+        std::fs::write(
+            file("src/uso.rs"),
+            format!("// one\n// two\n{uso}pub fn extra() -> i32 {{ soma(7) }}\n"),
+        )
+        .unwrap();
+        std::fs::write(file("src/novo.rs"), "pub fn novo() -> i32 { crate::soma(3) }\n").unwrap();
+        std::fs::write(file("src/lib.rs"), format!("{lib}mod novo;\n")).unwrap();
+        let found = pool.workspace_symbols("extra", None, None).unwrap();
+        assert!(
+            found.symbols.iter().any(|s| s.name == "extra") && !found.capped,
+            "{found:?}"
+        );
+        let out = rename_ready(&pool, &file("src/lib.rs"), (2, 8), "adiciona");
+        assert!(out.applied, "{out:?}");
+        assert!(read(&root, "src/uso.rs").starts_with("// one\n// two\nuse crate::adiciona;\n"));
+        assert!(read(&root, "src/uso.rs").contains("{ adiciona(7) }"));
+        assert!(read(&root, "src/novo.rs").contains("crate::adiciona(3)"));
+        let left = out.leftovers.unwrap();
+        assert!(!out.complete && left.items[0].kind == LeftoverKind::Macro, "{left:?}");
+
+        // Raw identifiers and field shorthand are legitimate edits.
+        let out = rename_ready(&pool, &file("src/uso.rs"), (4, 20), "tipo");
+        assert!(out.applied, "{out:?}");
+        assert!(read(&root, "src/uso.rs").contains("pub struct P { pub tipo: i32 }"));
+        assert!(
+            read(&root, "src/uso.rs").contains("P { tipo: r#type }"),
+            "{}",
+            read(&root, "src/uso.rs")
+        );
+
+        // A clean result needs a `cargo check` that actually ran.
+        std::fs::write(
+            file("src/lib.rs"),
+            read(&root, "src/lib.rs").replace("{ soma(1) }", "{ adiciona(1) }"),
+        )
+        .unwrap();
+        let wait = Some(Duration::from_secs(60));
+        let ok = pool.diagnostics(&file("src/lib.rs"), wait).unwrap();
+        assert!(ok.complete, "{ok:?}");
+        std::fs::write(file("Cargo.toml"), format!("{manifest}junk = = 1\n")).unwrap();
+        let bad = pool.diagnostics(&file("src/lib.rs"), wait).unwrap();
+        assert!(!bad.complete && bad.problem.is_some(), "{bad:?}");
+        std::fs::write(file("Cargo.toml"), manifest).unwrap();
+        let again = pool.diagnostics(&file("src/lib.rs"), wait).unwrap();
+        assert!(again.complete, "{again:?}");
+    }
+
+    #[test]
+    fn loose_rust_files_are_never_reported_as_clean() {
+        let (_tmp, root) = project(&[("s.rs", "fn main() { let x: i32 = \"a\"; }\n")]);
+        if !outside_cargo_project(&root.join("s.rs")) {
+            eprintln!("skipped: the temporary directory is inside a Cargo project");
+            return;
+        }
+        let pool = LspPool::new(Some(root.clone()));
+        let out = pool.diagnostics(&root.join("s.rs"), None).unwrap();
+        assert!(!out.complete && out.problem.unwrap().contains("Cargo"));
+        assert!(pool.hover(&root.join("s.rs"), 1, 17).is_err());
+        assert_eq!(pool.server_count(), 0);
     }
 }

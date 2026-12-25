@@ -10,6 +10,13 @@ use crate::error::{LspError, Result};
 /// `Content-Length` would otherwise make the bridge allocate it up front and abort.
 pub const MAX_MESSAGE_BYTES: usize = 256 << 20;
 
+/// One LSP JSON-RPC message framed with `Content-Length`.
+pub fn frame_message(msg: &Value) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    write_message(&mut out, msg)?;
+    Ok(out)
+}
+
 /// Write one LSP JSON-RPC message framed with `Content-Length`.
 pub fn write_message<W: Write>(writer: &mut W, msg: &Value) -> Result<()> {
     let payload = serde_json::to_vec(msg)?;

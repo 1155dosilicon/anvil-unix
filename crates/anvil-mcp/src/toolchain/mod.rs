@@ -568,7 +568,10 @@ fn build_summary(
             let first = first.replacen(" First error:", " First:", 1);
             return format!("{} failed: {errors} file(s) need formatting.{first}", p.action);
         }
-        let at_least = if stopped_early(&p.stdout) || stopped_early(&p.stderr) {
+        let at_least = if stopped_early(&p.stdout)
+            || stopped_early(&p.stderr)
+            || p.cap.stdout_omitted + p.cap.stderr_omitted > 0
+        {
             "at least "
         } else {
             ""

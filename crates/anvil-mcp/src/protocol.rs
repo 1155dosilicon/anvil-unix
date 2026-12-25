@@ -43,7 +43,7 @@ const LSP_EVICT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Once the client closes stdin, how long calls already received may still run. Closing
 /// stdin is how MCP clients disconnect: nobody is left to read a 30-minute build.
-const DISCONNECT_GRACE: Duration = Duration::from_secs(10);
+const DISCONNECT_GRACE: Duration = Duration::from_secs(2);
 
 /// Sent in `initialize`: how an agent should drive this server.
 pub const INSTRUCTIONS: &str = "Linux build, run, debug and code-navigation tools over the installed toolchains. \
@@ -51,7 +51,7 @@ Lines and cols are 1-based; relative paths resolve against `workspace` (default:
 Read `summary`, then `diagnostics` or `tests.failures`. Cuts are reported (`*_omitted`, `truncated`); `verbose: true` returns more. \
 Use the shell for text search and for plain runs you want to pipe or filter. Use these tools for structured errors, sanitizers, valgrind/strace, debugging and semantic queries (lsp_*). \
 In lsp_* pass `symbol`, not `col`: LSP cols count UTF-16 units, compiler cols bytes or characters. \
-On `indexing` or `complete: false`, call again. `stale_risk`: answered before an earlier build or run ended. \
+On `indexing`, call again; on `complete: false`, read `note`. `stale_risk`: answered before an earlier build or run ended. \
 rust-analyzer runs build scripts and proc-macros: for untrusted code start the server with ANVIL_UNTRUSTED=1. \
 Guides: skill_read.";
 

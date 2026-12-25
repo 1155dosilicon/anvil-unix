@@ -148,46 +148,46 @@ mod tests {
 
     #[test]
     fn posix_uri_round_trip() {
-        let uri = path_to_uri(Path::new("/home/eli/my project/main.rs")).unwrap();
-        assert_eq!(uri, "file:///home/eli/my%20project/main.rs");
+        let uri = path_to_uri(Path::new("/home/dev/my project/main.rs")).unwrap();
+        assert_eq!(uri, "file:///home/dev/my%20project/main.rs");
         let back = uri_to_path(&uri).unwrap();
-        assert_eq!(back, PathBuf::from("/home/eli/my project/main.rs"));
+        assert_eq!(back, PathBuf::from("/home/dev/my project/main.rs"));
     }
 
     #[test]
     fn localhost_and_stray_percent_work() {
         assert_eq!(
-            uri_to_path("file://LOCALHOST/home/eli/a.c").unwrap(),
-            PathBuf::from("/home/eli/a.c")
+            uri_to_path("file://LOCALHOST/home/dev/a.c").unwrap(),
+            PathBuf::from("/home/dev/a.c")
         );
         assert_eq!(
-            uri_to_path("file:///home/eli/100%25/50%done.rs").unwrap(),
-            PathBuf::from("/home/eli/100%/50%done.rs")
+            uri_to_path("file:///home/dev/100%25/50%done.rs").unwrap(),
+            PathBuf::from("/home/dev/100%/50%done.rs")
         );
-        assert_eq!(uri_to_path("file:///home/eli/a%00.rs"), None);
+        assert_eq!(uri_to_path("file:///home/dev/a%00.rs"), None);
     }
 
     #[test]
     fn normalize_uri_preserves_unix_case_and_collapses_dot_segments() {
         assert_ne!(
-            normalize_uri("file:///home/eli/Foo.rs"),
-            normalize_uri("file:///home/eli/foo.rs")
+            normalize_uri("file:///home/dev/Foo.rs"),
+            normalize_uri("file:///home/dev/foo.rs")
         );
         assert_eq!(
-            normalize_uri("file:///home/eli/dir/"),
-            normalize_uri("file:///home/eli/dir")
+            normalize_uri("file:///home/dev/dir/"),
+            normalize_uri("file:///home/dev/dir")
         );
         assert_eq!(
-            path_to_uri(Path::new("/home/eli/proj/./src/../src/lib.rs")).unwrap(),
-            "file:///home/eli/proj/src/lib.rs"
+            path_to_uri(Path::new("/home/dev/proj/./src/../src/lib.rs")).unwrap(),
+            "file:///home/dev/proj/src/lib.rs"
         );
         assert_eq!(
-            normalize_uri("file:///home/eli/proj/./src/lib.rs"),
-            normalize_uri("file:///home/eli/proj/src/lib.rs")
+            normalize_uri("file:///home/dev/proj/./src/lib.rs"),
+            normalize_uri("file:///home/dev/proj/src/lib.rs")
         );
         assert_eq!(
-            normalize_uri("file:///home/eli/proj/src/../src/lib.rs"),
-            normalize_uri("file:///home/eli/proj/src/lib.rs")
+            normalize_uri("file:///home/dev/proj/src/../src/lib.rs"),
+            normalize_uri("file:///home/dev/proj/src/lib.rs")
         );
         assert_eq!(clean_posix_path(Path::new("/../../a")), PathBuf::from("/a"));
     }

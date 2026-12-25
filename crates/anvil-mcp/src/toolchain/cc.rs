@@ -748,6 +748,12 @@ pub(super) fn merge_captures(caps: Vec<Captured>) -> Captured {
         }
         all.elapsed = all.elapsed.max(cap.elapsed);
         all.cancelled |= cap.cancelled;
+        all.interrupted |= cap.interrupted;
+        all.binary |= cap.binary;
+        all.stdout_omitted += cap.stdout_omitted;
+        all.stderr_omitted += cap.stderr_omitted;
+        all.survivors += cap.survivors;
+        all.leftover.extend(cap.leftover);
         if all.success() {
             all.status = cap.status;
         }

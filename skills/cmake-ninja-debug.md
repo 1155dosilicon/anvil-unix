@@ -16,9 +16,8 @@ description: CMakeLists.txt setup for Linux/Unix with `anvil-unix` (Ninja, compi
    builds in `build-san/` and `CMakeLists.txt` stays as it is.
 4. **Debug**: see below.
 
-`cc_build` configures old projects with `CMAKE_POLICY_VERSION_MINIMUM=3.5` so that
-CMake 4 accepts them. A plain `cmake` in your terminal may still refuse them: raise
-`cmake_minimum_required` to fix it for good.
+CMake 4 refuses projects that ask for a version below 3.5. Raise
+`cmake_minimum_required`, or pass `extra_args: ["-DCMAKE_POLICY_VERSION_MINIMUM=3.5"]`.
 
 ## Minimal CMakeLists.txt
 
