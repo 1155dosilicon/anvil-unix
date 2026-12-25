@@ -69,8 +69,8 @@ struct RanBinary {
     stderr: Vec<String>,
     /// `SIGABRT`, `exit status: 3`: how it ended, unless it was a plain test failure.
     crash: Option<String>,
-    /// Cargo named its target among those that failed.
-    failed: bool,
+    /// The option that Cargo gave to run its target again, when it failed: `-p app --lib`.
+    failed: Option<String>,
 }
 
 /// Read a word that Cargo quoted for a shell. Returns it with the text from its end on: a space or
@@ -193,7 +193,7 @@ fn quiet_failures(stderr: &str, cwd: &Path, artifacts: &[TestArtifact]) -> Vec<R
             out.push(RanBinary {
                 exe,
                 stderr: std::mem::take(&mut printed),
-                failed: true,
+                failed: Some(option.to_string()),
                 crash: None,
             });
         } else if let Some(last) = out.last_mut().filter(|_| printed.is_empty() && text.starts_with(ENDED)) {
@@ -265,7 +265,9 @@ fn ran_binaries(stderr: &str, cwd: &Path, artifacts: &[TestArtifact]) -> Vec<Ran
             // Not that of another run, started by a test.
             let own =
                 |a: &TestArtifact| last.exe.as_ref().is_some_and(|e| same_file(e, &a.exe)) && a.is_selected_by(option);
-            last.failed |= artifacts.iter().any(own);
+            if artifacts.iter().any(own) {
+                last.failed = Some(option.to_string());
+            }
         } else if !t.is_empty() && !t.starts_with("error: test failed") && t != "Caused by:" {
             last.stderr.push(line.to_string());
         }
@@ -284,6 +286,20 @@ struct TestArtifact {
     /// `test`, `bench`, `bin`, `example`, or a kind of library.
     kind: String,
     manifest: PathBuf,
+    /// Empty when unknown.
+    package: String,
+}
+
+/// The name in a package id: `path+file:///w/app#0.1.0`, `path+file:///w/dir#app@0.1.0` or, before
+/// Cargo 1.77, `app 0.1.0 (path+file:///w/app)`.
+fn package_name(id: &str) -> &str {
+    let Some((source, version)) = id.rsplit_once('#') else {
+        return id.split_once(' ').map_or("", |(name, _)| name);
+    };
+    match version.split_once('@') {
+        Some((name, _)) => name,
+        None => source.rsplit('/').next().unwrap_or(""),
+    }
 }
 
 fn test_artifacts(stdout: &str) -> Vec<TestArtifact> {
@@ -298,6 +314,7 @@ fn test_artifacts(stdout: &str) -> Vec<TestArtifact> {
                 name: v["target"]["name"].as_str()?.into(),
                 kind: v["target"]["kind"][0].as_str()?.into(),
                 manifest: v["manifest_path"].as_str()?.into(),
+                package: package_name(v["package_id"].as_str().unwrap_or("")).into(),
             })
         })
         .collect()
@@ -320,9 +337,15 @@ impl TestArtifact {
     /// `option` may also select the package: `-p app --lib`.
     fn is_selected_by(&self, option: &str) -> bool {
         let own = self.option();
-        option
-            .strip_suffix(own.as_str())
-            .is_some_and(|before| before.is_empty() || before.ends_with(' '))
+        let Some(before) = option.strip_suffix(own.as_str()) else {
+            return false;
+        };
+        match before.trim_end().strip_prefix("-p ") {
+            Some(package) if before.ends_with(' ') => {
+                self.package.is_empty() || package.split('@').next() == Some(self.package.as_str())
+            }
+            _ => before.is_empty() || before.ends_with(' '),
+        }
     }
 
     /// Whether the manifest gives this target `harness = false`.
@@ -677,9 +700,9 @@ fn explain_interrupted(
     (explained, known)
 }
 
-/// Warning for the targets that failed as a whole, which no failed test accounts for: programs with
-/// `harness = false`, unless every target gave a standard result, and binaries that crashed outside
-/// the tests in `known`.
+/// Warning for the targets whose failure may not show in the failed tests: programs with `harness =
+/// false`, unless they ended like a standard test binary and `all_reported` a standard result, and
+/// binaries that crashed outside the tests in `known`. Which target printed a result is not known.
 fn failed_targets(
     failures: &[RanBinary],
     known: &[PathBuf],
@@ -687,27 +710,26 @@ fn failed_targets(
     artifacts: &[TestArtifact],
 ) -> Option<String> {
     let mut names = Vec::new();
-    for b in failures.iter().filter(|b| b.failed) {
+    for b in failures {
+        let Some(option) = &b.failed else {
+            continue;
+        };
         let Some(a) = artifacts
             .iter()
             .find(|a| b.exe.as_ref().is_some_and(|e| same_file(e, &a.exe)))
         else {
             continue;
         };
-        let missed = if a.has_own_harness() {
-            !all_reported
-        } else {
-            b.crash.is_some()
-        };
+        let missed = b.crash.is_some() || (a.has_own_harness() && !all_reported);
         if !missed || known.iter().any(|k| same_file(k, &a.exe)) {
             continue;
         }
         let status = b.crash.as_deref().unwrap_or("exit status: 101");
-        names.push(format!("`{}` ({status})", a.option()));
+        names.push(format!("`{option}` ({status})"));
     }
     (!names.is_empty()).then(|| {
         format!(
-            "test target(s) that failed as a whole, not counted among the failed tests: {}",
+            "test target(s) that failed, for reasons that may be missing from the failed tests: {}",
             super::cc_test::name_list(&names)
         )
     })
@@ -967,7 +989,13 @@ pub fn run_cargo(req: &CargoRequest, ctx: &CallContext) -> Result<ToolchainRunRe
         }
         warnings.extend(uncounted);
         if !cap.success() && !cap.cancelled {
-            let all_reported = !ran.is_empty() && reported + usize::from(cap.timed_out()) >= ran.len();
+            let all_reported = if ran.is_empty() {
+                // `--quiet`: each library may give one more result, for its doctests.
+                let libs = artifacts.iter().filter(|a| a.is_lib()).count();
+                !cap.timed_out() && reported >= artifacts.len() + libs
+            } else {
+                reported + usize::from(cap.timed_out()) >= ran.len()
+            };
             let failures = if ran.is_empty() { &quiet_failed } else { &ran };
             warnings.extend(failed_targets(failures, &known, all_reported, &artifacts));
         }
@@ -1160,6 +1188,7 @@ mod cargo_tests {
             name: "t".into(),
             kind: "test".into(),
             manifest: "/w/Cargo.toml".into(),
+            package: String::new(),
         };
         let artifacts = [artifact("/w/target/a-1"), artifact("/w x/b-2")];
         let text = concat!(
@@ -1392,7 +1421,7 @@ mod cargo_tests {
             rep.warnings.iter().any(|w| w.starts_with("1 of the 4 test target(s)")),
             "{rep:?}"
         );
-        let cited = "not counted among the failed tests: `--test lines` (exit status: 3)";
+        let cited = "may be missing from the failed tests: `--test lines` (exit status: 3)";
         assert!(rep.warnings.iter().any(|w| w.ends_with(cited)), "{rep:?}");
     }
 
@@ -1424,6 +1453,86 @@ mod cargo_tests {
             let rep = run_cargo(&req, &CallContext::default()).unwrap();
             assert_eq!(counts(&rep), (0, 1, 0), "{extra:?}: {rep:?}");
             let cited = "failed tests: `--test exits` (exit status: 4), `--test panics` (exit status: 101)";
+            assert!(rep.warnings.iter().any(|w| w.ends_with(cited)), "{extra:?}: {rep:?}");
+        }
+    }
+
+    /// Such a target may print its results like a standard one, and they are counted.
+    #[test]
+    fn counted_failures_are_not_said_to_be_missing() {
+        if !have_tools(&["cargo"]) {
+            return;
+        }
+        let like_libtest = r#"fn main() {
+            println!("\nrunning 2 tests\ntest mim_a ... ok\ntest mim_b ... FAILED\n\nfailures:\n\n---- mim_b ----\nbroken\n\n\nfailures:\n    mim_b\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n");
+            std::process::exit(101)
+        }"#;
+        for (others, extra) in [
+            (false, &[][..]),
+            (false, &["-q"]),
+            (true, &[]),
+            (true, &["-v"]),
+            (true, &["-q"]),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut targets = vec![("m", true, like_libtest)];
+            if others {
+                targets.push(("mute", true, "fn main() {}\n"));
+            }
+            package_with_targets(tmp.path(), "#[test] fn unit() {}\n", &targets);
+            let mut req = test_request(tmp.path());
+            req.extra_args = args(extra);
+            let rep = run_cargo(&req, &CallContext::default()).unwrap();
+            assert_eq!(counts(&rep), (2, 1, 0), "{extra:?}: {rep:?}");
+            let cited: Vec<_> = rep.warnings.iter().filter(|w| w.contains("`--test m`")).collect();
+            if others {
+                // Which of the two printed the results is not known.
+                assert!(
+                    cited.len() == 1 && cited[0].contains("may be missing"),
+                    "{extra:?}: {rep:?}"
+                );
+            } else {
+                assert!(cited.is_empty(), "{extra:?}: {rep:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failing_target_is_named_with_its_package() {
+        for (id, name) in [
+            ("path+file:///w/app#0.1.0", "app"),
+            ("path+file:///w/dir#app@0.1.0", "app"),
+            ("app 0.1.0 (path+file:///w/dir)", "app"),
+            ("", ""),
+        ] {
+            assert_eq!(package_name(id), name);
+        }
+        if !have_tools(&["cargo"]) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"aa\", \"dir\", \"cc\"]\n",
+        )
+        .unwrap();
+        for (dir, name, own) in [
+            ("aa", "aa", ""),
+            ("dir", "bb", "std::process::exit(9)"),
+            ("cc", "cc", "panic!()"),
+        ] {
+            let dir = tmp.path().join(dir);
+            package_with_targets(&dir, "", &[("cu", true, &format!("fn main() {{ {own} }}\n"))]);
+            let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+            // The name of a package need not be that of its directory.
+            let manifest = manifest.replace("\"mixed\"", &format!("{name:?}"));
+            std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        }
+        for extra in [&[][..], &["-v"], &["-q"]] {
+            let mut req = test_request(tmp.path());
+            req.extra_args = args(extra);
+            let rep = run_cargo(&req, &CallContext::default()).unwrap();
+            let cited = "failed tests: `-p bb --test cu` (exit status: 9), `-p cc --test cu` (exit status: 101)";
             assert!(rep.warnings.iter().any(|w| w.ends_with(cited)), "{extra:?}: {rep:?}");
         }
     }
