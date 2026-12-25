@@ -299,6 +299,7 @@ fn build_catalogue() -> Vec<Value> {
             Effect::Read,
             json!({
                 "file": string(""),
+                "limit": integer("Default 30, max 200; errors first.", 1),
                 "wait_ms": with(integer("Default 15000 Rust, 8000 C/C++.", 0), "maximum", json!(120_000))
             }),
             &["file"],
@@ -482,5 +483,34 @@ mod schema_tests {
             assert_eq!(hints(name)["destructiveHint"], true, "{name}");
         }
         assert_eq!(hints("lsp_hover")["readOnlyHint"], true);
+    }
+
+    /// Arguments are validated against the schema, so a handler that reads a parameter the
+    /// schema does not declare would never receive it.
+    #[test]
+    fn every_parameter_a_handler_reads_is_declared() {
+        let mut checked = 0;
+        for source in [include_str!("mod.rs"), include_str!("lsp.rs")] {
+            for body in source.split("fn call_").skip(1) {
+                let Some(tool) = body.split('(').next() else { continue };
+                let Some(schema) = input_schema(tool) else { continue };
+                let body = body.split("\n    }\n").next().unwrap_or(body);
+                for found in body.split("(args, \"").chain(body.split("args.get(\"")).skip(1) {
+                    let key = found.split('"').next().unwrap_or_default();
+                    if key.is_empty() || !key.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+                        continue;
+                    }
+                    let declared = schema["properties"].as_object().unwrap().iter().any(|(name, prop)| {
+                        name == key || prop["x-alias"].as_array().is_some_and(|a| a.iter().any(|v| v == key))
+                    });
+                    assert!(
+                        declared || key == "verbose",
+                        "{tool} reads `{key}`, missing from its schema"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 40, "the scan found only {checked} parameters");
     }
 }

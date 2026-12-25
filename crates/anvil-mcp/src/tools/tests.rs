@@ -287,6 +287,7 @@ fn live_clangd_symbol_lookup_snippets_and_cc_build_refresh() {
         || anvil_core::tools::find_tool("cmake").is_none()
         || anvil_core::tools::find_tool("clang++").is_none()
     {
+        eprintln!("skipped: needs clangd and its build tools");
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -423,6 +424,7 @@ fn live_clangd_symbol_lookup_snippets_and_cc_build_refresh() {
 #[test]
 fn live_rust_analyzer_workspace_symbols_includes_functions() {
     if anvil_core::tools::find_tool("rust-analyzer").is_none() || anvil_core::tools::find_tool("cargo").is_none() {
+        eprintln!("skipped: needs rust-analyzer and its build tools");
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -464,6 +466,7 @@ fn live_rust_analyzer_workspace_symbols_includes_functions() {
 #[test]
 fn live_clangd_fallback_flags_missing_db_note_and_cold_code_actions() {
     if anvil_core::tools::find_tool("clangd").is_none() {
+        eprintln!("skipped: needs clangd and its build tools");
         return;
     }
     let tmp = tempfile::tempdir().unwrap();

@@ -306,7 +306,7 @@ mod validate_tests {
             (
                 "lsp_diagnostics",
                 json!({ "file": "a", "zzz": 1 }),
-                "valid: file, wait_ms",
+                "valid: file, limit, wait_ms",
             ),
             ("skill_list", json!({ "zzz": 1 }), "takes none"),
         ] {

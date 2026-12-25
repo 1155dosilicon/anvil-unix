@@ -4,42 +4,45 @@ title: Rust Systems Programming on Linux/Unix with Anvil
 description: Build, test, lint, sanitize and debug Rust on Linux/Unix with `anvil-unix` (Cargo MCP, rust-analyzer, macro expansion, C FFI, fast linkers and LLDB).
 ---
 
-## MCP workflow (prefer over shell)
+## Workflow
 
-1. `rust_cargo`: `check` -> `clippy` -> `test` -> `fmt_check`/`fmt` -> `doc` -> `build`.
-   Supports `env` (e.g. `{"RUST_BACKTRACE": "1", "RUSTFLAGS": "..."}`).
-   Read `summary`, then `diagnostics` (`label`, `notes`, `fixes`) or `tests.failures`.
-   Fix the first compiler error first; errors are prioritized ahead of warnings.
-2. `build` returns built binary paths in `output` (or `executables`); pass them
-   directly to `run_program` (with `env`, `stdin`, POSIX signal decoding, or
-   `runner: "valgrind" | "strace"`) or `debug_run` (auto-selects `rust-lldb`
-   pretty-printers for Rust binaries; supports `stdin`, `env`, `breakpoints`).
-3. LSP tools accept `symbol` on `line` instead of counting `col`: use
-   `lsp_hover(expand_macro: true)` to expand macros/derives, `lsp_implementation`
-   to find trait `impl`s, `lsp_type_definition` to jump to inferred types, and
-   `lsp_call_hierarchy` for callers/callees.
-4. Shell fallback (for `cargo new`, `cargo add`, `cargo bench`): `rustup` and
-   `cargo` live in `~/.cargo/bin`.
+1. `rust_cargo(action: "check")` while editing, then `"clippy"`, `"test"` and
+   `"fmt_check"` (`"fmt"` rewrites files). Fix the first error first; `fixes` holds
+   the compiler's own suggestions. Cargo flags without a parameter of their own go
+   in `extra_args`: `["--features", "x"]`, `["--all-targets"]`.
+2. One test: `rust_cargo(action: "test", test_filter: "name")`. A filter that
+   matches nothing is a failure, not a pass. Add `env: {"RUST_BACKTRACE": "1"}`
+   for the backtrace of a panic.
+3. `rust_cargo(action: "build")` returns the binaries in `output` or
+   `executables`. Run them from the shell, or with `run_program` to decode a crash
+   signal.
+4. Crash, panic or hang: `debug_run(program: "target/debug/<bin>")`. Rust binaries
+   use `rust-lldb`, so `String`, `Vec` and `Option` print readably.
+5. Shell for the rest: `cargo new`, `cargo add`, `cargo bench`, `cargo tree`.
 
-## Linux/Unix Rust tips & fast linking
+## Navigation
 
-- **Fast linkers (`mold` / `lld`)**: if `mold` or `ld.lld` is installed, you
-  can speed up incremental builds in `.cargo/config.toml`:
+Pass `symbol` and `line` rather than `col`. `lsp_implementation` finds the `impl`s
+of a trait, `lsp_type_definition` the inferred type, `lsp_call_hierarchy` the
+callers. `lsp_hover(expand_macro: true)` expands the macro call on that line;
+rust-analyzer cannot expand built-in derives (`Debug`, `Clone`), so use
+`cargo expand` for those. After `lsp_rename`, run `check`: uses inside macros may
+be missed.
+
+rust-analyzer runs the project's build scripts and proc-macros. For code you do not
+trust, start the server with `ANVIL_UNTRUSTED=1`.
+
+## Tips
+
+- **Faster linking** with `mold` (or `lld`), in `.cargo/config.toml`:
   ```toml
   [target.x86_64-unknown-linux-gnu]
   linker = "clang"
   rustflags = ["-C", "link-arg=-fuse-ld=mold"]
   ```
-- **C / C++ FFI (`cc` / `cxx` / `bindgen`)**: system `clang`/`gcc` and `glibc`
-  match the default `x86_64-unknown-linux-gnu` host target directly. Check
-  `pkg-config --libs --cflags <lib>` for system C libraries.
-- **Offline fallback**: if `crates.io` is unreachable, pass `--offline` in
-  `extra_args` (or `rust_cargo` retries/reports network errors clearly).
-- **Debugging & profiling**:
-  - Use `debug_run` with debug builds (`target/debug/<bin>`); `rust-lldb` is
-    selected automatically when installed so `String`/`Vec`/`Option` print cleanly.
-  - Pass `env: {"RUST_BACKTRACE": "1"}` to `rust_cargo` / `run_program`, use
-    `run_program(runner: "strace")` for failed syscalls, and
-    `run_program(runner: "valgrind")` for unsafe/FFI memory checks.
-- **Filesystem tests**: always use `tempfile::tempdir()` instead of writing into
-  `$HOME` or system paths.
+- **C/C++ FFI**: `cc`, `cxx` and `bindgen` use the system compilers.
+  `pkg-config --libs --cflags <lib>` gives the flags of a C library.
+- **Unsafe code**: `run_program(program: "target/debug/<bin>", runner: "valgrind")`,
+  or `cargo +nightly miri test` from the shell.
+- **Offline**: a build that fails to reach the registry is retried with `--offline`.
+- **Tests that write files**: use `tempfile::tempdir()`, never `$HOME`.
