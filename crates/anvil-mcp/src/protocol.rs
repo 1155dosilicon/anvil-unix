@@ -43,7 +43,7 @@ const LSP_EVICT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Once the client closes stdin, how long calls already received may still run. Closing
 /// stdin is how MCP clients disconnect: nobody is left to read a 30-minute build.
-const DISCONNECT_GRACE: Duration = Duration::from_secs(2);
+const DISCONNECT_GRACE: Duration = Duration::from_secs(10);
 
 /// Sent in `initialize`: how an agent should drive this server.
 pub const INSTRUCTIONS: &str = "Linux build, run, debug and code-navigation tools over the installed toolchains. \
