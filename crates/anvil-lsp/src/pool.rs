@@ -511,7 +511,7 @@ impl LspPool {
                 }
                 Err(LspError::Rpc { code: -32601, .. }) => {
                     return Err(LspError::Invalid(
-                        "LSP server does not support callHierarchy/outgoingCalls (clangd only supports direction: \"incoming\")".into(),
+                        "LSP server does not support callHierarchy/outgoingCalls (older clangd only supports direction: \"incoming\")".into(),
                     ));
                 }
                 Err(e) => return Err(e),
