@@ -71,10 +71,81 @@ struct RanBinary {
     crash: Option<String>,
 }
 
-/// `cwd` is where Cargo ran: it prints paths relative to it.
-fn ran_binaries(stderr: &str, cwd: &Path) -> Vec<RanBinary> {
+/// Read a word that Cargo quoted for a shell. Returns it with the text from its end on: a space or
+/// the closing backtick. A quoted value, such as the description of a package in a variable, may
+/// contain both, and line breaks.
+fn quoted_word(text: &str) -> Option<(String, &str)> {
+    let mut word = String::new();
+    let mut quoted = false;
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\'' => quoted = !quoted,
+            _ if quoted => word.push(c),
+            ' ' | '`' => return Some((word, &text[at..])),
+            '\\' => word.push(chars.next()?.1),
+            _ => word.push(c),
+        }
+    }
+    None
+}
+
+/// Read a command that Cargo printed between backticks, from after the first one. Returns the
+/// test binary it runs, if any, and the text that follows.
+fn read_command<'a>(text: &'a str, cwd: &Path, artifacts: &[TestArtifact]) -> Option<(Option<PathBuf>, &'a str)> {
+    let mut left = text;
+    // Variables, with `-vv`.
+    while let Some((key, _)) = left.split_once('=') {
+        if key.is_empty() || key.contains(['/', ' ', '`', '\'', '\n']) {
+            break;
+        }
+        left = quoted_word(left)?.1.strip_prefix(' ')?;
+    }
+    // Cargo does not quote the program.
+    let ends = |rest: &&str| rest.starts_with([' ', '`']);
+    let mut exe = None;
+    for a in artifacts {
+        if let Some(rest) = left.strip_prefix(a.exe.to_string_lossy().as_ref()).filter(ends) {
+            (exe, left) = (Some(a.exe.clone()), rest);
+            break;
+        }
+    }
+    loop {
+        if let Some(rest) = left.strip_prefix('`') {
+            return Some((exe, rest));
+        }
+        let (word, rest) = quoted_word(left.strip_prefix(' ').unwrap_or(left))?;
+        left = rest;
+        // With `target.runner`, the binary is an argument of another program.
+        let word = cwd.join(word);
+        if exe.is_none() && artifacts.iter().any(|a| a.exe == word) {
+            exe = Some(word);
+        }
+    }
+}
+
+/// `SIGABRT`, `exit status: 3`: how a process ended, from `(signal: 6, SIGABRT: process abort
+/// signal)`. `None` for the status of a plain test failure.
+fn crash_status(text: &str) -> Option<String> {
+    let status = text.trim_start_matches('(').trim_end_matches(')');
+    if status == "exit status: 101" {
+        return None;
+    }
+    let name = status.strip_prefix("signal: ").and_then(|s| s.split_once(", "));
+    let name = name.map_or(status, |(_, s)| s.split(':').next().unwrap_or(s));
+    Some(if name.is_empty() { "unknown status" } else { name }.to_string())
+}
+
+/// `cwd` is where Cargo ran: it prints paths relative to it. `artifacts` tell the test binaries
+/// from the other commands that `--verbose` shows.
+fn ran_binaries(stderr: &str, cwd: &Path, artifacts: &[TestArtifact]) -> Vec<RanBinary> {
+    const ENDED: &str = "process didn't exit successfully: ";
     let mut out: Vec<RanBinary> = Vec::new();
-    for line in stderr.lines() {
+    let mut left = stderr;
+    while !left.is_empty() {
+        let (line, after) = left.split_once('\n').unwrap_or((left, ""));
+        let text = &left[line.len() - line.trim_start().len()..];
+        left = after;
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("Running ") {
             if let Some((_, exe)) = rest.strip_suffix(')').and_then(|r| r.rsplit_once(" (")) {
@@ -82,6 +153,21 @@ fn ran_binaries(stderr: &str, cwd: &Path) -> Vec<RanBinary> {
                     exe: Some(cwd.join(exe)),
                     ..RanBinary::default()
                 });
+                continue;
+            }
+        }
+        // `--verbose` shows the command instead, which may go on in the next lines.
+        let read = |t| read_command(t, cwd, artifacts);
+        if let Some((exe, rest)) = text.strip_prefix("Running `").and_then(read) {
+            let of_doctests = out.last().is_some_and(|b| b.exe.is_none() && b.stderr.is_empty());
+            if exe.is_some() || of_doctests {
+                left = rest.split_once('\n').map_or("", |(_, after)| after);
+                if exe.is_some() {
+                    out.push(RanBinary {
+                        exe,
+                        ..RanBinary::default()
+                    });
+                }
                 continue;
             }
         }
@@ -96,14 +182,17 @@ fn ran_binaries(stderr: &str, cwd: &Path) -> Vec<RanBinary> {
         let Some(last) = out.last_mut() else {
             continue;
         };
-        if let Some(rest) = t.strip_prefix("process didn't exit successfully: ") {
-            let status = rest.rsplit_once(" (").map_or("", |(_, s)| s.trim_end_matches(')'));
-            if status != "exit status: 101" {
-                // `signal: 6, SIGABRT: process abort signal`
-                let name = status.strip_prefix("signal: ").and_then(|s| s.split_once(", "));
-                let name = name.map_or(status, |(_, s)| s.split(':').next().unwrap_or(s));
-                last.crash = Some(if name.is_empty() { "unknown status" } else { name }.to_string());
-            }
+        if let Some(rest) = t.strip_prefix(ENDED) {
+            let command = text[ENDED.len()..].strip_prefix('`').and_then(read);
+            let status = match command {
+                Some((_, rest)) => {
+                    let (status, after) = rest.split_once('\n').unwrap_or((rest, ""));
+                    left = after;
+                    status.trim()
+                }
+                None => rest.rsplit_once(" (").map_or("", |(_, s)| s),
+            };
+            last.crash = crash_status(status).or(last.crash.take());
         } else if !t.is_empty() && !t.starts_with("error: test failed") && t != "Caused by:" {
             last.stderr.push(line.to_string());
         }
@@ -632,7 +721,7 @@ pub fn run_cargo(req: &CargoRequest, ctx: &CallContext) -> Result<ToolchainRunRe
     if req.action == "test" {
         let packages = cargo_package_dirs(&raw_stdout);
         let artifacts = test_artifacts(&raw_stdout);
-        let ran = ran_binaries(&raw_stderr, &req.workspace);
+        let ran = ran_binaries(&raw_stderr, &req.workspace, &artifacts);
         let mut reported = 0;
         let parsed = parse_libtest_run(&plain_stdout, &raw_stderr).map(|mut run| {
             if cap.success() {
@@ -688,7 +777,7 @@ pub fn run_cargo(req: &CargoRequest, ctx: &CallContext) -> Result<ToolchainRunRe
                 }
                 tests = Some(run.summary);
             }
-        } else if cap.timed_out() && !raw_stderr.contains(" Running ") {
+        } else if cap.timed_out() && ran.is_empty() {
             warnings.push("timed out while still compiling: no test had started".into());
         }
         warnings.extend(uncounted);
@@ -825,6 +914,94 @@ mod cargo_tests {
                 .contains("(1 failed, 1 passed until then); still running: stuck."),
             "{}",
             rep.summary
+        );
+    }
+
+    /// `--verbose` shows the command of each test binary instead of its target.
+    #[test]
+    fn verbose_does_not_hide_binaries_that_end_early() {
+        if !have_tools(&["cargo"]) {
+            return;
+        }
+        // Both the path and the description, which `-vv` prints, need quotes.
+        let tmp = tempfile::Builder::new().prefix("it's `a` =b").tempdir().unwrap();
+        let ws = tmp.path();
+        let lib = "/// ```\n/// assert_eq!(v::two(), 2);\n/// ```\npub fn two() -> i32 { 2 }\n#[test] fn good() {}\n";
+        package(ws, "v", lib);
+        let manifest = std::fs::read_to_string(ws.join("Cargo.toml")).unwrap();
+        let described = "[package]\ndescription = \"it's `x`\\n  Running `y` (z)\\nend\"\n";
+        assert!(manifest.contains("[package]\n"));
+        std::fs::write(ws.join("Cargo.toml"), manifest.replacen("[package]\n", described, 1)).unwrap();
+        std::fs::create_dir(ws.join("tests")).unwrap();
+        let test = |name: &str, text: &str| std::fs::write(ws.join("tests").join(name), text).unwrap();
+        test("aborts.rs", "#[test] fn boom() { std::process::abort() }\n");
+        test("exits.rs", "#[test] fn quits() { std::process::exit(0) }\n");
+        test("panics.rs", "#[test] fn plain() { panic!(\"oops\") }\n");
+
+        let mut req = test_request(ws);
+        for flag in ["-v", "-vv", "--verbose"] {
+            req.extra_args = args(&[flag]);
+            let rep = run_cargo(&req, &CallContext::default()).unwrap();
+            let t = rep.tests.as_ref().unwrap();
+            // The unit test and the doctest passed.
+            assert_eq!((rep.ok, t.passed, t.failed), (false, 2, 3), "{flag}: {rep:?}");
+            let message = |name: &str| &t.failures.iter().find(|f| f.name == name).unwrap().message;
+            assert!(message("boom").contains("SIGABRT"), "{flag}: {rep:?}");
+            assert!(message("quits").contains("ended early"), "{flag}: {rep:?}");
+            assert!(message("plain").contains("oops"), "{flag}: {rep:?}");
+            assert!(rep.warnings.is_empty(), "{flag}: {rep:?}");
+        }
+
+        // Cargo itself exits with 0 here.
+        std::fs::remove_file(ws.join("tests/aborts.rs")).unwrap();
+        std::fs::remove_file(ws.join("tests/panics.rs")).unwrap();
+        let rep = run_cargo(&req, &CallContext::default()).unwrap();
+        assert!(!rep.ok && rep.summary.contains("quits"), "{rep:?}");
+        std::fs::remove_file(ws.join("tests/exits.rs")).unwrap();
+        let rep = run_cargo(&req, &CallContext::default()).unwrap();
+        assert!(rep.ok && rep.warnings.is_empty(), "{rep:?}");
+        assert_eq!(rep.tests.unwrap().passed, 2);
+    }
+
+    #[test]
+    fn reads_the_commands_of_a_verbose_run() {
+        let artifact = |exe: &str| TestArtifact {
+            exe: exe.into(),
+            name: "t".into(),
+            kind: "test".into(),
+            manifest: "/w/Cargo.toml".into(),
+        };
+        let artifacts = [artifact("/w/target/a-1"), artifact("/w x/b-2")];
+        let text = concat!(
+            "     Running `rustc --crate-name a src/lib.rs`\n",
+            "    Finished `test` profile\n",
+            "     Running `qemu -L /usr target/a-1 --nocapture`\n",
+            "printed by a test\n     Running `something else\n",
+            "error: test failed, to rerun pass `--lib`\n\nCaused by:\n",
+            "  process didn't exit successfully: `/w/target/a-1 --nocapture` (exit status: 3)\n",
+            "     Running `A=1 D='one\ntwo `x`' /w x/b-2`\n",
+            "  process didn't exit successfully: `A=1 D='one\ntwo' /w x/b-2` (signal: 11, SIGSEGV: invalid memory reference)\n",
+            "   Doc-tests a\n     Running `rustdoc --test src/lib.rs`\n",
+            "error: 2 targets failed:\n",
+        );
+        let ran = ran_binaries(text, Path::new("/w"), &artifacts);
+        let seen: Vec<_> = ran
+            .iter()
+            .map(|b| {
+                (
+                    b.exe.as_ref().and_then(|e| e.to_str()),
+                    b.crash.as_deref(),
+                    b.stderr.len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (Some("/w/target/a-1"), Some("exit status: 3"), 2),
+                (Some("/w x/b-2"), Some("SIGSEGV"), 0),
+                (None, None, 0)
+            ]
         );
     }
 
