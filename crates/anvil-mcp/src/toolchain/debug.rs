@@ -161,9 +161,14 @@ fn lldb_script(req: &DebugRequest, stdin_file: Option<&Path>, is_rust: bool) -> 
             "{ at ${line.file.fullpath}:${line.number}{:${line.column}}}\\n\""
         )
         .to_string(),
+        // Taken as it is, except for backticks: neither quotes nor backslashes are special.
         format!(
             "settings set target.input-path {}",
-            lldb_setting("", &stdin_file.unwrap_or(Path::new("/dev/null")).display().to_string())
+            stdin_file
+                .unwrap_or(Path::new("/dev/null"))
+                .display()
+                .to_string()
+                .replace('`', "\\`")
         ),
     ];
     if !req.env.is_empty() {
@@ -237,7 +242,48 @@ fn gdb_panic_script() -> String {
     )
 }
 
-fn gdb_args(req: &DebugRequest, program: &Path, stdin_file: Option<&Path>, panic_script: Option<&Path>) -> Vec<String> {
+/// The GDB commands that set the program's variables.
+fn gdb_environment(env: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
+    let mut commands = Vec::new();
+    let mut wrapped = String::new();
+    for (k, v) in env {
+        if k.is_empty() || k.contains(['=', '\0']) || v.contains('\0') {
+            return Err(format!(
+                "cannot set the variable {k:?} in `env`: a name must not be empty or contain `=`, and neither part can contain NUL"
+            ));
+        }
+        // `set environment` trims the value, and ends the name at a space.
+        if v.trim() == v && !k.contains(char::is_whitespace) {
+            commands.push(format!("set environment {k}={v}"));
+        } else {
+            wrapped.push(' ');
+            wrapped.push_str(&sh_quote(&format!("{k}={v}")));
+        }
+    }
+    if !wrapped.is_empty() {
+        // Goes in the command line of the shell that starts the program.
+        let tool = find_tool("env").ok_or_else(|| {
+            "GDB cannot set a variable with spaces around its value without the `env` tool, which was not found on PATH"
+                .to_string()
+        })?;
+        commands.push(format!(
+            "set exec-wrapper {} --{wrapped}",
+            sh_quote(&tool.display().to_string())
+        ));
+    }
+    Ok(commands)
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+fn gdb_args(
+    req: &DebugRequest,
+    program: &Path,
+    stdin_file: Option<&Path>,
+    panic_script: Option<&Path>,
+) -> Result<Vec<String>, String> {
     let mut commands: Vec<String> = vec![
         "set pagination off".into(),
         "set confirm off".into(),
@@ -250,9 +296,7 @@ fn gdb_args(req: &DebugRequest, program: &Path, stdin_file: Option<&Path>, panic
         Ok(shell) => format!("set environment SHELL={shell}"),
         Err(_) => "unset environment SHELL".into(),
     });
-    for (k, v) in &req.env {
-        commands.push(format!("set environment {k}={v}"));
-    }
+    commands.extend(gdb_environment(&req.env)?);
     // GDB words the reasons for a refused breakpoint in many ways; what matters is which one.
     for bp in &req.breakpoints {
         commands.push(gdb_echo(&format!("{GDB_BREAK}{}", bp.trim())));
@@ -265,15 +309,14 @@ fn gdb_args(req: &DebugRequest, program: &Path, stdin_file: Option<&Path>, panic
         commands.push(format!("source {}", script.display()));
     }
     // Anything after `run`, a redirection included, replaces the arguments given with `--args`.
-    let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
     let mut run = String::from("run");
     for arg in &req.args {
         run.push(' ');
-        run.push_str(&quote(arg));
+        run.push_str(&sh_quote(arg));
     }
     if let Some(path) = stdin_file {
         run.push_str(" < ");
-        run.push_str(&quote(&path.display().to_string()));
+        run.push_str(&sh_quote(&path.display().to_string()));
     }
     commands.push(run);
     let inspect = [
@@ -300,7 +343,7 @@ fn gdb_args(req: &DebugRequest, program: &Path, stdin_file: Option<&Path>, panic
     }
     args.push("--args".into());
     args.push(program.display().to_string());
-    args
+    Ok(args)
 }
 
 fn gdb_echo(text: &str) -> String {
@@ -530,7 +573,7 @@ pub fn run_debug(req: &DebugRequest, ctx: &CallContext) -> Result<DebugReport, S
         let panics = watches_panics(req, is_rust)
             .then(|| write("panics.gdb", &gdb_panic_script()))
             .transpose()?;
-        gdb_args(req, &exe, stdin_path.as_deref(), panics.as_deref())
+        gdb_args(req, &exe, stdin_path.as_deref(), panics.as_deref())?
     } else {
         let script = write("script.lldb", &lldb_script(req, stdin_path.as_deref(), is_rust)?)?;
         lldb_args(&exe, &script)
@@ -727,7 +770,7 @@ static void hex(FILE *f, const char *s) { for (; *s; s++) fprintf(f, "%02x", (un
 int main(int argc, char **argv) {
   FILE *f = fopen("seen", "w");
   for (int i = 1; i < argc; i++) hex(f, argv[i]);
-  for (const char *k = "ABC"; *k; k++) { char n[2] = {*k, 0}; const char *v = getenv(n); hex(f, v ? v : "unset"); }
+  for (const char *k = "ABCDEFG"; *k; k++) { char n[2] = {*k, 0}; const char *v = getenv(n); hex(f, v ? v : "unset"); }
   const char *shell = getenv("SHELL"); hex(f, shell ? shell : "unset");
   fclose(f);
   int lines = 0, c;
@@ -769,7 +812,15 @@ int main(int argc, char **argv) {
         let ticks = ["`1+1`", "`x`", "x`5*3`y", "\"`1+1`\"", "\\`x", "é`"];
         let with_ticks: Vec<&str> = plain.iter().chain(&ticks).copied().collect();
         let with_empty: Vec<&str> = [""].iter().chain(&plain).chain(&["", "end", ""]).copied().collect();
-        let env = [("A", "`1+1` \\ $x"), ("B", "\"open"), ("C", "'z'")];
+        let env = [
+            ("A", "`1+1` \\ $x"),
+            ("B", "\"open"),
+            ("C", "'z'"),
+            ("D", "  it's pad "),
+            ("E", "tab\t"),
+            ("F", " "),
+            ("G", "\t$HOME `x`"),
+        ];
         let run = |d: &str, args: &[&str], stdin: Option<&str>| {
             let _ = std::fs::remove_file(tmp.path().join("seen"));
             run_debug(
@@ -819,6 +870,77 @@ int main(int argc, char **argv) {
                     assert!(!tmp.path().join("seen").exists());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn gdb_sets_any_variable_or_refuses_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = "#include <stdlib.h>\n#include <string.h>\nint main(void) {\n  const char *a = getenv(\"A\"), *b = getenv(\"B C\");\n  return a && b && !strcmp(a, \"\\nx\\n\") && !strcmp(b, \"y\") ? 7 : 1;\n}\n";
+        if !debuggers().contains(&"gdb") {
+            return;
+        }
+        let Some(exe) = compile(tmp.path(), "env.c", src) else {
+            return;
+        };
+        let run = |env: &[(&str, &str)]| {
+            run_debug(
+                &DebugRequest {
+                    program: exe.clone(),
+                    args: vec![],
+                    cwd: tmp.path().to_path_buf(),
+                    stdin: None,
+                    env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                    breakpoints: vec!["main".into()],
+                    commands: vec!["continue".into()],
+                    debugger: Some("gdb".into()),
+                    timeout: Duration::from_secs(60),
+                },
+                &CallContext::default(),
+            )
+        };
+        let rep = run(&[("A", "\nx\n"), ("B C", "y")]).unwrap();
+        assert_eq!(rep.exit_status, Some(7), "{rep:?}");
+        for bad in [("", "v"), ("A=B", "v"), ("A", "x\0y")] {
+            assert!(run(&[bad]).unwrap_err().contains("cannot set the variable"), "{bad:?}");
+        }
+    }
+
+    /// The input file is in the temporary directory, whose name is the user's choice.
+    #[test]
+    fn lldb_reads_stdin_from_any_path() {
+        if !debuggers().contains(&"lldb") {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let src = "#include <stdio.h>\nint main(void) { int n = 0; while (getchar() != EOF) n++; return n; }\n";
+        let Some(exe) = compile(tmp.path(), "count.c", src) else {
+            return;
+        };
+        for name in ["t\"q", "\"a b\"", "it's", "b\\s\\", "`1+1`", "$x;#é"] {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let stdin = dir.join("stdin");
+            std::fs::write(&stdin, "12345").unwrap();
+            let req = DebugRequest {
+                program: exe.clone(),
+                args: vec![],
+                cwd: tmp.path().to_path_buf(),
+                stdin: None,
+                env: BTreeMap::new(),
+                breakpoints: vec![],
+                commands: vec![],
+                debugger: None,
+                timeout: Duration::from_secs(60),
+            };
+            // Elsewhere: LLDB 14 evaluates `1+1` in the path of a script, whatever its quotes.
+            let script = tmp.path().join("script.lldb");
+            std::fs::write(&script, lldb_script(&req, Some(&stdin), false).unwrap()).unwrap();
+            let mut cmd = Command::new(find_tool("lldb").unwrap());
+            cmd.args(lldb_args(&exe, &script)).current_dir(tmp.path());
+            let ctx = CallContext::default();
+            let cap = run_cmd_inner(&mut cmd, req.timeout, "lldb", None, &req.env, RunKind::Debugger, &ctx).unwrap();
+            assert!(cap.stdout.contains("exited with status = 5"), "{name}: {cap:?}");
         }
     }
 
