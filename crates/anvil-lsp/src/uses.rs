@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::client::{LspClient, Meanings, Probe};
+use crate::client::{LspClient, Meaning, Meanings, Probe};
 use crate::error::{LspError, Result};
 use crate::leftover::CodeUse;
 use crate::types::{LocationItem, SymbolItem};
@@ -30,12 +30,55 @@ pub(crate) fn is_using_usr(usr: &str) -> bool {
 pub(crate) fn renamed_usr(usr: &str) -> &str {
     if let Some((class, function)) = usr.rsplit_once("@F@") {
         let name = function.split('#').next().unwrap_or("").trim_start_matches('~');
-        let class_name = class.rsplit(['@', '>']).next().unwrap_or("");
-        if !name.is_empty() && name == class_name {
+        if !name.is_empty() && name == last_name(class) {
+            return class;
+        }
+    }
+    // A constructor template: `@FT@>1#TBox#t0.0#` for `template <class T> Box(T)`.
+    if let Some((class, function)) = usr.rsplit_once("@FT@") {
+        let class_name = last_name(class);
+        let is_name = |part: &str| ["T", "pT"].iter().any(|p| part.strip_prefix(p) == Some(class_name));
+        if !class_name.is_empty() && function.split('#').any(is_name) {
             return class;
         }
     }
     usr
+}
+
+fn last_name(usr: &str) -> &str {
+    usr.rsplit(['@', '>']).next().unwrap_or("")
+}
+
+/// Name of the namespace or class `usr` belongs to; empty for the global namespace.
+pub(crate) fn owner_name(usr: &str) -> &str {
+    let function = ["@F@", "@FT@"].iter().filter_map(|k| usr.find(k)).min();
+    let kinds = ["@S@", "@ST>", "@SP>", "@E@", "@U@", "@T@"];
+    let at = function
+        .or_else(|| kinds.iter().filter_map(|k| usr.rfind(k)).max())
+        .or_else(|| usr.rfind('@'));
+    let owner = &usr[..at.unwrap_or(0)];
+    if owner.contains('@') {
+        last_name(owner)
+    } else {
+        ""
+    }
+}
+
+/// Whether a `using ns::name;` that means `usrs` also brings in something that a rename of
+/// `target` leaves with the old name: other overloads, or a function named like a class.
+pub(crate) fn is_shared_using(target: &HashSet<String>, usrs: &[String]) -> bool {
+    let is_function = |usr: &str| usr.contains("@F@") || usr.contains("@FT@");
+    let meant: HashSet<&str> = usrs
+        .iter()
+        .filter(|u| !is_using_usr(u))
+        .map(|u| renamed_usr(u))
+        .collect();
+    if target.iter().any(|t| is_function(t)) {
+        meant.len() > 1 || meant.iter().any(|u| !target.contains(*u))
+    } else {
+        // An alias comes with the type it names, so other types say nothing.
+        meant.iter().any(|u| is_function(u) && !target.contains(*u))
+    }
 }
 
 /// Whether both are functions of the same namespace or class: one `using` declaration brings
@@ -54,23 +97,29 @@ pub(crate) struct Survey<'a> {
     pub name: &'a str,
     /// USRs of the symbol being renamed.
     pub target: &'a HashSet<String>,
+    /// The rename edits a `using ns::Name;` declaration.
+    pub using: bool,
+    /// Given a use and its USRs: whether there is no point in asking about more files.
+    pub enough: &'a (dyn Fn(&CodeUse, &[String]) -> bool + Sync),
     pub deadline: Instant,
     pub cancel: Option<&'a AtomicBool>,
 }
 
+pub(crate) type Answers<'a> = HashMap<&'a CodeUse, Meaning>;
+
 struct State<'a> {
     /// Files not looked at yet.
     queue: VecDeque<&'a Path>,
-    answers: HashMap<&'a CodeUse, Vec<String>>,
+    answers: Answers<'a>,
     /// Other symbols whose occurrences were already looked up.
     explained: HashSet<String>,
 }
 
 impl<'a> Survey<'a> {
-    /// The USRs of what each use means: none if clangd cannot tell. Uses that nobody could be
+    /// What each use means. The files are taken in the order of `uses`. Uses that nobody could be
     /// asked about before the deadline are missing from the result. Also tells whether this
     /// call added to what earlier ones found out.
-    pub(crate) fn run(&self, uses: &'a [CodeUse]) -> Result<(HashMap<&'a CodeUse, Vec<String>>, bool)> {
+    pub(crate) fn run(&self, uses: &'a [CodeUse]) -> Result<(Answers<'a>, bool)> {
         let mut by_file: HashMap<&Path, Vec<&CodeUse>> = HashMap::new();
         let mut queue = VecDeque::new();
         for u in uses {
@@ -86,9 +135,10 @@ impl<'a> Survey<'a> {
             .filter_map(|f| Some((std::fs::canonicalize(f).ok()?, *f)))
             .collect();
         let (generation, known) = self.client.known_meanings();
-        let answers: HashMap<&CodeUse, Vec<String>> = uses
+        let answers: Answers<'_> = uses
             .iter()
             .filter_map(|u| Some((u, known.get(&(u.file.clone(), u.line, u.character))?.clone())))
+            .filter(|(_, m)| !(m.inferred && self.may_come_from_using(&m.usrs)))
             .collect();
         let before = answers.len();
         let state = Mutex::new(State {
@@ -113,11 +163,68 @@ impl<'a> Survey<'a> {
         // Kept even if the call was cancelled: the next one goes on from here.
         let found: Meanings = answers
             .iter()
-            .map(|(u, usrs)| ((u.file.clone(), u.line, u.character), usrs.clone()))
+            .map(|(u, m)| ((u.file.clone(), u.line, u.character), m.clone()))
             .collect();
         self.client.keep_meanings(generation, found);
         let progress = answers.len() > before;
         outcome.map(|()| (answers, progress))
+    }
+
+    /// Whether the project has another overload of the function being renamed. For when clangd
+    /// cannot tell what a `using` declaration means.
+    pub(crate) fn has_other_overload(&self) -> Result<bool> {
+        let mut other = false;
+        self.each_namesake(|_, _, usrs| {
+            other |= usrs.iter().any(|usr| {
+                // A specialization changes along with its template.
+                !usr.contains('<') && !self.target.contains(usr) && self.target.iter().any(|t| may_be_overloads(usr, t))
+            });
+            Ok(!other)
+        })?;
+        Ok(other)
+    }
+
+    /// Call `f` with each symbol of this name declared in the project, until it returns `false`.
+    fn each_namesake(&self, mut f: impl FnMut(&Probe<'_>, &SymbolItem, &[String]) -> Result<bool>) -> Result<()> {
+        let Some(left) = self.left() else { return Ok(()) };
+        let found = match self.client.workspace_symbols_with_cancel(self.name, left, self.cancel) {
+            Ok(found) => found,
+            Err(LspError::Cancelled) => return Err(LspError::Cancelled),
+            Err(_) => return Ok(()),
+        };
+        let root = self.client.workspace_root();
+        let namesakes = found
+            .into_iter()
+            .filter(|n| n.name == self.name && n.file.as_deref().is_some_and(|f| f.starts_with(root)))
+            .take(MAX_NAMESAKES);
+        for n in namesakes {
+            let Some(left) = self.left() else { break };
+            let Some(Ok(probe)) = n.file.as_deref().map(|f| self.client.probe(f)) else {
+                continue;
+            };
+            match self
+                .client
+                .probe_usrs(&probe, self.name, n.line, n.col, left, self.cancel)
+            {
+                Ok(usrs) => {
+                    if !f(&probe, &n, &usrs)? {
+                        break;
+                    }
+                }
+                Err(LspError::Cancelled) => return Err(LspError::Cancelled),
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The renamed `using` declaration may be how the name got its meaning, and only an answer
+    /// about the use itself tells.
+    fn may_come_from_using(&self, usrs: &[String]) -> bool {
+        self.using
+            && usrs
+                .iter()
+                .any(|usr| self.target.iter().any(|t| may_be_overloads(usr, t)))
     }
 
     /// Time left for one more request.
@@ -165,7 +272,9 @@ impl<'a> Context<'_, 'a> {
                 }
                 let Some(left) = s.left() else { return Ok(()) };
                 let answer = match &probe {
-                    Ok(p) => s.client.probe_usrs(p, u.line + 1, u.character + 1, left, s.cancel),
+                    Ok(p) => s
+                        .client
+                        .probe_usrs(p, s.name, u.line + 1, u.character + 1, left, s.cancel),
                     Err(_) => Ok(Vec::new()),
                 };
                 let usrs = match answer {
@@ -175,23 +284,43 @@ impl<'a> Context<'_, 'a> {
                     Err(LspError::Timeout { .. } | LspError::Disconnected { .. }) => return Ok(()),
                     Err(_) => Vec::new(),
                 };
-                self.lock().answers.insert(u, usrs.clone());
-                if let Ok(p) = &probe {
-                    self.explain(p, (u.line + 1, u.character + 1), &usrs)?;
+                {
+                    let mut state = self.lock();
+                    if (s.enough)(u, &usrs) {
+                        // The files before this one are still finished by whoever has them.
+                        state.queue.clear();
+                    }
+                    let meaning = Meaning {
+                        usrs: usrs.clone(),
+                        inferred: false,
+                    };
+                    state.answers.insert(u, meaning);
                 }
+                if let Ok(p) = &probe {
+                    self.explain(p, (u.line + 1, u.character + 1), &usrs, false)?;
+                }
+            }
+            // Whether an unknown name matters depends on the errors: learn them while it is open.
+            let unknown = {
+                let state = self.lock();
+                self.by_file[file].iter().any(|u| !u.qualified && state.unexplained(u))
+            };
+            if unknown && probe.is_ok() {
+                s.client.is_broken(file, s.deadline, s.cancel)?;
             }
         }
     }
 
     /// The use at `at` means another symbol: so do all the occurrences the index has of it,
-    /// and their files need not be parsed.
-    fn explain(&self, probe: &Probe<'_>, at: (u32, u32), usrs: &[String]) -> Result<()> {
+    /// and their files need not be parsed. `last`: nobody will be asked about them any more.
+    fn explain(&self, probe: &Probe<'_>, at: (u32, u32), usrs: &[String], last: bool) -> Result<()> {
         let s = self.survey;
         // The occurrences filed under a `using` declaration may mean any overload.
         if usrs.is_empty()
             || usrs
                 .iter()
                 .any(|usr| is_using_usr(usr) || s.target.contains(renamed_usr(usr)))
+            || (!last && s.may_come_from_using(usrs))
         {
             return Ok(());
         }
@@ -232,7 +361,11 @@ impl<'a> Context<'_, 'a> {
         for file in files {
             for &u in &self.by_file[file] {
                 if places.contains(&(file, u.line + 1, u.character + 1)) && state.unexplained(u) {
-                    state.answers.insert(u, usrs.to_vec());
+                    let meaning = Meaning {
+                        usrs: usrs.to_vec(),
+                        inferred: true,
+                    };
+                    state.answers.insert(u, meaning);
                 }
             }
         }
@@ -241,43 +374,20 @@ impl<'a> Context<'_, 'a> {
     /// A header that relies on what its users include first means nothing by itself, but the
     /// index has its uses of the project's other symbols of this name.
     fn explain_unresolved(&self) -> Result<()> {
-        let s = self.survey;
-        let unresolved = |state: &State<'a>| state.answers.values().any(Vec::is_empty);
-        if !unresolved(&self.lock()) {
+        let unresolved = || self.lock().answers.values().any(|m| m.usrs.is_empty());
+        if !unresolved() {
             return Ok(());
         }
-        let Some(left) = s.left() else { return Ok(()) };
-        let found = match s.client.workspace_symbols_with_cancel(s.name, left, s.cancel) {
-            Ok(found) => found,
-            Err(LspError::Cancelled) => return Err(LspError::Cancelled),
-            Err(_) => return Ok(()),
-        };
-        let root = s.client.workspace_root();
-        let namesakes: Vec<SymbolItem> = found
-            .into_iter()
-            .filter(|n| n.name == s.name && n.file.as_deref().is_some_and(|f| f.starts_with(root)))
-            .take(MAX_NAMESAKES)
-            .collect();
-        for n in &namesakes {
-            let (Some(left), true) = (s.left(), unresolved(&self.lock())) else {
-                break;
-            };
-            let Some(Ok(probe)) = n.file.as_deref().map(|f| s.client.probe(f)) else {
-                continue;
-            };
-            match s.client.probe_usrs(&probe, n.line, n.col, left, s.cancel) {
-                Ok(usrs) => self.explain(&probe, (n.line, n.col), &usrs)?,
-                Err(LspError::Cancelled) => return Err(LspError::Cancelled),
-                Err(_) => {}
-            }
-        }
-        Ok(())
+        self.survey.each_namesake(|probe, n, usrs| {
+            self.explain(probe, (n.line, n.col), usrs, true)?;
+            Ok(unresolved())
+        })
     }
 }
 
 impl State<'_> {
     fn unexplained(&self, u: &CodeUse) -> bool {
-        self.answers.get(u).is_none_or(Vec::is_empty)
+        self.answers.get(u).is_none_or(|m| m.usrs.is_empty())
     }
 }
 
@@ -306,6 +416,18 @@ mod tests {
         assert!(!may_be_overloads("c:@N@a@F@f#I#", "c:@N@b@F@f#I#"));
         assert!(!may_be_overloads("c:@N@a@S@X", "c:@N@a@S@X"));
         assert_eq!(renamed_usr("c:@N@a@S@X@F@X#I#"), "c:@N@a@S@X");
+        for (usr, owner) in [
+            ("c:@N@a@N@b@F@f#&1$@N@z@S@D#", "b"),
+            ("c:@N@a@FT@>1#Tf#t0.0#I#", "a"),
+            ("c:@N@a@ST>1#T@Box", "a"),
+            ("c:x.hpp@N@a@T@Alias", "a"),
+            ("c:@S@Base@F@m#I#", "Base"),
+            ("c:@N@a@counter", "a"),
+            ("c:@F@f#I#", ""),
+            ("c:@S@X", ""),
+        ] {
+            assert_eq!(owner_name(usr), owner, "{usr}");
+        }
         assert_eq!(renamed_usr("c:@N@a@S@X@F@~X#"), "c:@N@a@S@X");
         assert_eq!(renamed_usr("c:@N@a@S@X@F@get#1"), "c:@N@a@S@X@F@get#1");
     }

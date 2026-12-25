@@ -233,10 +233,13 @@ pub(crate) fn module_paths(text: &str, edits: &[crate::edit::RawEdit]) -> Vec<Pa
     paths
 }
 
-/// Whether one of `edits` renames the name a declaration such as `using ns::Name;` brings in.
-pub(crate) fn edits_using_declaration(text: &str, edits: &[crate::edit::RawEdit]) -> bool {
+/// Those of `edits` that rename the name a declaration such as `using ns::Name;` brings in.
+pub(crate) fn using_declaration_edits<'a>(text: &str, edits: &'a [RawEdit]) -> Vec<&'a RawEdit> {
+    if word_offsets(text, "using").is_empty() {
+        return Vec::new();
+    }
     let inert = inert_spans(text, LanguageKind::Cpp);
-    edit_spans(text, edits).into_iter().any(|(start, end)| {
+    let renames_using = |(start, end): (usize, usize)| {
         let from = text[..start]
             .match_indices([';', '{', '}'])
             .map(|(i, _)| i)
@@ -251,7 +254,25 @@ pub(crate) fn edits_using_declaration(text: &str, edits: &[crate::edit::RawEdit]
             // `using X = ns::Name;` declares another name.
             head.ends_with("::") && !head.contains('=') && text[end..].trim_start().starts_with([';', ',', '.'])
         })
-    })
+    };
+    let spans = edit_spans(text, edits);
+    edits
+        .iter()
+        .zip(spans)
+        .filter(|(_, s)| renames_using(*s))
+        .map(|(e, _)| e)
+        .collect()
+}
+
+/// The `ns` of `ns::Name` for the name at `edit`; empty if there is none.
+pub(crate) fn qualifier<'a>(text: &'a str, edit: &RawEdit) -> &'a str {
+    let start = edit_spans(text, std::slice::from_ref(edit))[0].0;
+    let Some(owner) = text[..start].trim_end().strip_suffix("::") else {
+        return "";
+    };
+    let owner = owner.trim_end();
+    let name = owner.trim_end_matches(is_ident_char);
+    &owner[name.len()..]
 }
 
 /// Byte offsets of `word` as a whole identifier.

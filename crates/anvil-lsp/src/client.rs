@@ -10,10 +10,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
+use anvil_core::scratch::ScratchDir;
 use serde_json::{json, Value};
 
 use crate::edit::{apply_workspace_edit, project_roots, EditPolicy, FileChange};
 use crate::error::{LspError, Result};
+use crate::leftover::word_offsets;
 use crate::protocol::{frame_message, read_message};
 use crate::scan::{epoch_nanos, hash_bytes, walk, Stamp, MAX_WALK_ENTRIES};
 use crate::types::{
@@ -32,6 +34,11 @@ pub const SYMBOL_SEARCH_LIMIT: usize = 2_000;
 /// Changed files handed to the server one by one. Beyond this, clangd is restarted (it
 /// re-indexes what changed) and rust-analyzer is told to reload them from disk.
 pub(crate) const MAX_SYNCED_CHANGES: usize = 64;
+/// Files left open in clangd only because a rename or somebody else changed them. Each one can
+/// hold 50 MB. Beyond this clangd is restarted as well.
+pub(crate) const MAX_KEPT_CHANGES: usize = 16;
+/// Name of the private temporary directory of each clangd.
+const CLANGD_TEMP_PREFIX: &str = "anvil-clangd-";
 /// rust-analyzer keeps publishing for a while after `cargo check` ends, one diagnostic more
 /// each time: the list is final only when nothing arrived for this long.
 const FLYCHECK_QUIET: Duration = Duration::from_millis(150);
@@ -95,6 +102,8 @@ struct OpenDoc {
     stamp: Option<Stamp>,
     /// Kept open. Otherwise the file closes with the last [`Probe`] on it.
     pinned: bool,
+    /// Open only because its text changed: no query asked about it yet.
+    unasked: bool,
     probes: usize,
 }
 
@@ -110,8 +119,18 @@ impl Drop for Probe<'_> {
     }
 }
 
-/// Where a name is (0-based line and UTF-16 character) and the USRs of what it means there.
-pub(crate) type Meanings = HashMap<(PathBuf, u32, u32), Vec<String>>;
+/// What one use of a name means.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Meaning {
+    /// None if clangd cannot tell.
+    pub usrs: Vec<String>,
+    /// Taken from the occurrences the index has of a symbol. Unlike an answer about the use
+    /// itself, it does not tell whether the name comes from a `using` declaration.
+    pub inferred: bool,
+}
+
+/// Where a name is (0-based line and UTF-16 character) and what it means there.
+pub(crate) type Meanings = HashMap<(PathBuf, u32, u32), Meaning>;
 
 /// What clangd said about uses of names, valid until a file changes.
 #[derive(Default)]
@@ -119,6 +138,8 @@ struct KnownMeanings {
     /// Counts the changes, so an answer about older text is not kept.
     generation: u64,
     known: Meanings,
+    /// Whether each of these files has errors.
+    broken: HashMap<PathBuf, bool>,
 }
 
 /// What [`LspClient::refresh`] knows about files on disk.
@@ -288,6 +309,8 @@ pub struct LspClient {
     /// When the first document was opened (clangd starts indexing after it).
     first_open: Mutex<Option<Instant>>,
     shut_down: AtomicBool,
+    /// clangd's own temporary directory: it leaves precompiled headers there when it is killed.
+    scratch: Mutex<Option<ScratchDir>>,
     _reader: Option<JoinHandle<()>>,
     _stderr: Option<JoinHandle<()>>,
 }
@@ -323,6 +346,13 @@ impl LspClient {
             .stderr(Stdio::piped());
         for (k, v) in &server_cmd.env {
             cmd.env(k, v);
+        }
+        // Without one, clangd uses the common directory as usual.
+        let scratch = (kind == LanguageKind::Cpp)
+            .then(|| ScratchDir::new(CLANGD_TEMP_PREFIX).ok())
+            .flatten();
+        if let Some(dir) = &scratch {
+            cmd.env("TMPDIR", dir.path());
         }
         let (mut child, supervision) =
             anvil_core::process::spawn_supervised(&mut cmd).map_err(|source| LspError::Spawn {
@@ -391,6 +421,7 @@ impl LspClient {
             last_used: Mutex::new(Instant::now()),
             first_open: Mutex::new(None),
             shut_down: AtomicBool::new(false),
+            scratch: Mutex::new(scratch),
             _reader: Some(reader),
             _stderr: stderr_handle,
         };
@@ -650,6 +681,7 @@ impl LspClient {
         if let Some(doc) = docs.get_mut(&uri) {
             doc.stamp = stamp;
             doc.pinned |= pin;
+            doc.unasked &= !pin;
             doc.probes += usize::from(!pin);
             if doc.content == content {
                 return Ok((uri, SyncState::Unchanged));
@@ -705,10 +737,56 @@ impl LspClient {
         }
     }
 
+    /// Whether clangd finds errors in `file`; `None` if it does not say before `deadline`.
+    pub(crate) fn is_broken(
+        &self,
+        file: &Path,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<bool>> {
+        let generation = {
+            let m = self.meanings.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&broken) = m.broken.get(file) {
+                return Ok(Some(broken));
+            }
+            m.generation
+        };
+        let Ok(probe) = self.probe(file) else { return Ok(None) };
+        let key = normalize_uri(&probe.uri);
+        let broken = loop {
+            let version = {
+                let docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
+                docs.get(&probe.uri).map(|d| d.version)
+            };
+            let answer = {
+                let store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+                let current = |p: &&Published| p.version.is_none_or(|v| Some(v) >= version);
+                let published = store.by_uri.get(&key).filter(current);
+                published.map(|p| p.items.iter().any(|d| d.severity == "error"))
+            };
+            if let Some(broken) = answer {
+                break broken;
+            }
+            if is_cancelled(cancel) {
+                return Err(LspError::Cancelled);
+            }
+            if Instant::now() >= deadline || !self.is_alive() {
+                return Ok(None);
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let mut m = self.meanings.lock().unwrap_or_else(|e| e.into_inner());
+        if m.generation == generation {
+            m.broken.insert(file.to_path_buf(), broken);
+        }
+        Ok(Some(broken))
+    }
+
     fn forget_meanings(&self) {
         let mut m = self.meanings.lock().unwrap_or_else(|e| e.into_inner());
         m.generation += 1;
         m.known.clear();
+        m.broken.clear();
     }
 
     /// Send the full text of `doc` as a new version. `force`: re-read included headers as well
@@ -761,6 +839,7 @@ impl LspClient {
                 content,
                 stamp,
                 pinned: true,
+                unasked: false,
                 probes: 0,
             },
         );
@@ -910,7 +989,7 @@ impl LspClient {
             return Ok(Refresh::Current);
         }
         self.forget_meanings();
-        if fresh.len() + docs.len() > MAX_SYNCED_CHANGES {
+        if too_many_to_keep(fresh.len(), &docs) {
             return Ok(Refresh::Restart);
         }
         // Reparse what includes a changed file, and open changed files: open ones take
@@ -921,6 +1000,9 @@ impl LspClient {
                 let uri = path_to_uri(&path)?;
                 let stamp = disk.seen.get(&path).and_then(|(s, _)| *s);
                 self.open_document(&mut docs, &uri, &path, content, stamp)?;
+                if let Some(doc) = docs.get_mut(&uri) {
+                    doc.unasked = true;
+                }
             }
         }
         Ok(Refresh::Current)
@@ -1029,24 +1111,28 @@ impl LspClient {
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<String>> {
         let (uri, _) = self.sync_document(file)?;
-        self.usrs_in(&uri, line, col, timeout, cancel)
+        self.usrs_in(&uri, None, line, col, timeout, cancel)
     }
 
-    /// [`Self::symbol_usrs`] in a file that stays open.
+    /// [`Self::symbol_usrs`] of a use of `name` in a file that stays open. Where clangd cannot
+    /// make sense of the name it may answer with what surrounds it, such as the parameter of
+    /// that type: those symbols are left out.
     pub(crate) fn probe_usrs(
         &self,
         probe: &Probe<'_>,
+        name: &str,
         line: u32,
         col: u32,
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<String>> {
-        self.usrs_in(&probe.uri, line, col, timeout, cancel)
+        self.usrs_in(&probe.uri, Some(name), line, col, timeout, cancel)
     }
 
     fn usrs_in(
         &self,
         uri: &str,
+        name: Option<&str>,
         line: u32,
         col: u32,
         timeout: Duration,
@@ -1064,6 +1150,11 @@ impl LspClient {
         let symbols = val.as_array().map(Vec::as_slice).unwrap_or_default();
         Ok(symbols
             .iter()
+            .filter(|s| {
+                // Whole words: a destructor is `~Name`, a deduction guide a phrase about it.
+                let named = s.get("name").and_then(Value::as_str).unwrap_or_default();
+                name.is_none_or(|n| !word_offsets(named, n).is_empty())
+            })
             .filter_map(|s| s.get("usr").and_then(Value::as_str))
             .map(str::to_string)
             .collect())
@@ -1796,15 +1887,25 @@ impl LspClient {
             if !changed.is_empty() {
                 self.forget_meanings();
             }
-            let closed = files
+            let closed: Vec<String> = files
                 .clone()
-                .filter(|f| path_to_uri(f).is_ok_and(|uri| !docs.contains_key(&uri)))
-                .count();
-            if closed + docs.len() > MAX_SYNCED_CHANGES {
+                .filter_map(|f| path_to_uri(f).ok())
+                .filter(|uri| !docs.contains_key(uri))
+                .collect();
+            if too_many_to_keep(closed.len(), &docs) {
                 self.outgrown.store(true, Ordering::Relaxed);
                 return;
             }
             let _ = self.reparse(&mut docs, &changed);
+            drop(docs);
+            self.open_files(&files.copied().collect::<Vec<_>>());
+            let mut docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
+            for uri in closed {
+                if let Some(doc) = docs.get_mut(&uri) {
+                    doc.unasked = true;
+                }
+            }
+            return;
         }
         self.open_files(&files.copied().collect::<Vec<_>>());
     }
@@ -1959,14 +2060,16 @@ impl LspClient {
         let _ = self.notify("exit", Value::Null);
         let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
         let deadline = Instant::now() + Duration::from_millis(800);
-        while Instant::now() < deadline {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
+        while !matches!(child.try_wait(), Ok(Some(_))) {
+            if Instant::now() >= deadline {
+                self.supervision.kill_all();
+                let _ = child.wait();
+                break;
             }
             thread::sleep(Duration::from_millis(20));
         }
-        self.supervision.kill_all();
-        let _ = child.wait();
+        // Nobody writes there any more. Not left to `drop`, which a signal does not run.
+        self.scratch.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 
@@ -1974,6 +2077,12 @@ impl Drop for LspClient {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Whether clangd would hold too much memory with `more` changed files open besides `docs`.
+fn too_many_to_keep(more: usize, docs: &HashMap<String, OpenDoc>) -> bool {
+    let unasked = docs.values().filter(|d| d.unasked).count();
+    more + unasked > MAX_KEPT_CHANGES || more + docs.len() > MAX_SYNCED_CHANGES
 }
 
 /// Source text as sent to servers, and its stamp when timestamps can be trusted.
