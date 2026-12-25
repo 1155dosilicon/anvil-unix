@@ -161,6 +161,19 @@ pub struct InterruptedRun {
     pub expected: u32,
     /// Tests that did report a result.
     pub seen: Vec<String>,
+    /// Results already added to the summary: passed, failed and ignored.
+    pub counts: (u32, u32, u32),
+    /// Names of the failed ones, also in the summary.
+    pub failed: Vec<String>,
+    /// Names of the ignored ones.
+    pub ignored: Vec<String>,
+}
+
+impl InterruptedRun {
+    /// Number of tests with a result. `--quiet` counts them without naming them in `seen`.
+    pub fn reported(&self) -> usize {
+        (self.counts.0 + self.counts.1 + self.counts.2) as usize
+    }
 }
 
 /// Everything read from the output of `cargo test`.
@@ -170,6 +183,38 @@ pub struct LibtestRun {
     /// Tests excluded by a filter.
     pub filtered_out: u32,
     pub interrupted: Vec<InterruptedRun>,
+    /// Tests run and names seen by each binary that printed its `test result:` line.
+    pub completed: Vec<(u32, Vec<String>)>,
+    /// `test x ... FAILED` printed outside any `running N tests` block, by a program with a
+    /// format of its own. Counted in the summary.
+    pub loose_failures: Vec<String>,
+}
+
+impl LibtestRun {
+    /// Take back what was counted for `names` and `counts`; returns the failures.
+    fn uncount(&mut self, (passed, failed, ignored): (u32, u32, u32), names: &[String]) -> Vec<TestFailure> {
+        let s = &mut self.summary;
+        s.passed = s.passed.saturating_sub(passed);
+        s.failed = s.failed.saturating_sub(failed);
+        s.ignored = s.ignored.saturating_sub(ignored);
+        // The last one: an equal name of a real test binary comes with its own details.
+        let take = |name: &String| {
+            let at = s.failures.iter().rposition(|f| f.name == *name)?;
+            Some(s.failures.remove(at))
+        };
+        names.iter().filter_map(take).collect()
+    }
+
+    /// Take back what an interrupted block added to the summary; returns its failures.
+    pub fn discard(&mut self, part: &InterruptedRun) -> Vec<TestFailure> {
+        self.uncount(part.counts, &part.failed)
+    }
+
+    /// Drop the failures only claimed by loose lines, when the run is known to have passed.
+    pub fn discard_loose_failures(&mut self) {
+        let names = std::mem::take(&mut self.loose_failures);
+        self.uncount((0, names.len() as u32, 0), &names);
+    }
 }
 
 /// Parse libtest's human output (all test binaries of a `cargo test` run).
@@ -185,6 +230,8 @@ struct Segment {
     failed: u32,
     ignored: u32,
     seen: Vec<String>,
+    failed_names: Vec<String>,
+    ignored_names: Vec<String>,
 }
 
 /// Parse the human output of every test binary of a run. `stderr` supplies the panics of
@@ -192,22 +239,27 @@ struct Segment {
 pub fn parse_libtest_run(stdout: &str, stderr: &str) -> Option<LibtestRun> {
     let lines: Vec<&str> = stdout.lines().map(|l| l.trim_end_matches('\r')).collect();
     let mut run = LibtestRun::default();
-    let mut segment: Option<Segment> = None;
+    // `running N tests` blocks without a result yet. More than one: either a binary died, or a
+    // test printed such a line itself; the totals of the result line tell which one it closes.
+    let mut open: Vec<Segment> = Vec::new();
     let mut failed_names: Vec<String> = Vec::new();
-    let mut segment_failed: Vec<String> = Vec::new();
     let mut blocks: Vec<(String, Vec<&str>)> = Vec::new();
-    // `test name ... ` whose result comes later, after what the test printed.
-    let mut pending: Option<String> = None;
+    // `test name ... ` whose result comes later, after what the test printed, and its block.
+    let mut pending: Option<(usize, String)> = None;
     let mut saw_any = false;
 
-    fn interrupt(run: &mut LibtestRun, seg: Segment) {
+    fn interrupt(run: &mut LibtestRun, failed_names: &mut Vec<String>, seg: Segment) {
         run.summary.passed += seg.passed;
         run.summary.failed += seg.failed;
         run.summary.ignored += seg.ignored;
         run.interrupted.push(InterruptedRun {
             expected: seg.expected,
             seen: seg.seen,
+            counts: (seg.passed, seg.failed, seg.ignored),
+            failed: seg.failed_names.clone(),
+            ignored: seg.ignored_names,
         });
+        failed_names.extend(seg.failed_names);
     }
 
     let mut i = 0;
@@ -220,12 +272,7 @@ pub fn parse_libtest_run(stdout: &str, stderr: &str) -> Option<LibtestRun> {
             .and_then(|n| n.parse::<u32>().ok())
         {
             saw_any = true;
-            if let Some(seg) = segment.take() {
-                interrupt(&mut run, seg);
-            }
-            failed_names.append(&mut segment_failed);
-            pending = None;
-            segment = Some(Segment {
+            open.push(Segment {
                 expected: n,
                 ..Segment::default()
             });
@@ -233,20 +280,33 @@ pub fn parse_libtest_run(stdout: &str, stderr: &str) -> Option<LibtestRun> {
         }
         if let Some(rest) = line.strip_prefix("test result: ") {
             saw_any = true;
-            segment = None;
             pending = None;
-            failed_names.append(&mut segment_failed);
-            run.summary.passed += count_before(rest, " passed").unwrap_or(0);
-            run.summary.failed += count_before(rest, " failed").unwrap_or(0);
-            run.summary.ignored += count_before(rest, " ignored").unwrap_or(0);
+            let count = |word| count_before(rest, word).unwrap_or(0);
+            let (passed, failed, ignored) = (count(" passed"), count(" failed"), count(" ignored"));
+            let total = passed + failed + ignored + count(" measured");
+            let own = open.iter().rposition(|seg| seg.expected == total);
+            let mut seen = Vec::new();
+            for seg in open.split_off(own.unwrap_or(open.len().saturating_sub(1))) {
+                seen.extend(seg.seen);
+                if failed > 0 {
+                    failed_names.extend(seg.failed_names);
+                }
+            }
+            for seg in open.drain(..) {
+                interrupt(&mut run, &mut failed_names, seg);
+            }
+            run.completed.push((total, seen));
+            run.summary.passed += passed;
+            run.summary.failed += failed;
+            run.summary.ignored += ignored;
             run.filtered_out += count_before(rest, " filtered out").unwrap_or(0);
             continue;
         }
         // The closing list of failed names, the only complete one in every output format.
         if line == "failures:" && lines.get(i).is_some_and(|l| l.starts_with("    ")) {
             while let Some(name) = lines.get(i).and_then(|l| l.strip_prefix("    ")) {
-                if !segment_failed.iter().any(|n| n == name) {
-                    segment_failed.push(name.to_string());
+                if let Some(seg) = open.last_mut().filter(|s| !s.failed_names.iter().any(|n| n == name)) {
+                    seg.failed_names.push(name.to_string());
                 }
                 i += 1;
             }
@@ -268,21 +328,25 @@ pub fn parse_libtest_run(stdout: &str, stderr: &str) -> Option<LibtestRun> {
             continue;
         }
         let mut result: Option<(String, &str)> = None;
+        let mut block = open.len().saturating_sub(1);
         if let Some(rest) = line.strip_prefix("test ") {
             if let Some((name, status)) = rest.split_once(" ... ") {
                 let name = name.trim().trim_end_matches(" - should panic").to_string();
                 if ["ok", "FAILED", "ignored"].iter().any(|s| status.trim().starts_with(s)) {
                     result = Some((name, status.trim()));
                 } else if !status.contains("has been running for over") {
-                    pending = Some(name);
+                    pending = Some((block, name));
                 }
             }
         } else if let Some((name, status)) = line.split_once(" --- ").filter(|(_, s)| s.trim() == "FAILED") {
             // `--quiet`: only failures are named.
             result = Some((name.trim().to_string(), status.trim()));
         } else if matches!(line.trim(), "ok" | "FAILED") {
-            result = pending.take().map(|n| (n, line.trim()));
-        } else if let Some(seg) = segment.as_mut() {
+            if let Some((of, name)) = pending.take() {
+                block = of;
+                result = Some((name, line.trim()));
+            }
+        } else if let Some(seg) = open.last_mut() {
             // `--quiet` progress: `..i.. 5/7`.
             let dots = line.split(' ').next().unwrap_or("");
             if !dots.is_empty() && dots.bytes().all(|b| matches!(b, b'.' | b'i')) {
@@ -294,26 +358,36 @@ pub fn parse_libtest_run(stdout: &str, stderr: &str) -> Option<LibtestRun> {
         let Some((name, status)) = result else {
             continue;
         };
-        pending = None;
-        saw_any = true;
-        let seg = segment.get_or_insert_with(Segment::default);
+        if pending.as_ref().is_some_and(|(of, _)| *of == block) {
+            pending = None;
+        }
+        let Some(seg) = open.get_mut(block) else {
+            // Not libtest, which announces its tests first.
+            if status.starts_with("FAILED") {
+                saw_any = true;
+                run.summary.failed += 1;
+                run.loose_failures.push(name.clone());
+                failed_names.push(name);
+            }
+            continue;
+        };
         if status.starts_with("ok") {
             seg.passed += 1;
         } else if status.starts_with("ignored") {
             seg.ignored += 1;
+            seg.ignored_names.push(name.clone());
         } else {
             seg.failed += 1;
-            segment_failed.push(name.clone());
+            seg.failed_names.push(name.clone());
         }
         seg.seen.push(name);
     }
     if !saw_any {
         return None;
     }
-    if let Some(seg) = segment.take() {
-        interrupt(&mut run, seg);
+    for seg in open {
+        interrupt(&mut run, &mut failed_names, seg);
     }
-    failed_names.append(&mut segment_failed);
 
     let stderr_lines: Vec<&str> = stderr.lines().collect();
     for name in failed_names {
@@ -442,81 +516,140 @@ fn project_frames(lines: &[&str]) -> Vec<String> {
 /// Parse `ctest --output-on-failure` output.
 pub fn parse_ctest(stdout: &str) -> Option<TestSummary> {
     let lines: Vec<&str> = stdout.lines().map(|l| l.trim_end_matches('\r')).collect();
-    let mut summary = TestSummary::default();
-    let mut saw_any = false;
-    let mut started: Vec<String> = Vec::new();
-    // `      Start  3: name`
-    let start_line = |l: &str| -> Option<String> {
-        let (n, name) = l.trim_start().strip_prefix("Start ")?.split_once(": ")?;
-        n.trim().parse::<u32>().ok()?;
-        Some(name.trim().to_string())
-    };
-    let is_test_line = |l: &str| -> Option<(String, String)> {
-        let t = l.trim_start();
-        let (counter, rest) = t.split_once(" Test ")?;
-        let (n, m) = counter.split_once('/')?;
-        if n.trim().parse::<u32>().is_err() || m.trim().parse::<u32>().is_err() {
-            return None;
-        }
-        let rest = rest.trim_start().strip_prefix('#')?;
-        let (_, rest) = rest.split_once(": ")?;
-        let name_end = rest.find(" .").or_else(|| rest.find("***")).unwrap_or(rest.len());
-        let name = rest[..name_end].trim().to_string();
-        let status = rest[name_end..].trim_start_matches([' ', '.']).trim();
-        // Strip the trailing "0.01 sec".
-        let status = status
-            .rsplit_once("   ")
-            .map(|(s, t)| if t.trim().ends_with("sec") { s } else { status })
-            .unwrap_or(status)
-            .trim()
-            .to_string();
-        Some((name, status))
-    };
+    // By test number: `--repeat` runs a test several times and only its last result counts.
+    let mut tests: Vec<CtestEntry> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
         i += 1;
-        if let Some(name) = start_line(line) {
-            saw_any = true;
-            started.push(name);
+        if let Some((number, name)) = ctest_start(line, &tests) {
+            tests.retain(|t| t.number != number);
+            tests.push(CtestEntry {
+                number,
+                name: name.to_string(),
+                result: None,
+            });
             continue;
         }
-        let Some((name, status)) = is_test_line(line) else {
+        let Some((number, name, status)) = ctest_result(line, &tests) else {
             continue;
         };
-        saw_any = true;
-        started.retain(|s| *s != name);
-        let st = status.trim_start_matches('*');
-        if st.starts_with("Passed") {
-            summary.passed += 1;
-            continue;
-        }
-        if st.contains("Disabled") || st.starts_with("Skipped") {
-            summary.ignored += 1;
-            continue;
-        }
-        summary.failed += 1;
-        let mut output = Vec::new();
-        while i < lines.len() {
-            let l = lines[i];
-            if is_test_line(l).is_some() || start_line(l).is_some() || l.contains("% tests passed") {
-                break;
-            }
-            output.push(l);
-            i += 1;
-        }
-        let out_text = output.join("\n");
-        let message = if out_text.trim().is_empty() {
-            st.trim_end().to_string()
+        let status = status.trim_start_matches('*').trim_end();
+        let result = if status.starts_with("Passed") {
+            CtestResult::Passed
+        } else if status.contains("Disabled") || status.starts_with("Skipped") {
+            CtestResult::Ignored
         } else {
-            format!("{}\n{}", st.trim_end(), clip_test_output(&out_text))
+            let from = i;
+            while i < lines.len()
+                && ctest_result(lines[i], &tests).is_none()
+                && ctest_start(lines[i], &tests).is_none()
+                && !lines[i].contains("% tests passed")
+            {
+                i += 1;
+            }
+            let out_text = lines[from..i].join("\n");
+            CtestResult::Failed(if out_text.trim().is_empty() {
+                status.to_string()
+            } else {
+                format!("{status}\n{}", clip_test_output(&out_text))
+            })
         };
-        summary.failures.push(TestFailure::new(name, message));
+        match tests.iter_mut().find(|t| t.number == number) {
+            Some(t) => t.result = Some(result),
+            None => tests.push(CtestEntry {
+                number,
+                name,
+                result: Some(result),
+            }),
+        }
     }
-    // Whatever started and has no result was running when the output ended.
-    summary.unfinished = started.len();
-    summary.running = started;
-    saw_any.then_some(summary)
+    if tests.is_empty() {
+        return None;
+    }
+    let mut summary = TestSummary::default();
+    for t in tests {
+        match t.result {
+            Some(CtestResult::Passed) => summary.passed += 1,
+            Some(CtestResult::Ignored) => summary.ignored += 1,
+            Some(CtestResult::Failed(message)) => {
+                summary.failed += 1;
+                summary.failures.push(TestFailure::new(t.name, message));
+            }
+            // Whatever started and has no result was running when the output ended.
+            None => {
+                summary.unfinished += 1;
+                summary.running.push(t.name);
+            }
+        }
+    }
+    Some(summary)
+}
+
+struct CtestEntry {
+    number: u32,
+    name: String,
+    /// `None` while it runs.
+    result: Option<CtestResult>,
+}
+
+enum CtestResult {
+    Passed,
+    Ignored,
+    Failed(String),
+}
+
+/// `      Start  3: name`, followed by ` (run 1/3)` with `--repeat`.
+fn ctest_start<'a>(line: &'a str, known: &[CtestEntry]) -> Option<(u32, &'a str)> {
+    let (number, name) = line.trim_start().strip_prefix("Start ")?.split_once(": ")?;
+    let name = name.trim();
+    let repeated = name
+        .rsplit_once(" (run ")
+        .filter(|(_, run)| run.strip_suffix(')').is_some_and(is_counter));
+    let number = number.trim().parse().ok()?;
+    let name = repeated.map_or(name, |(name, _)| name);
+    // The number of another test: this was printed by a test that runs CTest itself.
+    let foreign = known.iter().any(|t| t.number == number && t.name != name);
+    (!foreign).then_some((number, name))
+}
+
+/// `3/7`.
+fn is_counter(text: &str) -> bool {
+    text.split_once('/')
+        .is_some_and(|(n, m)| n.trim().parse::<u32>().is_ok() && m.trim().parse::<u32>().is_ok())
+}
+
+/// Number, name and status of `1/3 Test  #1: name .....***Failed    0.01 sec`. The counter is
+/// missing when `--repeat` runs the test again, or already ran it.
+fn ctest_result(line: &str, known: &[CtestEntry]) -> Option<(u32, String, String)> {
+    let line = line.trim_start();
+    let (counted, rest) = match line.strip_prefix("Test ") {
+        Some(rest) => (false, rest),
+        None => {
+            let (counter, rest) = line.split_once(" Test ")?;
+            (is_counter(counter), rest)
+        }
+    };
+    let (number, rest) = rest.trim_start().strip_prefix('#')?.split_once(": ")?;
+    let number = number.trim().parse().ok()?;
+    let started = known.iter().find(|t| t.number == number);
+    let own_name = started.map(|t| t.name.as_str()).filter(|name| {
+        rest.strip_prefix(name)
+            .is_some_and(|r| r.trim_start().starts_with(['.', '*']) || r.starts_with(" (run "))
+    });
+    let name_end = match own_name {
+        Some(name) => name.len(),
+        // Without a counter, or with the number of another test, it is output of a test.
+        None if !counted || started.is_some() => return None,
+        None => rest.find(" .").or_else(|| rest.find("***")).unwrap_or(rest.len()),
+    };
+    let status = rest[name_end..].trim_start_matches([' ', '.']).trim();
+    // Strip the trailing "0.01 sec".
+    let status = match status.rsplit_once("   ") {
+        Some((s, time)) if time.trim().ends_with("sec") => s,
+        _ => status,
+    };
+    Some((number, rest[..name_end].trim().to_string(), status.trim().to_string()))
 }
 
 /// Output of a failed test, without the bulk of sanitizer reports and cut in the middle.
@@ -538,10 +671,7 @@ pub fn meson_results(stdout: &str) -> Vec<(String, String)> {
         let Some((counter, rest)) = t.split_once(' ') else {
             continue;
         };
-        let is_counter = counter
-            .split_once('/')
-            .is_some_and(|(n, m)| n.parse::<u32>().is_ok() && m.parse::<u32>().is_ok());
-        if !is_counter {
+        if !is_counter(counter) {
             continue;
         }
         let tokens: Vec<&str> = rest.split_whitespace().collect();
@@ -721,5 +851,53 @@ mod runner_output_tests {
         assert_eq!((t.passed, t.failed, t.failures.len()), (2, 1, 1));
         assert!(t.failures[0].message.contains("Assertion `x' failed."), "{t:?}");
         assert!(!t.failures[0].message.contains("UBSAN_OPTIONS"));
+    }
+
+    #[test]
+    fn ctest_repeated_runs_keep_the_last_result() {
+        let out = concat!(
+            "    Start 1: a (run 1/3)\n    Start 2: b (run 1/3)\n",
+            "1/2 Test #2: b ....***Failed    0.00 sec\nTest #1: inner ....   Passed    0.01 sec\nflaked\n\n",
+            "    Start 2: b (run 2/3)\n",
+            "1/2 Test #1: a ....   Passed    0.01 sec\n",
+            "    Test #2: b ....   Passed    0.01 sec\n",
+        );
+        let t = parse_ctest(out).unwrap();
+        assert_eq!((t.passed, t.failed, t.unfinished), (2, 0, 0), "{t:?}");
+        // Cut while the second attempt was running.
+        let cut = &out[..out.find("    Test #2").unwrap()];
+        let t = parse_ctest(cut).unwrap();
+        assert_eq!((t.passed, t.failed, t.running), (1, 0, vec!["b".to_string()]));
+        // Older CTest does not number the runs.
+        let old = concat!(
+            "    Start 1: a\n    Test #1: a ....   Passed    0.01 sec\n",
+            "    Start 1: a\n1/1 Test #1: a ....***Failed    0.01 sec\nwhy\n",
+        );
+        let t = parse_ctest(old).unwrap();
+        assert_eq!((t.passed, t.failed, t.unfinished), (0, 1, 0), "{t:?}");
+        assert!(t.failures[0].message.contains("why"));
+    }
+
+    #[test]
+    fn libtest_blocks_are_matched_with_their_own_result() {
+        // The first `running` line belongs to the result; the second was printed by a test.
+        let out = concat!(
+            "running 2 tests\ntest a ... ok\nrunning 3 tests\ntest fake ... FAILED\ntest b ... ok\n\n",
+            "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n",
+            "test alpha ... ok\ntest beta ... FAILED\n",
+        );
+        let mut run = parse_libtest_run(out, "").unwrap();
+        assert!(run.interrupted.is_empty(), "{run:?}");
+        assert_eq!((run.summary.passed, run.summary.failed), (2, 1));
+        assert_eq!(run.loose_failures, vec!["beta".to_string()]);
+        run.discard_loose_failures();
+        assert_eq!((run.summary.failed, run.summary.failures.len()), (0, 0), "{run:?}");
+
+        // Discarding a block takes back exactly what it added.
+        let mut run = parse_libtest_run("running 2 tests\ntest c ... ok\ntest d ... FAILED\n", "").unwrap();
+        assert_eq!((run.summary.passed, run.summary.failed), (1, 1));
+        let part = run.interrupted.remove(0);
+        assert_eq!(run.discard(&part).len(), 1);
+        assert_eq!(run.summary, TestSummary::default());
     }
 }
