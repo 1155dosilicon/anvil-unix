@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-agents"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anvil-core",
  "serde",
@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anvil-agents",
  "anvil-core",
@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "serde",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-lsp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anvil-core",
  "serde",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-mcp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anvil-agents",
  "anvil-core",
