@@ -554,6 +554,30 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_sccache_server_survives_the_build_that_started_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("sccache");
+        std::fs::copy("/bin/sleep", &fake).unwrap();
+        let started = Instant::now();
+        let script = format!(
+            "setsid -f {0} 3014.5 >/dev/null 2>&1; {0} 3015.5 & sleep 0.2",
+            fake.display()
+        );
+        let cap = run_with_timeout(&mut sh(&script), Duration::from_secs(20)).unwrap();
+        let server = alive("3014.5");
+        for pid in &server {
+            let _ = Command::new("kill")
+                .arg(pid.split_whitespace().next().unwrap())
+                .status();
+        }
+        assert_eq!(server.len(), 1, "the detached server keeps running");
+        // One in the session of the command is only a compiler wrapper.
+        assert_eq!(cap.leftover.len(), 1, "{cap:?}");
+        assert_eq!(alive("3015.5"), Vec::<String>::new());
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    }
+
+    #[test]
     fn cancelling_one_call_leaves_a_parallel_one_alone() {
         let cancel = AtomicBool::new(false);
         thread::scope(|s| {

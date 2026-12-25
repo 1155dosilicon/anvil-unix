@@ -16,6 +16,9 @@
 //!
 //! It only signals its own direct children. They stay zombies until the supervisor reaps them, so
 //! their PIDs cannot be reused in between; grandchildren become direct children as their parents die.
+//!
+//! One exception: the `sccache` server. It serves every later build of the user, whoever started
+//! it, so it is left running like after a build in a terminal ([`is_shared_daemon`]).
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -336,6 +339,12 @@ unsafe fn supervise(command: libc::pid_t, life: RawFd, report: RawFd) -> ! {
                 }
             }
 
+            // A shared daemon left alone keeps `waitpid` from saying that nobody is left. Look twice:
+            // a process whose parent dies during the first look could be missed.
+            if command_reaped && !has_children() && !has_children() {
+                finish(report, &out);
+            }
+
             let now = now_ms();
             if kill_since.is_none() && leftover_since.is_some_and(|t| now - t >= LEFTOVER_GRACE_MS) {
                 each_child(|pid, comm| {
@@ -405,7 +414,19 @@ unsafe fn finish(report: RawFd, out: &RawReport) -> ! {
     }
 }
 
-/// Call `f(pid, name)` for every live direct child of the current process.
+/// Whether a direct child is a daemon that later builds share: the `sccache` server, which moves to
+/// a session of its own. The `sccache` compiler wrappers stay in the session of the command.
+unsafe fn is_shared_daemon(pid: libc::pid_t, name: &[u8; COMM_LEN]) -> bool {
+    unsafe { name.starts_with(b"sccache\0") && libc::getsid(pid) != libc::getsid(0) }
+}
+
+unsafe fn has_children() -> bool {
+    let mut any = false;
+    unsafe { each_child(|_, _| any = true) };
+    any
+}
+
+/// Call `f(pid, name)` for every live direct child of the current process, shared daemons excepted.
 unsafe fn each_child(mut f: impl FnMut(libc::pid_t, [u8; COMM_LEN])) {
     unsafe {
         let me = libc::getpid();
@@ -431,7 +452,7 @@ unsafe fn each_child(mut f: impl FnMut(libc::pid_t, [u8; COMM_LEN])) {
                 }
                 at += reclen;
                 if let Some((pid, ppid, comm)) = read_stat(proc_fd, entry.add(19)) {
-                    if ppid == me {
+                    if ppid == me && !is_shared_daemon(pid, &comm) {
                         f(pid, comm);
                     }
                 }
