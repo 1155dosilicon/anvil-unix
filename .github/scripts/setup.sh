@@ -9,6 +9,11 @@ sudo=()
 "${sudo[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
   build-essential clang clangd clang-format clang-tidy lld mold lldb gdb valgrind strace \
   cmake ninja-build meson nasm pkg-config libc6-dbg jq
+# Clang's sanitizer runtimes are a separate package since Ubuntu 24.04.
+runtimes=libclang-rt-$(clang -dumpversion | cut -d. -f1)-dev
+if apt-cache show "$runtimes" >/dev/null 2>&1; then
+  "${sudo[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$runtimes"
+fi
 
 rustup toolchain install stable --profile minimal \
   --component rustfmt --component clippy --component rust-analyzer --component rust-src
