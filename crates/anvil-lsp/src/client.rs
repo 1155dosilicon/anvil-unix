@@ -122,7 +122,9 @@ pub struct LspClient {
     kind: LanguageKind,
     workspace_root: PathBuf,
     stdin: Arc<Mutex<ChildStdin>>,
+    /// The supervisor of the server process: it ends when the server and its children are gone.
     child: Mutex<Child>,
+    supervision: anvil_core::process::Supervision,
     next_id: AtomicI64,
     shared: Arc<SharedState>,
     open_docs: Mutex<HashMap<String, OpenDoc>>,
@@ -155,12 +157,11 @@ impl LspClient {
         for (k, v) in &server_cmd.env {
             cmd.env(k, v);
         }
-        anvil_core::process::isolate_process_group(&mut cmd);
-
-        let mut child = cmd.spawn().map_err(|source| LspError::Spawn {
-            server: server_cmd.program.display().to_string(),
-            source,
-        })?;
+        let (mut child, supervision) =
+            anvil_core::process::spawn_supervised(&mut cmd).map_err(|source| LspError::Spawn {
+                server: server_cmd.program.display().to_string(),
+                source,
+            })?;
 
         let stdin = Arc::new(Mutex::new(
             child.stdin.take().ok_or(LspError::Disconnected { detail: None })?,
@@ -206,6 +207,7 @@ impl LspClient {
             workspace_root: workspace_root.clone(),
             stdin,
             child: Mutex::new(child),
+            supervision,
             next_id: AtomicI64::new(1),
             shared,
             open_docs: Mutex::new(HashMap::new()),
@@ -1161,7 +1163,7 @@ impl LspClient {
             }
             thread::sleep(Duration::from_millis(20));
         }
-        let _ = anvil_core::process::kill_tree(&mut child);
+        self.supervision.kill_all();
         let _ = child.wait();
     }
 }

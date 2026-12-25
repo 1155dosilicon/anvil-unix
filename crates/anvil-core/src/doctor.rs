@@ -4,11 +4,12 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::process::{run_with_timeout, Captured};
+use crate::process::{active_call, run_captured, Captured, RunOptions};
 use crate::tools::{find_tool, tool_env_vars};
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -119,13 +120,19 @@ enum ProbeResult {
     Failed(String),
 }
 
-fn probe_version(path: &Path, args: &[&str]) -> ProbeResult {
+fn run_limited(cmd: &mut Command, timeout: Duration, cancel: &AtomicBool) -> std::io::Result<Captured> {
+    let mut opts = RunOptions::new(timeout);
+    opts.cancel = Some(cancel);
+    run_captured(cmd, &opts)
+}
+
+fn probe_version(path: &Path, args: &[&str], cancel: &AtomicBool) -> ProbeResult {
     let mut cmd = Command::new(path);
     cmd.args(args);
     for (k, v) in tool_env_vars() {
         cmd.env(k, v);
     }
-    let cap: Captured = match run_with_timeout(&mut cmd, VERSION_TIMEOUT) {
+    let cap: Captured = match run_limited(&mut cmd, VERSION_TIMEOUT, cancel) {
         Ok(c) => c,
         Err(e) => return ProbeResult::Failed(format!("failed to execute: {e}")),
     };
@@ -172,12 +179,18 @@ fn evaluate_requirements(tools: &mut [ToolCheck]) -> (Vec<String>, Vec<String>) 
 
 /// Inspect installed system tools and optionally run compile+execute smoke tests.
 pub fn run_system_doctor(smoke_test: bool) -> SystemDoctorReport {
+    run_system_doctor_cancellable(smoke_test, &AtomicBool::new(false))
+}
+
+/// [`run_system_doctor`] that stops early, with `ok: false`, once `cancel` is set.
+pub fn run_system_doctor_cancellable(smoke_test: bool, cancel: &AtomicBool) -> SystemDoctorReport {
+    let _active = active_call();
     let mut tools = Vec::with_capacity(TRACKED_TOOLS.len());
 
     for &(name, category, ver_args) in TRACKED_TOOLS {
         let path = find_tool(name);
         let (found, version, error) = match path.as_deref() {
-            Some(p) => match probe_version(p, ver_args) {
+            Some(p) => match probe_version(p, ver_args, cancel) {
                 ProbeResult::Ok(v) => (true, v, None),
                 ProbeResult::Failed(err) => (false, None, Some(err)),
             },
@@ -195,7 +208,11 @@ pub fn run_system_doctor(smoke_test: bool) -> SystemDoctorReport {
     }
 
     let (missing_required, missing_optional) = evaluate_requirements(&mut tools);
-    let smoke_tests = if smoke_test { run_smoke_tests() } else { Vec::new() };
+    let smoke_tests = if smoke_test {
+        run_smoke_tests(cancel)
+    } else {
+        Vec::new()
+    };
     let smoke_ok = smoke_tests.iter().all(|s| s.status != SmokeStatus::Failed);
     let ok = missing_required.is_empty() && smoke_ok;
 
@@ -209,7 +226,7 @@ pub fn run_system_doctor(smoke_test: bool) -> SystemDoctorReport {
     }
 }
 
-fn run_smoke_tests() -> Vec<SmokeCheck> {
+fn run_smoke_tests(cancel: &AtomicBool) -> Vec<SmokeCheck> {
     let Ok(tmp) = tempfile::tempdir() else {
         return vec![SmokeCheck {
             name: "setup".into(),
@@ -220,15 +237,15 @@ fn run_smoke_tests() -> Vec<SmokeCheck> {
     };
     let dir = tmp.path();
     vec![
-        smoke_c(dir),
-        smoke_cpp(dir),
-        smoke_rust(dir),
-        smoke_rust_c_interop(dir),
-        smoke_asm_nasm(dir),
+        smoke_c(dir, cancel),
+        smoke_cpp(dir, cancel),
+        smoke_rust(dir, cancel),
+        smoke_rust_c_interop(dir, cancel),
+        smoke_asm_nasm(dir, cancel),
     ]
 }
 
-fn exec_checked<I, S>(program: &Path, args: I, cwd: &Path) -> Result<String, String>
+fn exec_checked<I, S>(program: &Path, args: I, cwd: &Path, cancel: &AtomicBool) -> Result<String, String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
@@ -238,7 +255,7 @@ where
     for (k, v) in tool_env_vars() {
         cmd.env(k, v);
     }
-    let cap = run_with_timeout(&mut cmd, SMOKE_TIMEOUT).map_err(|e| format!("spawn failed: {e}"))?;
+    let cap = run_limited(&mut cmd, SMOKE_TIMEOUT, cancel).map_err(|e| format!("spawn failed: {e}"))?;
     if !cap.success() {
         return Err(cap.describe_failure());
     }
@@ -249,7 +266,7 @@ fn write_smoke(path: &Path, content: &str) -> Result<(), String> {
     fs::write(path, content).map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
-fn smoke_c(dir: &Path) -> SmokeCheck {
+fn smoke_c(dir: &Path, cancel: &AtomicBool) -> SmokeCheck {
     let started = std::time::Instant::now();
     let Some(cc) = find_tool("clang").or_else(|| find_tool("gcc")) else {
         return SmokeCheck {
@@ -277,9 +294,10 @@ fn smoke_c(dir: &Path) -> SmokeCheck {
                 bin.as_os_str(),
             ],
             dir,
+            cancel,
         )
     })
-    .and_then(|_| exec_checked(&bin, std::iter::empty::<&OsStr>(), dir));
+    .and_then(|_| exec_checked(&bin, std::iter::empty::<&OsStr>(), dir, cancel));
     match res {
         Ok(out) if out == "anvil-c-ok" => SmokeCheck {
             name: "c".into(),
@@ -305,7 +323,7 @@ fn smoke_c(dir: &Path) -> SmokeCheck {
     }
 }
 
-fn smoke_cpp(dir: &Path) -> SmokeCheck {
+fn smoke_cpp(dir: &Path, cancel: &AtomicBool) -> SmokeCheck {
     let started = std::time::Instant::now();
     let Some(cxx) = find_tool("clang++").or_else(|| find_tool("g++")) else {
         return SmokeCheck {
@@ -333,9 +351,10 @@ fn smoke_cpp(dir: &Path) -> SmokeCheck {
                 bin.as_os_str(),
             ],
             dir,
+        cancel,
         )
     })
-    .and_then(|_| exec_checked(&bin, std::iter::empty::<&OsStr>(), dir));
+    .and_then(|_| exec_checked(&bin, std::iter::empty::<&OsStr>(), dir, cancel));
     match res {
         Ok(out) if out == "anvil-cpp-3" => SmokeCheck {
             name: "cpp".into(),
@@ -361,7 +380,7 @@ fn smoke_cpp(dir: &Path) -> SmokeCheck {
     }
 }
 
-fn smoke_rust(dir: &Path) -> SmokeCheck {
+fn smoke_rust(dir: &Path, cancel: &AtomicBool) -> SmokeCheck {
     let started = std::time::Instant::now();
     let Some(rustc) = find_tool("rustc") else {
         return SmokeCheck {
@@ -374,8 +393,15 @@ fn smoke_rust(dir: &Path) -> SmokeCheck {
     let src = dir.join("smoke.rs");
     let bin = dir.join("smoke_rs");
     let res = write_smoke(&src, "fn main(){println!(\"anvil-rust-ok\");}\n")
-        .and_then(|_| exec_checked(&rustc, [src.as_os_str(), OsStr::new("-o"), bin.as_os_str()], dir))
-        .and_then(|_| exec_checked(&bin, std::iter::empty::<&OsStr>(), dir));
+        .and_then(|_| {
+            exec_checked(
+                &rustc,
+                [src.as_os_str(), OsStr::new("-o"), bin.as_os_str()],
+                dir,
+                cancel,
+            )
+        })
+        .and_then(|_| exec_checked(&bin, std::iter::empty::<&OsStr>(), dir, cancel));
     match res {
         Ok(out) if out == "anvil-rust-ok" => SmokeCheck {
             name: "rust".into(),
@@ -398,7 +424,7 @@ fn smoke_rust(dir: &Path) -> SmokeCheck {
     }
 }
 
-fn smoke_rust_c_interop(dir: &Path) -> SmokeCheck {
+fn smoke_rust_c_interop(dir: &Path, cancel: &AtomicBool) -> SmokeCheck {
     let started = std::time::Instant::now();
     let (Some(cc), Some(ar), Some(rustc)) = (
         find_tool("clang").or_else(|| find_tool("gcc")),
@@ -424,8 +450,8 @@ fn smoke_rust_c_interop(dir: &Path) -> SmokeCheck {
                 "extern \"C\" { fn anvil_add(a: i32, b: i32) -> i32; }\nfn main() { println!(\"{}\", unsafe { anvil_add(20, 22) }); }\n",
             )
         })
-        .and_then(|_| exec_checked(&cc, [OsStr::new("-c"), c_src.as_os_str(), OsStr::new("-o"), obj.as_os_str()], dir))
-        .and_then(|_| exec_checked(&ar, [OsStr::new("rcs"), lib.as_os_str(), obj.as_os_str()], dir))
+        .and_then(|_| exec_checked(&cc, [OsStr::new("-c"), c_src.as_os_str(), OsStr::new("-o"), obj.as_os_str()], dir, cancel))
+        .and_then(|_| exec_checked(&ar, [OsStr::new("rcs"), lib.as_os_str(), obj.as_os_str()], dir, cancel))
         .and_then(|_| {
             exec_checked(
                 &rustc,
@@ -439,9 +465,10 @@ fn smoke_rust_c_interop(dir: &Path) -> SmokeCheck {
                     bin.as_os_str(),
                 ],
                 dir,
+            cancel,
             )
         })
-        .and_then(|_| exec_checked(&bin, std::iter::empty::<&OsStr>(), dir));
+        .and_then(|_| exec_checked(&bin, std::iter::empty::<&OsStr>(), dir, cancel));
     match res {
         Ok(out) if out == "42" => SmokeCheck {
             name: "rust_c_interop".into(),
@@ -464,7 +491,7 @@ fn smoke_rust_c_interop(dir: &Path) -> SmokeCheck {
     }
 }
 
-fn smoke_asm_nasm(dir: &Path) -> SmokeCheck {
+fn smoke_asm_nasm(dir: &Path, cancel: &AtomicBool) -> SmokeCheck {
     let started = std::time::Instant::now();
     if std::env::consts::OS != "linux" || std::env::consts::ARCH != "x86_64" {
         return SmokeCheck {
@@ -500,10 +527,11 @@ fn smoke_asm_nasm(dir: &Path) -> SmokeCheck {
                 obj.as_os_str(),
             ],
             dir,
+        cancel,
         )
     })
-    .and_then(|_| exec_checked(&ld, [obj.as_os_str(), OsStr::new("-o"), bin.as_os_str()], dir))
-    .and_then(|_| exec_checked(&bin, std::iter::empty::<&OsStr>(), dir));
+    .and_then(|_| exec_checked(&ld, [obj.as_os_str(), OsStr::new("-o"), bin.as_os_str()], dir, cancel))
+    .and_then(|_| exec_checked(&bin, std::iter::empty::<&OsStr>(), dir, cancel));
     let ld_name = ld.file_name().unwrap_or_default().to_string_lossy();
     match res {
         Ok(out) if out == "anvil-asm-ok" => SmokeCheck {
@@ -554,10 +582,18 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&proxy, fs::Permissions::from_mode(0o755)).unwrap();
-        match probe_version(&proxy, &["--version"]) {
+        match probe_version(&proxy, &["--version"], &AtomicBool::new(false)) {
             ProbeResult::Failed(msg) => assert!(msg.contains("not installed"), "{msg}"),
             ProbeResult::Ok(v) => panic!("broken proxy must not succeed: {v:?}"),
         }
+    }
+
+    #[test]
+    fn cancelling_stops_the_doctor_at_once() {
+        let started = std::time::Instant::now();
+        let report = run_system_doctor_cancellable(true, &AtomicBool::new(true));
+        assert!(!report.ok);
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
     }
 
     #[test]
