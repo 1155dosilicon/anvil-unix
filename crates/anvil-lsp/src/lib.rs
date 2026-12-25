@@ -12,6 +12,7 @@ pub mod protocol;
 pub mod scan;
 pub mod types;
 pub mod uri;
+mod uses;
 
 pub use client::{untrusted_mode, DiagnosticsResult, LspClient, ServerCommand};
 pub use edit::{EditItem, FileChange};

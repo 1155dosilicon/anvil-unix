@@ -31,7 +31,7 @@ const STATUS_GRACE: Duration = Duration::from_secs(20);
 pub const SYMBOL_SEARCH_LIMIT: usize = 2_000;
 /// Changed files handed to the server one by one. Beyond this, clangd is restarted (it
 /// re-indexes what changed) and rust-analyzer is told to reload them from disk.
-const MAX_SYNCED_CHANGES: usize = 64;
+pub(crate) const MAX_SYNCED_CHANGES: usize = 64;
 /// rust-analyzer keeps publishing for a while after `cargo check` ends, one diagnostic more
 /// each time: the list is final only when nothing arrived for this long.
 const FLYCHECK_QUIET: Duration = Duration::from_millis(150);
@@ -93,6 +93,32 @@ struct OpenDoc {
     content: String,
     /// `None` when the file was too fresh to trust its timestamps.
     stamp: Option<Stamp>,
+    /// Kept open. Otherwise the file closes with the last [`Probe`] on it.
+    pinned: bool,
+    probes: usize,
+}
+
+/// A file open only as long as some question about it takes.
+pub(crate) struct Probe<'a> {
+    client: &'a LspClient,
+    uri: String,
+}
+
+impl Drop for Probe<'_> {
+    fn drop(&mut self) {
+        self.client.close_probe(&self.uri);
+    }
+}
+
+/// Where a name is (0-based line and UTF-16 character) and the USRs of what it means there.
+pub(crate) type Meanings = HashMap<(PathBuf, u32, u32), Vec<String>>;
+
+/// What clangd said about uses of names, valid until a file changes.
+#[derive(Default)]
+struct KnownMeanings {
+    /// Counts the changes, so an answer about older text is not kept.
+    generation: u64,
+    known: Meanings,
 }
 
 /// What [`LspClient::refresh`] knows about files on disk.
@@ -245,6 +271,9 @@ pub struct LspClient {
     /// Never reused, so late diagnostics of a closed document are not mistaken for new ones.
     next_version: AtomicI64,
     disk: Mutex<DiskState>,
+    meanings: Mutex<KnownMeanings>,
+    /// Too many files changed to hand them over: start a new server, which reads them from disk.
+    outgrown: AtomicBool,
     /// Files changed at or after this moment may be unknown to the server.
     disk_baseline: i128,
     /// Directories watched for changes besides the project itself (C/C++ include paths).
@@ -351,6 +380,8 @@ impl LspClient {
             open_docs: Mutex::new(HashMap::new()),
             next_version: AtomicI64::new(1),
             disk: Mutex::new(DiskState::default()),
+            meanings: Mutex::default(),
+            outgrown: AtomicBool::new(false),
             disk_baseline,
             extra_roots,
             flycheck_dirty: AtomicBool::new(false),
@@ -605,6 +636,11 @@ impl LspClient {
     }
 
     fn sync_document_state(&self, file: &Path) -> Result<(String, SyncState)> {
+        self.sync_open(file, true)
+    }
+
+    /// `pin`: keep the file open; otherwise count one more probe on it.
+    fn sync_open(&self, file: &Path, pin: bool) -> Result<(String, SyncState)> {
         self.touch();
         let uri = path_to_uri(file)?;
         let (content, stamp) =
@@ -613,6 +649,8 @@ impl LspClient {
         let mut docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(doc) = docs.get_mut(&uri) {
             doc.stamp = stamp;
+            doc.pinned |= pin;
+            doc.probes += usize::from(!pin);
             if doc.content == content {
                 return Ok((uri, SyncState::Unchanged));
             }
@@ -621,12 +659,62 @@ impl LspClient {
             return Ok((uri, SyncState::Changed));
         }
         self.open_document(&mut docs, &uri, file, content, stamp)?;
+        if let Some(doc) = docs.get_mut(&uri).filter(|_| !pin) {
+            doc.pinned = false;
+            doc.probes = 1;
+        }
         Ok((uri, SyncState::Opened))
+    }
+
+    /// Open `file` until the returned value is dropped, unless something else keeps it open.
+    pub(crate) fn probe(&self, file: &Path) -> Result<Probe<'_>> {
+        let (uri, _) = self.sync_open(file, false)?;
+        Ok(Probe { client: self, uri })
+    }
+
+    fn close_probe(&self, uri: &str) {
+        let mut docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
+        // Gone if the file was deleted meanwhile.
+        let Some(doc) = docs.get_mut(uri) else { return };
+        doc.probes = doc.probes.saturating_sub(1);
+        if doc.pinned || doc.probes > 0 {
+            return;
+        }
+        docs.remove(uri);
+        let _ = self.notify("textDocument/didClose", json!({ "textDocument": { "uri": uri } }));
+        let mut store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+        store.by_uri.remove(&normalize_uri(uri));
+        store.raw_by_uri.remove(&normalize_uri(uri));
+    }
+
+    /// Answers of [`Self::usrs_in`] kept from earlier calls, and their generation.
+    pub(crate) fn known_meanings(&self) -> (u64, Meanings) {
+        let m = self.meanings.lock().unwrap_or_else(|e| e.into_inner());
+        (m.generation, m.known.clone())
+    }
+
+    /// Keep answers for the next call, unless a file changed since `generation`.
+    pub(crate) fn keep_meanings(&self, generation: u64, found: Meanings) {
+        const MAX_KEPT: usize = 50_000;
+        let mut m = self.meanings.lock().unwrap_or_else(|e| e.into_inner());
+        if m.generation == generation {
+            if m.known.len() + found.len() > MAX_KEPT {
+                m.known.clear();
+            }
+            m.known.extend(found);
+        }
+    }
+
+    fn forget_meanings(&self) {
+        let mut m = self.meanings.lock().unwrap_or_else(|e| e.into_inner());
+        m.generation += 1;
+        m.known.clear();
     }
 
     /// Send the full text of `doc` as a new version. `force`: re-read included headers as well
     /// (clangd does not notice that they changed).
     fn send_change(&self, uri: &str, doc: &mut OpenDoc, force: bool) -> Result<()> {
+        self.forget_meanings();
         doc.version = self.next_version.fetch_add(1, Ordering::Relaxed);
         let mut params = json!({
             "textDocument": { "uri": uri, "version": doc.version },
@@ -672,6 +760,8 @@ impl LspClient {
                 version,
                 content,
                 stamp,
+                pinned: true,
+                probes: 0,
             },
         );
         Ok(())
@@ -683,6 +773,9 @@ impl LspClient {
     pub fn refresh(&self, cancel: Option<&AtomicBool>) -> Result<Refresh> {
         let asked = Instant::now();
         self.touch();
+        if self.outgrown.load(Ordering::Relaxed) {
+            return Ok(Refresh::Restart);
+        }
         let mut disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
         // Another call scanned while this one waited for the lock.
         if disk.last_scan.is_some_and(|t| t >= asked) {
@@ -816,6 +909,7 @@ impl LspClient {
         if changed.is_empty() {
             return Ok(Refresh::Current);
         }
+        self.forget_meanings();
         if fresh.len() + docs.len() > MAX_SYNCED_CHANGES {
             return Ok(Refresh::Restart);
         }
@@ -881,7 +975,8 @@ impl LspClient {
     }
 
     /// Open documents whose current text clangd has not parsed yet (always 0 for other
-    /// servers, which apply changes in order with requests).
+    /// servers, which apply changes in order with requests). A file open only for a probe does
+    /// not count: its text is the one the index already has.
     pub fn unparsed_documents(&self) -> usize {
         if self.kind != LanguageKind::Cpp {
             return 0;
@@ -889,6 +984,7 @@ impl LspClient {
         let docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
         let store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
         docs.iter()
+            .filter(|(_, doc)| doc.pinned)
             .filter(|(uri, doc)| {
                 store
                     .by_uri
@@ -933,6 +1029,29 @@ impl LspClient {
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<String>> {
         let (uri, _) = self.sync_document(file)?;
+        self.usrs_in(&uri, line, col, timeout, cancel)
+    }
+
+    /// [`Self::symbol_usrs`] in a file that stays open.
+    pub(crate) fn probe_usrs(
+        &self,
+        probe: &Probe<'_>,
+        line: u32,
+        col: u32,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<String>> {
+        self.usrs_in(&probe.uri, line, col, timeout, cancel)
+    }
+
+    fn usrs_in(
+        &self,
+        uri: &str,
+        line: u32,
+        col: u32,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<String>> {
         let val = self.request_with_cancel(
             "textDocument/symbolInfo",
             json!({
@@ -1380,6 +1499,28 @@ impl LspClient {
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<LocationItem>> {
         let (uri, _) = self.sync_document(file)?;
+        self.references_in(&uri, (line, col), include_declaration, timeout, cancel)
+    }
+
+    /// Every occurrence of the symbol at `(line, col)`, declarations included.
+    pub(crate) fn probe_references(
+        &self,
+        probe: &Probe<'_>,
+        at: (u32, u32),
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<LocationItem>> {
+        self.references_in(&probe.uri, at, true, timeout, cancel)
+    }
+
+    fn references_in(
+        &self,
+        uri: &str,
+        (line, col): (u32, u32),
+        include_declaration: bool,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<LocationItem>> {
         let val = self.request_with_cancel(
             "textDocument/references",
             json!({
@@ -1630,7 +1771,8 @@ impl LspClient {
 
     /// Send the on-disk content of edited `files` to the server (`didOpen`/`didChange`),
     /// so later queries see the edit. Call it once every file is written: clangd parses the
-    /// files that include an edited one again.
+    /// files that include an edited one again. Too many files to keep open are left to
+    /// [`Self::refresh`].
     pub fn resync(&self, files: &[&Path]) {
         let files = files
             .iter()
@@ -1650,6 +1792,17 @@ impl LspClient {
                 }
                 // A header nobody opened matters to the open files that include it.
                 changed.push(f);
+            }
+            if !changed.is_empty() {
+                self.forget_meanings();
+            }
+            let closed = files
+                .clone()
+                .filter(|f| path_to_uri(f).is_ok_and(|uri| !docs.contains_key(&uri)))
+                .count();
+            if closed + docs.len() > MAX_SYNCED_CHANGES {
+                self.outgrown.store(true, Ordering::Relaxed);
+                return;
             }
             let _ = self.reparse(&mut docs, &changed);
         }
