@@ -220,6 +220,8 @@ pub(super) fn compile_nasm_files(
 ) -> Result<ToolchainRunReport, String> {
     let nasm = require_tool("nasm")?;
     let extra_out = requested_output(req)?;
+    // A `-o` in `extra_args` reaches the linker with the rest of them; `output` has to be added.
+    let own_output = extra_args_output(&req.extra_args).is_some();
     let compile_only = is_non_linking_mode(&req.extra_args);
     let _obj_tmp = if compile_only {
         None
@@ -375,7 +377,7 @@ pub(super) fn compile_nasm_files(
                 args.push(arg.clone());
             }
         }
-        if extra_out.is_none() {
+        if !own_output {
             args.push("-o".into());
             args.push(out_path.display().to_string());
         }
@@ -418,7 +420,7 @@ pub(super) fn compile_nasm_files(
         } else {
             args.extend(req.extra_args.iter().cloned());
         }
-        if extra_out.is_none() {
+        if !own_output {
             args.push("-o".into());
             args.push(out_path.display().to_string());
         }
@@ -446,6 +448,12 @@ pub(super) fn compile_nasm_files(
     let output = if cap.success() && out_path.is_file() {
         Some(out_path)
     } else {
+        if cap.success() {
+            warnings.push(format!(
+                "the linker reported success but did not write {}",
+                out_path.display()
+            ));
+        }
         None
     };
 
@@ -1082,5 +1090,66 @@ mod direct_build_tests {
             let rep = run_cc_build(&req, &CallContext::default()).unwrap();
             assert!(rep.summary.contains("failed with at least "), "{}", rep.summary);
         }
+    }
+
+    #[test]
+    fn nasm_builds_write_the_requested_output_and_nothing_else() {
+        if !have_tools(&["nasm", "clang", "clang++", "ld"]) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        for (name, text) in [
+            ("start.asm", "global _start\nsection .text\n_start:\n  mov rax, 60\n  xor rdi, rdi\n  syscall\n"),
+            (
+                "five.asm",
+                "global five\nsection .text\nfive:\n  mov eax, 5\n  ret\nsection .note.GNU-stack noalloc noexec nowrite progbits\n",
+            ),
+            ("main.c", "int five(void);\nint main(void) { return five() - 5; }\n"),
+            ("same.c", "int same(int x) { return x; }\n"),
+            (
+                "main.cpp",
+                "extern \"C\" int five(void);\nextern \"C\" int same(int);\nint main() { return same(five()) - 5; }\n",
+            ),
+            ("a.out", "notes of the user\n"),
+        ] {
+            std::fs::write(ws.join(name), text).unwrap();
+        }
+        let ctx = CallContext::default();
+        let cases: [&[&str]; 3] = [
+            &["start.asm"],
+            &["main.c", "five.asm"],
+            &["main.cpp", "same.c", "five.asm"],
+        ];
+        for (i, files) in cases.iter().enumerate() {
+            for in_extra_args in [false, true] {
+                let mut req = build(ws, files);
+                let name = format!("prog{i}{in_extra_args}");
+                if in_extra_args {
+                    req.extra_args = vec!["-o".into(), name.clone()];
+                } else {
+                    req.output = Some(name.clone().into());
+                }
+                let rep = run_cc_build(&req, &ctx).unwrap();
+                assert!(rep.ok, "{rep:?}");
+                assert_eq!(rep.output, Some(ws.join(&name)), "{rep:?}");
+                assert!(Command::new(ws.join(&name)).status().unwrap().success());
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(ws.join("a.out")).unwrap(),
+            "notes of the user\n"
+        );
+
+        // A rebuild replaces the program instead of reporting the old one.
+        std::fs::write(
+            ws.join("main.c"),
+            "int five(void);\nint main(void) { return five() + 2; }\n",
+        )
+        .unwrap();
+        let mut req = build(ws, cases[1]);
+        req.output = Some("prog1false".into());
+        assert!(run_cc_build(&req, &ctx).unwrap().ok);
+        assert_eq!(Command::new(ws.join("prog1false")).status().unwrap().code(), Some(7));
     }
 }
