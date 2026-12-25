@@ -19,8 +19,8 @@ use crate::diag::{
     fold_clang_format, is_system_path, limit_backtrace, merge_valgrind, meson_results, parse_cargo_json_diagnostics,
     parse_clang_diagnostics, parse_ctest, parse_gdb, parse_libtest_run, parse_lldb, parse_meson_test, parse_rustc_text,
     parse_rustfmt_check, parse_strace, parse_valgrind, sanitizer_summary, stopped_early, strip_ansi, unfinished_tests,
-    CompilerDiagnostic, Frame, LibtestRun, LldbOutcome, StraceReport, TestFailure, TestSummary, BACKTRACE_REQUEST,
-    GDB_BREAK, GDB_BT_BEGIN, GDB_BT_END, GDB_PANIC_BEGIN, GDB_VARS_BEGIN, GDB_VARS_END, NO_OUTPUT,
+    CompilerDiagnostic, Frame, InterruptedRun, LibtestRun, LldbOutcome, StraceReport, TestFailure, TestSummary,
+    BACKTRACE_REQUEST, GDB_BREAK, GDB_BT_BEGIN, GDB_BT_END, GDB_PANIC_BEGIN, GDB_VARS_BEGIN, GDB_VARS_END, NO_OUTPUT,
 };
 
 mod cargo;

@@ -1,5 +1,7 @@
 //! `rust_cargo`.
 
+use std::cell::OnceCell;
+
 use super::*;
 
 #[derive(Debug, Clone)]
@@ -69,14 +71,15 @@ struct RanBinary {
     crash: Option<String>,
 }
 
-fn ran_binaries(stderr: &str, root: &Path) -> Vec<RanBinary> {
+/// `cwd` is where Cargo ran: it prints paths relative to it.
+fn ran_binaries(stderr: &str, cwd: &Path) -> Vec<RanBinary> {
     let mut out: Vec<RanBinary> = Vec::new();
     for line in stderr.lines() {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("Running ") {
             if let Some((_, exe)) = rest.strip_suffix(')').and_then(|r| r.rsplit_once(" (")) {
                 out.push(RanBinary {
-                    exe: Some(root.join(exe)),
+                    exe: Some(cwd.join(exe)),
                     ..RanBinary::default()
                 });
                 continue;
@@ -106,6 +109,67 @@ fn ran_binaries(stderr: &str, root: &Path) -> Vec<RanBinary> {
         }
     }
     out
+}
+
+/// A test executable from Cargo's JSON messages, which `--quiet` does not silence.
+struct TestArtifact {
+    exe: PathBuf,
+    name: String,
+    /// `test`, `bench`, `bin`, `example`, or a kind of library.
+    kind: String,
+    manifest: PathBuf,
+}
+
+fn test_artifacts(stdout: &str) -> Vec<TestArtifact> {
+    stdout
+        .lines()
+        .filter(|l| l.contains("\"compiler-artifact\""))
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["profile"]["test"] == true)
+        .filter_map(|v| {
+            Some(TestArtifact {
+                exe: v["executable"].as_str()?.into(),
+                name: v["target"]["name"].as_str()?.into(),
+                kind: v["target"]["kind"][0].as_str()?.into(),
+                manifest: v["manifest_path"].as_str()?.into(),
+            })
+        })
+        .collect()
+}
+
+impl TestArtifact {
+    fn is_lib(&self) -> bool {
+        !matches!(self.kind.as_str(), "test" | "bench" | "bin" | "example")
+    }
+
+    /// Whether the manifest gives this target `harness = false`.
+    fn has_own_harness(&self) -> bool {
+        let text = std::fs::read_to_string(&self.manifest).unwrap_or_default();
+        let section = if self.is_lib() {
+            "[lib]".to_string()
+        } else {
+            format!("[[{}]]", self.kind)
+        };
+        // One table at a time, from its header to the next one.
+        let (mut here, mut named, mut off) = (false, false, false);
+        for line in text.lines().map(str::trim) {
+            if line.starts_with('[') {
+                here = line.starts_with(&section);
+                (named, off) = (self.is_lib(), false);
+            } else if let Some((key, value)) = line.split_once('=').filter(|_| here) {
+                let value = value.split('#').next().unwrap_or("").trim();
+                match key.trim() {
+                    "name" => named |= value.trim_matches(['"', '\'']) == self.name,
+                    "harness" => off = value == "false",
+                    _ => {}
+                }
+            }
+            if named && off {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Arguments after `--`, which go to the test binary.
@@ -139,49 +203,211 @@ fn list_tests(exe: &Path, req: &CargoRequest, ctx: &CallContext) -> Vec<String> 
     let mut cmd = Command::new(exe);
     cmd.args(req.test_filter.iter())
         .args(harness_args(&req.extra_args))
-        .args(["--list", "--format", "terse"])
+        .arg("--list")
         .current_dir(&req.workspace);
     match run_cmd(&mut cmd, Duration::from_secs(10), "list tests", None, &req.env, ctx) {
         Ok(cap) if cap.success() => cap
             .stdout
             .lines()
-            .filter_map(|l| l.strip_suffix(": test").map(str::to_string))
+            .filter_map(|l| l.strip_suffix(": test").or_else(|| l.strip_suffix(": benchmark")))
+            .map(str::to_string)
             .collect(),
         _ => Vec::new(),
     }
 }
 
+/// Whether `part` announced as many tests as there are in `all`.
+fn same_size(part: &InterruptedRun, all: &[String]) -> bool {
+    !all.is_empty() && all.len() == part.expected as usize
+}
+
+/// Which binary each interrupted block belongs to.
+enum Origin {
+    /// Index in the list of binaries, unless unknown.
+    Crashed(Option<usize>),
+    Hung(Option<usize>),
+    /// Not known to be a test binary cut short: text printed by a test (`--nocapture`), or a
+    /// program with a format of its own.
+    Unknown,
+}
+
+/// The block that `all` tests of a binary printed: one of the same size, better with their names.
+fn best_match(parts: &[&InterruptedRun], all: &[String]) -> Option<usize> {
+    let named = |p: &InterruptedRun| p.seen.iter().any(|t| all.contains(t));
+    parts
+        .iter()
+        .position(|p| same_size(p, all) && named(p))
+        .or_else(|| parts.iter().position(|p| same_size(p, all)))
+}
+
+/// Find out where the blocks without a result come from. A run that exited with 0 only counts
+/// as cut short when a binary proves it: libtest lists exactly the tests that were announced.
+fn trace_interrupted<'a>(
+    run: &LibtestRun,
+    binaries: &[RanBinary],
+    end: &Captured,
+    tests_of: &dyn Fn(usize) -> &'a [String],
+) -> Vec<Origin> {
+    let parts = &run.interrupted;
+    let mut origins: Vec<Origin> = parts.iter().map(|_| Origin::Unknown).collect();
+    // The result line of a complete run may be in the part of the output that was dropped.
+    if parts.is_empty() || (end.success() && end.stdout_omitted > 0) {
+        return origins;
+    }
+    let mut used = vec![false; binaries.len()];
+    let mut todo: Vec<usize> = (0..parts.len()).collect();
+
+    if end.timed_out() {
+        // Only the last binary was running. What follows its block was printed by a test.
+        let last = binaries.len().checked_sub(1);
+        let own = last.and_then(|b| best_match(&parts.iter().collect::<Vec<_>>(), tests_of(b)));
+        let hung = own.unwrap_or(todo.len() - 1);
+        origins[hung] = Origin::Hung(last);
+        todo.truncate(hung);
+        if let Some(b) = last {
+            used[b] = true;
+        }
+    }
+    let crashed: Vec<usize> = (0..binaries.len()).filter(|&b| binaries[b].crash.is_some()).collect();
+    for &b in &crashed {
+        let open: Vec<&InterruptedRun> = todo.iter().map(|&i| &parts[i]).collect();
+        if let Some(at) = best_match(&open, tests_of(b)).filter(|_| !used[b]) {
+            origins[todo.remove(at)] = Origin::Crashed(Some(b));
+            used[b] = true;
+        }
+    }
+    // The others exited by themselves. As many binaries of a size as results of that size: all
+    // of them finished, so a block without a result was printed by a test.
+    let doctest = |seen: &[String]| seen.iter().any(|t| t.contains(" (line "));
+    let others = || (0..binaries.len()).filter(|&b| binaries[b].crash.is_none());
+    // Of several candidates, first those whose tests appear in no result.
+    for (b, sure) in others().map(|b| (b, true)).chain(others().map(|b| (b, false))) {
+        if used[b] || todo.is_empty() {
+            continue;
+        }
+        let all = tests_of(b);
+        let same: Vec<usize> = (0..binaries.len())
+            .filter(|&o| !used[o] && !all.is_empty() && tests_of(o).len() == all.len())
+            .collect();
+        let finished: Vec<&Vec<String>> = run
+            .completed
+            .iter()
+            .filter(|(total, seen)| *total as usize == all.len() && !doctest(seen))
+            .map(|(_, seen)| seen)
+            .collect();
+        let named_result = finished.iter().any(|seen| seen.iter().any(|t| all.contains(t)));
+        if same.len() <= finished.len() || (sure && named_result) {
+            continue;
+        }
+        let open: Vec<&InterruptedRun> = todo.iter().map(|&i| &parts[i]).collect();
+        if let Some(at) = best_match(&open, all) {
+            origins[todo.remove(at)] = Origin::Crashed(Some(b));
+            used[b] = true;
+        }
+    }
+    // Binaries that did crash but cannot list their tests.
+    for (i, b) in todo.into_iter().zip(crashed.into_iter().filter(|&b| !used[b])) {
+        origins[i] = Origin::Crashed(Some(b));
+    }
+    origins
+}
+
 /// Account for test binaries that never printed their result: name the test that crashed the
-/// process, or the ones that were running when time ran out.
-fn explain_interrupted(run: &mut LibtestRun, stderr: &str, req: &CargoRequest, timed_out: bool, ctx: &CallContext) {
-    let binaries = ran_binaries(stderr, cargo_root(&req.workspace));
-    let crashed: Vec<&RanBinary> = binaries.iter().filter(|b| b.crash.is_some()).collect();
-    let threads = harness_threads(harness_args(&req.extra_args), &req.env);
-    let mut crashes = Vec::new();
-    let total = run.interrupted.len();
-    for (i, part) in run.interrupted.iter().enumerate() {
-        let hung = timed_out && i + 1 == total;
-        let binary = if hung {
-            binaries.last()
-        } else if let Some(b) = crashed.get(i) {
-            Some(*b)
-        } else {
-            binaries.iter().find(|_| binaries.len() == 1)
-        };
-        let all = match binary.and_then(|b| b.exe.as_deref()) {
+/// process, or the ones that were running when time ran out. Returns how many binaries ended
+/// early, not counting the one that was still running.
+fn explain_interrupted(
+    run: &mut LibtestRun,
+    binaries: &[RanBinary],
+    req: &CargoRequest,
+    end: &Captured,
+    ctx: &CallContext,
+) -> usize {
+    let lists: Vec<OnceCell<Vec<String>>> = binaries.iter().map(|_| OnceCell::new()).collect();
+    let tests_of = |b: usize| {
+        let list = || match binaries[b].exe.as_deref() {
             Some(exe) if !ctx.cancel.load(std::sync::atomic::Ordering::Relaxed) => list_tests(exe, req, ctx),
             _ => Vec::new(),
         };
-        let (left, running) = if all.len() == part.expected as usize {
-            unfinished_tests(&all, &part.seen, threads)
+        lists[b].get_or_init(list).as_slice()
+    };
+    let origins = trace_interrupted(run, binaries, end, &tests_of);
+    let threads = harness_threads(harness_args(&req.extra_args), &req.env);
+    let mut crashes = Vec::new();
+    let mut explained = 0;
+    let parts = std::mem::take(&mut run.interrupted);
+    // Count again only what turns out to belong to a test binary.
+    let mut failures: Vec<TestFailure> = parts.iter().flat_map(|p| run.discard(p)).collect();
+    let mut failed = |run: &mut LibtestRun, name: &str| {
+        let details = failures
+            .iter()
+            .position(|f| f.name == name)
+            .map(|at| failures.remove(at));
+        run.summary.failed += 1;
+        run.summary
+            .failures
+            .push(details.unwrap_or_else(|| TestFailure::new(name, NO_OUTPUT)));
+    };
+    let ended = origins.iter().filter(|o| !matches!(o, Origin::Unknown)).count();
+    // Lines of a program with its own format, not of a test: some target gave no result.
+    let foreign_failures = !end.success() && binaries.len() > run.completed.len() + ended;
+    for (i, origin) in origins.iter().enumerate() {
+        let part = &parts[i];
+        let (binary, hung) = match *origin {
+            Origin::Unknown => {
+                for name in part.failed.iter().filter(|_| foreign_failures) {
+                    failed(run, name);
+                }
+                continue;
+            }
+            Origin::Crashed(b) => (b, false),
+            Origin::Hung(b) => (b, true),
+        };
+        let all = binary.map(tests_of).unwrap_or_default();
+        let (left, running) = if same_size(part, all) && part.seen.len() == part.reported() {
+            // Blocks printed by its tests may have taken some of its results.
+            let printed = origins[i + 1..]
+                .iter()
+                .take_while(|o| matches!(o, Origin::Unknown))
+                .count();
+            let mut seen: Vec<String> = Vec::new();
+            for from in &parts[i..=i + printed] {
+                for name in &from.seen {
+                    let own = all.contains(name) && !seen.contains(name);
+                    if from.failed.contains(name) {
+                        if own || (foreign_failures && std::ptr::eq(from, part)) {
+                            failed(run, name);
+                        }
+                    } else if own && from.ignored.contains(name) {
+                        run.summary.ignored += 1;
+                    } else if own {
+                        run.summary.passed += 1;
+                    }
+                    if own {
+                        seen.push(name.clone());
+                    }
+                }
+            }
+            unfinished_tests(all, &seen, threads)
         } else {
-            ((part.expected as usize).saturating_sub(part.seen.len()), Vec::new())
+            // Without names (`--quiet`) or a list to check them against, take it as it is.
+            run.summary.passed += part.counts.0;
+            run.summary.ignored += part.counts.2;
+            for name in &part.failed {
+                failed(run, name);
+            }
+            ((part.expected as usize).saturating_sub(part.reported()), Vec::new())
         };
         if hung {
             run.summary.unfinished += left;
             run.summary.running = running;
             continue;
         }
+        explained += 1;
+        if left == 0 && part.counts.1 > 0 {
+            // Every test reported, and the failure is already in the summary.
+            continue;
+        }
+        let binary = binary.map(|b| &binaries[b]);
         let printed = binary.map(|b| b.stderr.join("\n")).unwrap_or_default();
         // `thread 'tests::deep' (123) has overflowed its stack`
         let culprit = printed
@@ -218,7 +444,7 @@ fn explain_interrupted(run: &mut LibtestRun, stderr: &str, req: &CargoRequest, t
         run.summary.failed += 1;
         run.summary.unfinished += left.saturating_sub(1);
     }
-    if total > 0 {
+    if explained > 0 || end.timed_out() {
         for f in &mut run.summary.failures {
             if f.message == NO_OUTPUT {
                 f.message = "failed; the details were lost because the test process did not finish".into();
@@ -226,6 +452,52 @@ fn explain_interrupted(run: &mut LibtestRun, stderr: &str, req: &CargoRequest, t
         }
     }
     run.summary.failures.splice(0..0, crashes);
+    explained
+}
+
+/// Warning for targets that ran without printing a standard `test result:` line. `reported` is
+/// the number of blocks that were read; `binaries` is empty when Cargo did not list them.
+fn uncounted_targets(
+    binaries: &[RanBinary],
+    reported: usize,
+    end: &Captured,
+    artifacts: &[TestArtifact],
+    args: &[String],
+) -> Option<String> {
+    let has = |flags: &[&str]| args.iter().any(|a| flags.contains(&a.as_str()));
+    if end.cancelled || has(&["--no-run", "--list", "--help", "-h"]) {
+        return None;
+    }
+    if binaries.is_empty() {
+        // `--quiet`: whether there were doctests, one more block per library, is not known.
+        let libs = artifacts.iter().filter(|a| a.is_lib()).count();
+        let own: Vec<String> = artifacts
+            .iter()
+            .filter(|a| a.has_own_harness())
+            .map(|a| format!("`{}`", a.name))
+            .collect();
+        let doubt = end.success() && !own.is_empty() && reported < artifacts.len() + libs;
+        return doubt.then(|| {
+            format!(
+                "{} ran with `harness = false`: cases reported in a format of its own are not counted here",
+                own.join(", ")
+            )
+        });
+    }
+    // The last target may have been compiling its doctests, or about to start, when time ran out.
+    let ran = binaries.len() - usize::from(end.timed_out());
+    let missing = ran.saturating_sub(reported);
+    (missing > 0).then(|| {
+        let result = if end.success() {
+            " (Cargo reported no failure)"
+        } else {
+            ""
+        };
+        format!(
+            "{missing} of the {} test target(s) that ran printed no standard test result, as those with `harness = false` may do: their cases are not counted here{result}",
+            binaries.len()
+        )
+    })
 }
 
 /// Make the paths of `tests` absolute. Backtrace frames are relative to the package.
@@ -358,11 +630,35 @@ pub fn run_cargo(req: &CargoRequest, ctx: &CallContext) -> Result<ToolchainRunRe
 
     let mut tests = None;
     if req.action == "test" {
-        if let Some(mut run) = parse_libtest_run(&plain_stdout, &raw_stderr) {
-            if !cap.cancelled {
-                explain_interrupted(&mut run, &raw_stderr, req, cap.timed_out(), ctx);
+        let packages = cargo_package_dirs(&raw_stdout);
+        let artifacts = test_artifacts(&raw_stdout);
+        let ran = ran_binaries(&raw_stderr, &req.workspace);
+        let mut reported = 0;
+        let parsed = parse_libtest_run(&plain_stdout, &raw_stderr).map(|mut run| {
+            if cap.success() {
+                run.discard_loose_failures();
             }
-            absolutize_failures(&mut run.summary, &bases, &cargo_package_dirs(&raw_stdout));
+            reported = run.completed.len();
+            if !cap.cancelled {
+                let quiet = ran.is_empty() && !run.interrupted.is_empty();
+                // Not in the order they ran, which matters to tell the one that hung.
+                let from_json = if quiet && !cap.timed_out() {
+                    let binary = |a: &TestArtifact| RanBinary {
+                        exe: Some(a.exe.clone()),
+                        ..RanBinary::default()
+                    };
+                    artifacts.iter().map(binary).collect()
+                } else {
+                    Vec::new()
+                };
+                let binaries = if quiet { &from_json } else { &ran };
+                reported += explain_interrupted(&mut run, binaries, req, &cap, ctx);
+            }
+            run
+        });
+        let uncounted = uncounted_targets(&ran, reported, &cap, &artifacts, &args);
+        if let Some(mut run) = parsed {
+            absolutize_failures(&mut run.summary, &bases, &packages);
             let uncaptured = harness_args(&req.extra_args)
                 .iter()
                 .any(|a| a == "--nocapture" || a == "--no-capture");
@@ -374,13 +670,23 @@ pub fn run_cargo(req: &CargoRequest, ctx: &CallContext) -> Result<ToolchainRunRe
             {
                 f.message = "test failed (output not captured; see it with `verbose: true`)".into();
             }
-            if cap.success() {
-                note_empty_run(&mut run, req, &mut warnings);
+            let t = &run.summary;
+            let nothing_counted = t.passed + t.failed == 0 && t.unfinished == 0;
+            if uncounted.is_some() && nothing_counted && !cap.timed_out() {
+                // "No tests ran" would be false: some target ran, with tests of its own or not.
+                if let Some(f) = req.test_filter.as_ref().filter(|_| cap.success()) {
+                    warnings.push(format!("no standard test ran with the filter `{f}`"));
+                }
+            } else {
+                if cap.success() {
+                    note_empty_run(&mut run, req, &mut warnings);
+                }
+                tests = Some(run.summary);
             }
-            tests = Some(run.summary);
         } else if cap.timed_out() && !raw_stderr.contains(" Running ") {
             warnings.push("timed out while still compiling: no test had started".into());
         }
+        warnings.extend(uncounted);
         if req.extra_args.iter().any(|a| a == "--no-run") {
             label.push_str(" --no-run");
         }
@@ -602,5 +908,151 @@ mod cargo_tests {
             rep.warnings.iter().any(|w| w.contains("nothing was verified")),
             "{rep:?}"
         );
+    }
+
+    /// Package with an integration test per `(name, own harness, source)`.
+    fn package_with_targets(dir: &Path, lib: &str, targets: &[(&str, bool, &str)]) {
+        package(dir, "mixed", lib);
+        std::fs::create_dir(dir.join("tests")).unwrap();
+        let mut manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+        for (name, own_harness, source) in targets {
+            manifest.push_str(&format!("[[test]]\nname = \"{name}\"\nharness = {}\n", !own_harness));
+            std::fs::write(dir.join(format!("tests/{name}.rs")), source).unwrap();
+        }
+        std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+    }
+
+    fn counts(rep: &ToolchainRunReport) -> (u32, u32, usize) {
+        let t = rep.tests.as_ref().unwrap_or_else(|| panic!("{rep:?}"));
+        (t.passed, t.failed, t.unfinished)
+    }
+
+    #[test]
+    fn a_passing_target_with_its_own_format_is_not_a_failure() {
+        if !have_tools(&["cargo"]) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        package_with_targets(
+            tmp.path(),
+            "#[test] fn unit() {}\n",
+            &[
+                (
+                    "lines",
+                    true,
+                    r#"fn main() { println!("test alpha ... ok\ntest beta ... FAILED\n1 passed"); }"#,
+                ),
+                (
+                    "block",
+                    true,
+                    r#"fn main() { println!("running 2 tests\ntest gamma ... ok"); }"#,
+                ),
+                (
+                    "prints",
+                    false,
+                    r#"
+                    #[test] fn a_noisy() { println!("\nrunning 3 tests\ntest fake ... FAILED"); }
+                    #[test] fn b_noisy() { println!("\nrunning 2 tests\n"); }
+                    #[test] #[ignore] fn quits() { std::process::exit(0); }
+                    "#,
+                ),
+            ],
+        );
+        let ctx = CallContext::default();
+        let mut req = test_request(tmp.path());
+        let rep = run_cargo(&req, &ctx).unwrap();
+        assert!(rep.ok, "{rep:?}");
+        assert_eq!(counts(&rep), (3, 0, 0), "{rep:?}");
+        assert!(rep.tests.as_ref().unwrap().failures.is_empty(), "{rep:?}");
+        assert!(
+            rep.warnings.iter().any(|w| w.starts_with("2 of the 5 test target(s)")),
+            "{rep:?}"
+        );
+
+        // What a passing test prints is not a test binary either.
+        req.extra_args = args(&["--test", "prints", "--", "--nocapture", "--test-threads=1"]);
+        let rep = run_cargo(&req, &ctx).unwrap();
+        assert!(rep.ok && rep.warnings.is_empty(), "{rep:?}");
+        assert_eq!(counts(&rep), (2, 0, 0), "{rep:?}");
+
+        // A real test binary that exits half way still is a failure, next to all of that.
+        req.extra_args = args(&["--", "--include-ignored", "--nocapture", "--test-threads=1"]);
+        let rep = run_cargo(&req, &ctx).unwrap();
+        assert_eq!(rep.exit_code, Some(0), "{rep:?}");
+        assert!(!rep.ok && rep.summary.contains("First failure: quits"), "{rep:?}");
+    }
+
+    #[test]
+    fn a_failing_target_with_its_own_format_is_reported() {
+        if !have_tools(&["cargo"]) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        package_with_targets(
+            tmp.path(),
+            "#[test] fn unit() {}\n",
+            &[
+                (
+                    "lines",
+                    true,
+                    r#"fn main() { println!("test alpha ... ok\ntest beta ... FAILED"); std::process::exit(3); }"#,
+                ),
+                (
+                    "aborts",
+                    false,
+                    "#[test] fn a() {}\n#[test] fn dies() { std::process::abort(); }\n",
+                ),
+            ],
+        );
+        let mut req = test_request(tmp.path());
+        req.extra_args = args(&["--", "--test-threads=1"]);
+        let rep = run_cargo(&req, &CallContext::default()).unwrap();
+        assert_eq!(counts(&rep), (2, 2, 0), "{rep:?}");
+        let failures = &rep.tests.as_ref().unwrap().failures;
+        assert!(failures.iter().any(|f| f.name == "beta"), "{rep:?}");
+        assert!(
+            failures
+                .iter()
+                .any(|f| f.name == "dies" && f.message.contains("SIGABRT")),
+            "{rep:?}"
+        );
+        assert!(
+            rep.warnings.iter().any(|w| w.starts_with("1 of the 4 test target(s)")),
+            "{rep:?}"
+        );
+    }
+
+    #[test]
+    fn only_a_target_with_its_own_harness_did_run_something() {
+        if !have_tools(&["cargo"]) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        package_with_targets(
+            tmp.path(),
+            "pub fn f() {}\n",
+            &[("own", true, r#"fn main() { println!("all good: 5 cases"); }"#)],
+        );
+        let ctx = CallContext::default();
+        for extra in [&[][..], &["-q"]] {
+            for filter in [None, Some("case".to_string())] {
+                let mut req = test_request(tmp.path());
+                req.extra_args = args(extra);
+                req.test_filter = filter;
+                let rep = run_cargo(&req, &ctx).unwrap();
+                assert!(rep.ok && !rep.summary.contains("no tests"), "{rep:?}");
+                assert!(rep.warnings.iter().any(|w| w.contains("not counted here")), "{rep:?}");
+                assert!(
+                    !rep.warnings.iter().any(|w| w.contains("nothing was verified")),
+                    "{rep:?}"
+                );
+            }
+        }
+        // Targets that did not run excuse nothing.
+        let mut req = test_request(tmp.path());
+        req.extra_args = args(&["-q", "--lib"]);
+        req.test_filter = Some("typo".into());
+        let rep = run_cargo(&req, &ctx).unwrap();
+        assert!(!rep.ok && rep.summary.contains("no tests matched"), "{rep:?}");
     }
 }
