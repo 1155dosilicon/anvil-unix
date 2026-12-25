@@ -117,7 +117,7 @@ pub fn parse_rustc_message(msg: &Value) -> Option<CompilerDiagnostic> {
 /// Parse Cargo `--message-format=json*` lines into structured diagnostics, returning
 /// them with every non-Cargo line (test harness output, program output) preserved.
 pub fn parse_cargo_json_diagnostics(raw: &str) -> (Vec<CompilerDiagnostic>, String) {
-    let mut diags: Vec<CompilerDiagnostic> = Vec::new();
+    let mut diags = DiagSink::default();
     let mut non_json_lines = Vec::new();
 
     for line in raw.lines() {
@@ -152,10 +152,10 @@ pub fn parse_cargo_json_diagnostics(raw: &str) -> (Vec<CompilerDiagnostic>, Stri
         {
             continue;
         }
-        push_diagnostic(&mut diags, diag);
+        diags.push(diag);
     }
 
-    (diags, non_json_lines.join("\n"))
+    (diags.out, non_json_lines.join("\n"))
 }
 
 // ---------------------------------------------------------------------------

@@ -45,7 +45,7 @@ pub(super) fn parse_clang_line(line: &str) -> Option<CompilerDiagnostic> {
         }
         let (message, code) = split_flag(rhs);
         let mut d = CompilerDiagnostic::new(if level == "fatal error" { "error" } else { level }, message);
-        d.file = Some(file.trim().to_string());
+        d.file = Some(native_path(file.trim()));
         d.line = Some(line_no);
         d.col = col_no;
         d.code = code;
@@ -141,7 +141,7 @@ pub(super) fn parse_gnu_ld_loc(loc: &str) -> (Option<String>, Option<u32>, Optio
 pub(super) enum GnuLdLine {
     Context(String),
     Note(String),
-    Diag(CompilerDiagnostic),
+    Diag(Box<CompilerDiagnostic>),
 }
 
 /// Parse GNU `ld` (and `x86_64-*-ld`) lines which do not use `: error: `.
@@ -181,7 +181,7 @@ pub(super) fn parse_gnu_ld_line(line: &str) -> Option<GnuLdLine> {
             if let Some(n) = loc_note {
                 d.push_note(n);
             }
-            return Some(GnuLdLine::Diag(d));
+            return Some(GnuLdLine::Diag(Box::new(d)));
         }
     }
 
@@ -208,7 +208,7 @@ pub(super) fn parse_gnu_ld_line(line: &str) -> Option<GnuLdLine> {
                 let msg = rest.strip_prefix("warning:").unwrap_or(rest).trim();
                 let mut d = CompilerDiagnostic::new("warning", msg);
                 d.code = Some("linker".into());
-                return Some(GnuLdLine::Diag(d));
+                return Some(GnuLdLine::Diag(Box::new(d)));
             }
             let is_ld_err = lower.starts_with("cannot find ")
                 || lower.starts_with("cannot open ")
@@ -223,7 +223,7 @@ pub(super) fn parse_gnu_ld_line(line: &str) -> Option<GnuLdLine> {
             if is_ld_err {
                 let mut d = CompilerDiagnostic::new("error", rest);
                 d.code = Some("linker".into());
-                return Some(GnuLdLine::Diag(d));
+                return Some(GnuLdLine::Diag(Box::new(d)));
             }
         }
     }
@@ -297,13 +297,93 @@ pub(super) fn native_linker_note(note: &str) -> String {
     }
 }
 
+/// `t.cpp:6:8:   required from here` (GCC instantiation chain) → `t.cpp:6:8`.
+fn gcc_required_from(line: &str) -> Option<String> {
+    let (loc, text) = line.split_once(":   ")?;
+    let known = ["required ", "recursively required ", "in 'constexpr' expansion"];
+    if !known.iter().any(|k| text.starts_with(k)) {
+        return None;
+    }
+    split_location(loc).map(|_| loc.trim().to_string())
+}
+
+/// `x.h: In instantiation of '...':`, `x.cpp: In function '...':`, `x.cpp: At global scope:`:
+/// whatever instantiation chain came before no longer applies.
+fn is_gcc_scope_header(line: &str) -> bool {
+    line.ends_with(':') && !line.starts_with(' ') && (line.contains(": In ") || line.contains(": At global scope"))
+}
+
+/// Point a diagnostic at the project line GCC says the instantiation came from.
+fn attach_gcc_origin(d: &mut CompilerDiagnostic, required_from: &[String]) {
+    let mut user = required_from.iter().filter(|l| !is_system_path(l));
+    let Some(first) = user.next() else {
+        return;
+    };
+    let last = user.next_back().unwrap_or(first);
+    // Inside a system header the nearest project line matters; inside a project template,
+    // the line that instantiated it.
+    let in_system = d.file.as_deref().is_some_and(is_system_path);
+    d.user_location = Some(if in_system { first } else { last }.clone());
+    if in_system && last != first {
+        d.push_note(format!("note: required from here ({last})"));
+    }
+}
+
+/// Same as [`attach_gcc_origin`] for Clang, which reports the chain as notes.
+fn attach_clang_origin(d: &mut CompilerDiagnostic) {
+    if d.user_location.is_some() {
+        return;
+    }
+    let is_user = |n: &&String| note_location(n).is_some_and(|l| !is_system_path(l));
+    let is_chain = |n: &&String| n.contains("requested here") || n.contains("required here");
+    let in_system = d.file.as_deref().is_some_and(is_system_path);
+    let mut chain = d.notes.iter().filter(is_chain).filter(is_user);
+    let found = if in_system {
+        chain.next().or_else(|| d.notes.iter().find(is_user))
+    } else {
+        chain.next_back()
+    };
+    d.user_location = found.and_then(|n| note_location(n)).map(str::to_string);
+}
+
+/// True when the tool itself says it did not report (or build) everything, so the number of
+/// errors is only a lower bound.
+pub fn stopped_early(text: &str) -> bool {
+    let mut last_step: Option<(u32, u32)> = None;
+    for line in text.lines() {
+        if line.contains("too many errors emitted, stopping now")
+            || line.contains("compilation terminated due to -fmax-errors")
+            || line.contains("compilation terminated due to -Wfatal-errors")
+            || line.contains("build failed, waiting for other jobs to finish")
+            || (line.starts_with("make") && line.contains(": *** ["))
+        {
+            return true;
+        }
+        if let Some((n, m)) = line
+            .strip_prefix('[')
+            .and_then(|r| r.split_once(']'))
+            .and_then(|(step, _)| step.split_once('/'))
+        {
+            if let (Ok(n), Ok(m)) = (n.trim().parse(), m.trim().parse()) {
+                last_step = Some((n, m));
+            }
+        }
+        if line.starts_with("ninja: build stopped") && last_step.is_some_and(|(n, m)| n < m) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Parse Clang, GCC, clang-tidy, GNU ld, lld, mold, compiler drivers and CMake messages.
 /// Notes and fix-its are attached to the diagnostic they belong to; duplicates (the same
 /// header warning in several translation units) are dropped.
 pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
-    let mut out: Vec<CompilerDiagnostic> = Vec::new();
+    let mut sink = DiagSink::default();
     let mut last: Option<usize> = None;
     let mut ld_context: Option<String> = None;
+    // GCC prints the instantiation chain before the errors it applies to, and only once.
+    let mut required_from: Vec<String> = Vec::new();
     let lines: Vec<&str> = raw.lines().map(|l| l.trim_end_matches('\r')).collect();
     let mut i = 0;
     while i < lines.len() {
@@ -311,8 +391,8 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
         i += 1;
         if let Some(fix) = parse_fixit_line(line) {
             if let Some(idx) = last {
-                if !out[idx].fixes.contains(&fix) {
-                    out[idx].fixes.push(fix);
+                if !sink.out[idx].fixes.contains(&fix) {
+                    sink.out[idx].fixes.push(fix);
                 }
             }
             continue;
@@ -347,10 +427,18 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
             d.file = file;
             d.line = line_no;
             d.code = Some("cmake".into());
-            last = push_diagnostic(&mut out, d);
+            last = Some(sink.push(d));
             continue;
         }
-        if let Some(d) = parse_clang_line(line) {
+        if let Some(loc) = gcc_required_from(line) {
+            required_from.push(loc);
+            continue;
+        }
+        if is_gcc_scope_header(line) {
+            required_from.clear();
+            continue;
+        }
+        if let Some(mut d) = parse_clang_line(line) {
             ld_context = None;
             if d.level == "note" {
                 if let Some(idx) = last {
@@ -362,16 +450,21 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
                         ),
                         _ => String::new(),
                     };
-                    out[idx].push_note(format!("note: {}{loc}", d.message));
+                    // clang-analyzer repeats the warning itself as its first note.
+                    let owner = &mut sink.out[idx];
+                    if d.message != owner.message || d.line != owner.line {
+                        owner.push_note(format!("note: {}{loc}", d.message));
+                    }
                 }
                 continue;
             }
-            last = push_diagnostic(&mut out, d);
+            attach_gcc_origin(&mut d, &required_from);
+            last = Some(sink.push(d));
             continue;
         }
         if let Some(d) = parse_tool_line(line) {
             ld_context = None;
-            last = push_diagnostic(&mut out, d);
+            last = Some(sink.push(d));
             continue;
         }
         if let Some(ld_item) = parse_gnu_ld_line(line) {
@@ -381,8 +474,8 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
                 }
                 GnuLdLine::Note(note) => {
                     if let Some(idx) = last {
-                        if out[idx].code.as_deref() == Some("linker") {
-                            out[idx].push_note(note);
+                        if sink.out[idx].code.as_deref() == Some("linker") {
+                            sink.out[idx].push_note(note);
                         }
                     }
                 }
@@ -396,7 +489,7 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
                     } else {
                         ld_context = None;
                     }
-                    last = push_diagnostic(&mut out, d);
+                    last = Some(sink.push(*d));
                 }
             }
             continue;
@@ -404,11 +497,15 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
         // `>>> referenced by main.o:(main)` continues an lld / mold error.
         if let Some(rest) = line.trim_start().strip_prefix(">>> ") {
             if let Some(idx) = last {
-                if out[idx].code.as_deref() == Some("linker") {
-                    out[idx].push_note(native_linker_note(rest.trim()));
+                if sink.out[idx].code.as_deref() == Some("linker") {
+                    sink.out[idx].push_note(native_linker_note(rest.trim()));
                 }
             }
         }
+    }
+    let mut out = sink.out;
+    for d in &mut out {
+        attach_clang_origin(d);
     }
     // Generic driver wrappers ("linker command failed", "ld returned 1 exit status")
     // only repeat the real linker errors once we already parsed them.
@@ -510,3 +607,63 @@ pub fn is_output_write_error(lower: &str) -> bool {
 // ---------------------------------------------------------------------------
 // Tests: libtest (cargo test) and CTest
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn gcc_template_errors_point_at_the_project_line() {
+        let out = concat!(
+            "/usr/include/c++/16/bits/stl_algo.h: In instantiation of 'void std::sort(_RAIter, _RAIter)':\n",
+            "/usr/include/c++/16/bits/stl_algo.h:4817:18:   required from 'void std::sort(_RAIter, _RAIter)'\n",
+            "util.h:9:3:   required from 'void order(T&) [with T = P]'\n",
+            "t2.cpp:6:8:   required from here\n",
+            "/usr/include/c++/16/bits/stl_algo.h:91:17: error: no match for call\n",
+            // GCC does not repeat the chain while it stays the same.
+            "/usr/include/c++/16/bits/stl_algo.h:93:21: error: no match for call\n",
+            "t2.cpp: In function 'int main()':\n",
+            "t2.cpp:9:1: error: 'x' was not declared in this scope\n",
+        );
+        let d = parse_clang_diagnostics(out);
+        assert_eq!(d.len(), 3, "{d:?}");
+        for e in &d[..2] {
+            assert_eq!(e.user_location.as_deref(), Some("util.h:9:3"));
+            assert_eq!(e.notes, vec!["note: required from here (t2.cpp:6:8)".to_string()]);
+        }
+        assert!(d[0].short().ends_with("(from util.h:9:3)"));
+        assert_eq!(d[2].user_location, None);
+    }
+
+    #[test]
+    fn trimmed_clang_notes_keep_the_origin() {
+        let mut out = String::from("deep.cpp:5:62: error: no member named 'v'\n");
+        for i in 0..9 {
+            out.push_str(&format!(
+                "deep.cpp:4:71: note: in instantiation of 'Q<{i}>' requested here\n"
+            ));
+        }
+        out.push_str("deep.cpp:8:25: note: in instantiation of 'Q<9>' requested here\n");
+        out.push_str("deep.cpp:1:1: note: candidate template ignored: nope\n");
+        let mut d = parse_clang_diagnostics(&out).remove(0);
+        assert_eq!(d.user_location.as_deref(), Some("deep.cpp:8:25"));
+        d.trim_notes(6);
+        assert!(d.notes.iter().any(|n| n.contains("deep.cpp:8:25")), "{d:?}");
+        assert_eq!(d.notes.len() + d.notes_omitted, 11);
+        assert!(d.notes.len() <= 6);
+    }
+
+    #[test]
+    fn knows_when_the_error_count_is_partial() {
+        assert!(stopped_early(
+            "fatal error: too many errors emitted, stopping now [-ferror-limit=]"
+        ));
+        assert!(stopped_early(
+            "[2/9] Building x.o\nFAILED: x.o\nninja: build stopped: subcommand failed."
+        ));
+        assert!(!stopped_early(
+            "[9/9] Linking app\nninja: build stopped: subcommand failed."
+        ));
+        assert!(!stopped_early("a.c:1:1: error: boom\n1 error generated."));
+    }
+}
