@@ -85,7 +85,7 @@ pub fn run_cc_lint_format(req: &CcLintFormatRequest, ctx: &CallContext) -> Resul
             let cap = run_cmd(&mut cmd, req.timeout, "clang-format", None, &empty_env, ctx)?;
             let stdout = clean_text(&cap.stdout);
             let stderr = clean_text(&cap.stderr);
-            let mut diagnostics = parse_clang_diagnostics(&stderr);
+            let mut diagnostics = fold_clang_format(parse_clang_diagnostics(&stderr));
             absolutize_diagnostics(&mut diagnostics, &[req.workspace.as_path()]);
             Ok(finish_report(
                 ctx,
@@ -113,7 +113,6 @@ pub fn run_cc_lint_format(req: &CcLintFormatRequest, ctx: &CallContext) -> Resul
         }
         "clang-tidy" => {
             let bin = require_tool("clang-tidy")?;
-            let mut args: Vec<String> = Vec::new();
             let (tidy_extra, compiler_extra): (&[String], &[String]) =
                 match req.extra_args.iter().position(|a| a == "--") {
                     Some(idx) => (&req.extra_args[..idx], &req.extra_args[idx + 1..]),
@@ -123,34 +122,75 @@ pub fn run_cc_lint_format(req: &CcLintFormatRequest, ctx: &CallContext) -> Resul
                 .iter()
                 .any(|a| a == "-checks" || a == "--checks" || a.starts_with("-checks=") || a.starts_with("--checks="));
             let db_dir = find_compile_db_dir(&req.workspace, req.build_dir.as_deref());
+            let mut base: Vec<String> = Vec::new();
             if let Some(db) = &db_dir {
-                args.push("-p".into());
-                args.push(db.display().to_string());
+                base.push("-p".into());
+                base.push(db.display().to_string());
             }
             if !user_set_checks && !has_clang_tidy_config(&resolved_files, &req.workspace) {
-                args.push("-checks=clang-analyzer-*,bugprone-*,performance-*,portability-*".into());
+                base.push("-checks=clang-analyzer-*,bugprone-*,performance-*,portability-*".into());
             }
             if fix {
-                args.push("--fix".into());
-                args.push("--fix-errors".into());
+                base.push("--fix".into());
+                base.push("--fix-errors".into());
             }
-            args.extend(tidy_extra.iter().cloned());
-            args.extend(resolved_files.iter().map(|f| f.display().to_string()));
-            if db_dir.is_none() || !compiler_extra.is_empty() {
-                args.push("--".into());
-                if db_dir.is_none() && !compiler_extra.iter().any(|a| a.starts_with("-std=")) {
-                    if resolved_files.iter().any(|f| is_cpp_source(f)) {
-                        args.push("-std=c++20".into());
-                    } else {
-                        args.push("-std=c17".into());
+            base.extend(tidy_extra.iter().cloned());
+            // Flags after `--` apply to every file of a run, so C and C++ need one run each.
+            // With compile_commands.json each file has its own.
+            let explicit_flags = db_dir.is_none() || !compiler_extra.is_empty();
+            let cpp_file = |f: &&PathBuf| is_cpp_source(f);
+            let groups: Vec<(bool, Vec<&PathBuf>)> =
+                if explicit_flags && mixes_c_and_cpp(&resolved_files, compiler_extra) {
+                    // Headers named `.h` go with the C++ files, which can include both kinds.
+                    let is_c = |f: &&PathBuf| f.extension().is_some_and(|e| e == "c");
+                    vec![
+                        (false, resolved_files.iter().filter(is_c).collect()),
+                        (true, resolved_files.iter().filter(|f| !is_c(f)).collect()),
+                    ]
+                } else {
+                    let cpp = resolved_files.iter().any(|f| cpp_file(&f));
+                    vec![(cpp, resolved_files.iter().collect())]
+                };
+            let mixed = groups.len() > 1;
+            let runs: Vec<Vec<String>> = groups
+                .iter()
+                .map(|(cpp, files)| {
+                    let mut args = base.clone();
+                    args.extend(files.iter().map(|f| f.display().to_string()));
+                    if explicit_flags {
+                        args.push("--".into());
+                        if db_dir.is_none() && !compiler_extra.iter().any(|a| a.starts_with("-std=")) {
+                            args.push(if *cpp { "-std=c++20" } else { "-std=c17" }.into());
+                        }
+                        if mixed {
+                            args.extend(args_for_language(compiler_extra, *cpp));
+                        } else {
+                            args.extend(compiler_extra.iter().cloned());
+                        }
                     }
-                }
-                args.extend(compiler_extra.iter().cloned());
-            }
-            let mut cmd = Command::new(&bin);
-            cmd.args(&args).current_dir(&req.workspace);
+                    args
+                })
+                .collect();
             let empty_env = BTreeMap::new();
-            let cap = run_cmd(&mut cmd, req.timeout, "clang-tidy", None, &empty_env, ctx)?;
+            let run = |args: &Vec<String>| {
+                let mut cmd = Command::new(&bin);
+                cmd.args(args).current_dir(&req.workspace);
+                run_cmd(&mut cmd, req.timeout, "clang-tidy", None, &empty_env, ctx)
+            };
+            let caps: Vec<Captured> = if fix {
+                // Both runs may edit the same header.
+                runs.iter().map(run).collect::<Result<_, _>>()?
+            } else {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = runs.iter().map(|args| scope.spawn(|| run(args))).collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or_else(|_| Err("clang-tidy runner panicked".into())))
+                        .collect::<Result<_, _>>()
+                })?
+            };
+            let args = runs[caps.iter().position(|c| !c.success()).unwrap_or(0)].clone();
+            let cap = merge_captures(caps);
             let stdout = clean_text(&cap.stdout);
             let stderr = clean_text(&cap.stderr);
             let mut diagnostics = parse_clang_diagnostics(&format!("{stdout}\n{stderr}"));
@@ -188,3 +228,60 @@ pub fn run_cc_lint_format(req: &CcLintFormatRequest, ctx: &CallContext) -> Resul
 // ---------------------------------------------------------------------------
 // run_program
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod lint_tests {
+    use super::*;
+
+    fn request(ws: &Path, tool: &str, files: &[&str]) -> CcLintFormatRequest {
+        CcLintFormatRequest {
+            workspace: ws.to_path_buf(),
+            tool: tool.into(),
+            mode: "check".into(),
+            files: files.iter().map(|f| f.to_string()).collect(),
+            build_dir: None,
+            extra_args: Vec::new(),
+            timeout: Duration::from_secs(60),
+        }
+    }
+
+    #[test]
+    fn clang_tidy_checks_c_as_c_in_mixed_lists() {
+        if !have_tools(&["clang-tidy"]) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("a.cpp"), "int main() { return 0; }\n").unwrap();
+        std::fs::write(
+            tmp.path().join("b.c"),
+            "#include <stdlib.h>\nint *make(void) {\n  int *p = malloc(sizeof *p);\n  return p;\n}\n",
+        )
+        .unwrap();
+        let req = request(tmp.path(), "clang-tidy", &["a.cpp", "b.c"]);
+        let rep = run_cc_lint_format(&req, &CallContext::default()).unwrap();
+        assert!(rep.ok, "{rep:?}");
+    }
+
+    #[test]
+    fn clang_format_reports_each_file_once() {
+        if !have_tools(&["clang-format"]) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ugly: String = (0..200)
+            .map(|i| format!("int   f{i}( void ){{return {i};}}\n"))
+            .collect();
+        for name in ["a.c", "b.c"] {
+            std::fs::write(tmp.path().join(name), &ugly).unwrap();
+        }
+        let req = request(tmp.path(), "clang-format", &["a.c", "b.c"]);
+        let rep = run_cc_lint_format(&req, &CallContext::default()).unwrap();
+        assert!(
+            !rep.ok && rep.summary.contains("2 file(s) need formatting"),
+            "{}",
+            rep.summary
+        );
+        assert_eq!(rep.diagnostics.len(), 2, "{rep:?}");
+        assert!(rep.diagnostics[0].message.ends_with("(+192 more)"), "{rep:?}");
+    }
+}

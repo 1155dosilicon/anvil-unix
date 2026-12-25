@@ -15,8 +15,8 @@ use anvil_lsp::{
 use serde_json::{json, Value};
 
 use crate::toolchain::{
-    configured_cmake_build_type, run_cargo, run_cc_build, run_cc_lint_format, run_cc_test, run_debug, run_program,
-    CallContext, CargoRequest, CcBuildRequest, CcLintFormatRequest, CcTestRequest, DebugRequest, ProgramRequest,
+    run_cargo, run_cc_build, run_cc_lint_format, run_cc_test, run_debug, run_program, CallContext, CargoRequest,
+    CcBuildRequest, CcLintFormatRequest, CcTestRequest, DebugRequest, ProgramRequest,
 };
 
 mod args;
@@ -327,13 +327,13 @@ impl ToolRegistry {
 
     fn cc_build_request(&self, args: &Value, files: Vec<PathBuf>) -> Result<CcBuildRequest, String> {
         let explicit_dir = str_arg(args, "build_dir");
-        let mut req = CcBuildRequest {
+        let req = CcBuildRequest {
             workspace: self.workspace_near(args, files.first().map(PathBuf::as_path)),
             files,
             output: str_arg(args, "output").map(PathBuf::from),
             build_dir: explicit_dir.unwrap_or("build").to_string(),
             build_dir_explicit: explicit_dir.is_some(),
-            build_type: str_arg(args, "build_type").unwrap_or("Debug").to_string(),
+            build_type: str_arg(args, "build_type").unwrap_or_default().to_string(),
             target: str_arg(args, "target").map(str::to_string),
             compiler: str_arg(args, "compiler").map(str::to_string),
             sanitizers: string_vec_checked(args, "sanitizers")?,
@@ -344,11 +344,6 @@ impl ToolRegistry {
             env: env_map_checked(args, "env")?,
             timeout: timeout_arg(args, 180),
         };
-        if str_arg(args, "build_type").is_none() {
-            if let Some(current) = configured_cmake_build_type(&req) {
-                req.build_type = current;
-            }
-        }
         Ok(req)
     }
 

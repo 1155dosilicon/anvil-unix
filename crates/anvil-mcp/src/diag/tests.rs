@@ -65,9 +65,9 @@ fn cargo_parser_drops_summaries_and_deduplicates() {
 }
 
 #[test]
-fn errors_are_never_evicted_by_many_warnings() {
+fn parsers_keep_every_diagnostic_so_totals_are_real() {
     let mut raw = String::new();
-    for i in 1..=MAX_DIAGNOSTICS + 5 {
+    for i in 1..=300 {
         raw.push_str(&format!(
             "{{\"reason\":\"compiler-message\",\"message\":{{\"level\":\"warning\",\"message\":\"w{i}\",\"spans\":[{{\"file_name\":\"src/lib.rs\",\"line_start\":{i},\"column_start\":1,\"is_primary\":true}}],\"children\":[]}}}}\n"
         ));
@@ -76,24 +76,26 @@ fn errors_are_never_evicted_by_many_warnings() {
         "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"code\":{\"code\":\"E0425\"},\"message\":\"boom\",\"spans\":[{\"file_name\":\"src/lib.rs\",\"line_start\":999,\"column_start\":1,\"is_primary\":true}],\"children\":[]}}\n",
     );
     let (diags, _) = parse_cargo_json_diagnostics(&raw);
-    assert_eq!(diags.len(), MAX_DIAGNOSTICS);
+    assert_eq!(diags.len(), 301);
     assert!(
         diags.iter().any(|d| d.level == "error" && d.message == "boom"),
-        "error must evict a trailing warning instead of being dropped"
+        "{:?}",
+        diags.last()
     );
 
     let mut clang = String::new();
-    for i in 1..=MAX_DIAGNOSTICS + 5 {
+    for i in 1..=300 {
         clang.push_str(&format!("src/a.c:{i}:1: warning: unused {i} [-Wunused]\n"));
     }
     clang.push_str("src/a.c:999:1: error: undeclared identifier 'x'\n");
     let cdiags = parse_clang_diagnostics(&clang);
-    assert_eq!(cdiags.len(), MAX_DIAGNOSTICS);
+    assert_eq!(cdiags.len(), 301);
     assert!(
         cdiags
             .iter()
             .any(|d| d.level == "error" && d.message.contains("undeclared")),
-        "clang error must not be dropped after MAX_DIAGNOSTICS warnings"
+        "{:?}",
+        cdiags.last()
     );
 }
 
@@ -404,7 +406,7 @@ fn extracts_sanitizer_summaries_and_error_lines() {
 #[test]
 fn parses_rustfmt_check_diffs() {
     let out = "Diff in /work/src/main.rs:16:\n mod tests {\n\u{1b}[31m-    fn a() { x(); }\n\u{1b}[0m\u{1b}(B\u{1b}[32m+    fn a() {\n\u{1b}[0m\u{1b}(B }\nDiff in /work/src/lib.rs at line 3:\n-x\n+y\n";
-    let d = parse_rustfmt_check(out);
+    let d = parse_rustfmt_check(out, true);
     assert_eq!(d.len(), 2);
     assert_eq!(
         (d[0].file.as_deref(), d[0].line, d[0].level.as_str()),
@@ -413,10 +415,10 @@ fn parses_rustfmt_check_diffs() {
     assert_eq!(d[0].code.as_deref(), Some("rustfmt"));
     assert_eq!(
         d[0].notes,
-        vec!["diff:\n mod tests {\n-    fn a() { x(); }\n+    fn a() {\n }".to_string()]
+        vec!["diff at line 16:\n mod tests {\n-    fn a() { x(); }\n+    fn a() {\n }".to_string()]
     );
     assert_eq!((d[1].file.as_deref(), d[1].line), (Some("/work/src/lib.rs"), Some(3)));
-    assert!(parse_rustfmt_check("").is_empty());
+    assert!(parse_rustfmt_check("", true).is_empty());
 }
 
 #[test]
@@ -475,11 +477,11 @@ fn parses_valgrind_strace_meson_nasm_and_unresolved_breakpoints() {
         "1/3 unit_ok      OK              0.01s\n",
         "2/3 unit_bad     FAIL            0.02s   exit status 1\n",
         "3/3 unit_skip    SKIP            0.00s\n",
-        "▶ 2/3 unit_bad\n",
-        "assertion failed: 1 == 2\n",
         "Summary of Failures:\n",
+        "2/3 unit_bad     FAIL            0.02s   exit status 1\n",
     );
-    let mt = parse_meson_test(meson).unwrap();
+    let testlog = r#"{"name": "unit_bad", "stdout": "", "stderr": "assertion failed: 1 == 2\n", "result": "FAIL"}"#;
+    let mt = parse_meson_test(meson, Some(testlog)).unwrap();
     assert_eq!((mt.passed, mt.failed, mt.ignored), (1, 1, 1));
     assert_eq!(mt.failures[0].name, "unit_bad");
     assert!(mt.failures[0].message.contains("assertion failed: 1 == 2"));

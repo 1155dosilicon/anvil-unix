@@ -15,11 +15,12 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::diag::{
-    absolutize_diagnostics, compact_sanitizer_report, first_error_line, limit_backtrace, merge_valgrind,
-    parse_cargo_json_diagnostics, parse_clang_diagnostics, parse_ctest, parse_gdb, parse_libtest, parse_lldb,
-    parse_meson_test, parse_rustfmt_check, parse_strace, parse_valgrind, sanitizer_summary, strip_ansi,
-    CompilerDiagnostic, Frame, LldbOutcome, StraceReport, TestSummary, BACKTRACE_REQUEST, GDB_BREAK, GDB_BT_BEGIN,
-    GDB_BT_END, GDB_PANIC_BEGIN, GDB_VARS_BEGIN, GDB_VARS_END,
+    absolutize, absolutize_diagnostics, absolutize_location, clip_log, compact_sanitizer_report, first_error_line,
+    fold_clang_format, is_system_path, limit_backtrace, merge_valgrind, meson_results, parse_cargo_json_diagnostics,
+    parse_clang_diagnostics, parse_ctest, parse_gdb, parse_libtest_run, parse_lldb, parse_meson_test, parse_rustc_text,
+    parse_rustfmt_check, parse_strace, parse_valgrind, sanitizer_summary, stopped_early, strip_ansi, unfinished_tests,
+    CompilerDiagnostic, Frame, LibtestRun, LldbOutcome, StraceReport, TestFailure, TestSummary, BACKTRACE_REQUEST,
+    GDB_BREAK, GDB_BT_BEGIN, GDB_BT_END, GDB_PANIC_BEGIN, GDB_VARS_BEGIN, GDB_VARS_END, NO_OUTPUT,
 };
 
 mod cargo;
@@ -47,7 +48,11 @@ pub use program::*;
 const MAX_STDOUT_BYTES: usize = 16_000;
 const MAX_STDERR_BYTES: usize = 16_000;
 const MAX_DIAGNOSTICS: usize = 200;
+const COMPACT_DIAG_ERRORS: usize = 15;
 const COMPACT_DIAG_WARNINGS: usize = 10;
+/// Failed tests shown with details, and named, in compact and verbose reports.
+const COMPACT_TEST_FAILURES: (usize, usize) = (10, 40);
+const VERBOSE_TEST_FAILURES: (usize, usize) = (50, 200);
 const COMPACT_PROGRAM_OUTPUT: usize = 8_000;
 const COMPACT_STRACE_PROGRAM_OUTPUT: usize = 2_000;
 
@@ -176,6 +181,9 @@ pub struct ToolchainRunReport {
     pub compile_commands: Option<PathBuf>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<CompilerDiagnostic>,
+    /// Diagnostics counted in `summary` but left out of `diagnostics`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub errors_omitted: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub warnings_omitted: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -301,9 +309,16 @@ fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunReport {
         ));
     }
 
+    // A run that tested nothing, or that lost a test on the way, did not succeed whatever
+    // the exit code says.
+    let tests_incomplete = p
+        .tests
+        .as_ref()
+        .is_some_and(|t| t.nothing_ran.is_some() || t.unfinished > 0 || t.failed > 0);
     let ok = p
         .ok_override
-        .unwrap_or_else(|| p.cap.success() && crash.is_none() && san.is_none());
+        .unwrap_or_else(|| p.cap.success() && crash.is_none() && san.is_none())
+        && !tests_incomplete;
 
     // Prioritize errors ahead of warnings so warnings never crowd out errors.
     p.diagnostics.sort_by_key(|d| match d.level.as_str() {
@@ -318,28 +333,48 @@ fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunReport {
         .count();
     let total_warnings = p.diagnostics.iter().filter(|d| d.level == "warning").count();
 
-    let mut warnings_omitted = 0usize;
-    if !ctx.verbose {
-        let mut kept_warn = 0usize;
-        let mut filtered = Vec::with_capacity(p.diagnostics.len());
-        for d in p.diagnostics {
-            if d.level == "warning" {
-                if kept_warn < COMPACT_DIAG_WARNINGS {
-                    kept_warn += 1;
-                    filtered.push(d);
-                } else {
-                    warnings_omitted += 1;
-                }
-            } else {
-                filtered.push(d);
-            }
+    let (max_errors, max_warnings) = if ctx.verbose {
+        (MAX_DIAGNOSTICS, MAX_DIAGNOSTICS)
+    } else {
+        (COMPACT_DIAG_ERRORS, COMPACT_DIAG_WARNINGS)
+    };
+    let (mut kept_errors, mut kept_warnings) = (0usize, 0usize);
+    p.diagnostics.retain(|d| {
+        let (kept, max) = match d.level.as_str() {
+            "error" | "fatal" => (&mut kept_errors, max_errors),
+            "warning" => (&mut kept_warnings, max_warnings),
+            _ => return true,
+        };
+        *kept += 1;
+        *kept <= max
+    });
+    let errors_omitted = errors.saturating_sub(max_errors);
+    let warnings_omitted = total_warnings.saturating_sub(max_warnings);
+    for (i, d) in p.diagnostics.iter_mut().enumerate() {
+        if d.code.as_deref() == Some("valgrind") {
+            // Stack frames, in order: every one of the first few matters.
+            d.notes_omitted += d.notes.len().saturating_sub(8);
+            d.notes.truncate(8);
+        } else if ctx.verbose {
+            d.trim_notes(30);
+        } else {
+            // Inside a system header the project line says more than the library's chain.
+            let located = d.user_location.is_some() && d.file.as_deref().is_some_and(is_system_path);
+            d.trim_notes(match (i, located) {
+                (_, true) => 2,
+                (0..5, false) => 6,
+                _ => 3,
+            });
+            d.clip_text(600, 500);
         }
-        p.diagnostics = filtered;
     }
-    if p.diagnostics.len() > MAX_DIAGNOSTICS {
-        let dropped = p.diagnostics.len() - MAX_DIAGNOSTICS;
-        p.diagnostics.truncate(MAX_DIAGNOSTICS);
-        p.warnings.push(format!("{dropped} additional diagnostic(s) truncated"));
+    if let Some(t) = &mut p.tests {
+        let (details, names) = if ctx.verbose {
+            VERBOSE_TEST_FAILURES
+        } else {
+            COMPACT_TEST_FAILURES
+        };
+        t.compact(details, names);
     }
 
     if p.output.is_none() && p.executables.len() == 1 {
@@ -376,7 +411,10 @@ fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunReport {
     } else {
         // On failure, only suppress raw stdout/stderr if structured error diagnostics
         // or test failures actually explain why the command failed.
-        let has_structured_failure = errors > 0 || p.tests.as_ref().is_some_and(|t| t.failed > 0);
+        let has_structured_failure = errors > 0
+            || p.tests
+                .as_ref()
+                .is_some_and(|t| t.failed > 0 || t.nothing_ran.is_some());
         if ok || has_structured_failure {
             let omitted = !p.stdout.trim().is_empty() || !p.stderr.trim().is_empty();
             (String::new(), String::new(), false, omitted)
@@ -408,6 +446,7 @@ fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunReport {
         },
         compile_commands: p.compile_commands,
         diagnostics: p.diagnostics,
+        errors_omitted,
         warnings_omitted,
         tests: p.tests,
         strace: p.strace,
@@ -432,7 +471,48 @@ fn build_summary(
         return format!("{} cancelled.", p.action);
     }
     if p.cap.timed_out() {
-        return format!("{} timed out after {:.0}s.", p.action, p.cap.elapsed.as_secs_f64());
+        let mut msg = format!("{} timed out after {:.0}s", p.action, p.cap.elapsed.as_secs_f64());
+        if let Some(t) = &p.tests {
+            msg.push_str(&format!(" ({} failed, {} passed until then)", t.failed, t.passed));
+            if !t.running.is_empty() {
+                let more = t.running.len().saturating_sub(5);
+                msg.push_str(&format!(
+                    "; still running: {}",
+                    t.running[..t.running.len() - more].join(", ")
+                ));
+                if more > 0 {
+                    msg.push_str(&format!(" (+{more} more)"));
+                }
+            }
+        }
+        msg.push('.');
+        return msg;
+    }
+    if let Some(t) = p.tests.as_ref() {
+        if let Some(why) = &t.nothing_ran {
+            return format!("{}: {why}.", p.action);
+        }
+        if t.failed > 0 {
+            let unfinished = if t.unfinished > 0 {
+                format!(", {} without a result", t.unfinished)
+            } else {
+                String::new()
+            };
+            let first = t
+                .failures
+                .first()
+                .map(|f| {
+                    // A crash explains the missing results, so it goes in the summary.
+                    let crash = f.message.lines().next().filter(|l| l.starts_with("test process"));
+                    let crash = crash.map(|l| format!(": {l}")).unwrap_or_default();
+                    format!(" First failure: {}{crash}", f.name)
+                })
+                .unwrap_or_default();
+            return format!(
+                "{} failed ({} failed, {} passed{unfinished}).{first}",
+                p.action, t.failed, t.passed
+            );
+        }
     }
     if let Some(c) = crash {
         return format!("{} crashed: {c}.", p.action);
@@ -444,16 +524,11 @@ fn build_summary(
         return format!("{} reported sanitizer issue: {s}.", p.action);
     }
     if let Some(t) = &p.tests {
+        if ok && t.passed == 0 {
+            return format!("{} ran no tests ({} ignored).", p.action, t.ignored);
+        }
         if ok {
             return format!("{} passed ({} passed, {} ignored).", p.action, t.passed, t.ignored);
-        }
-        if t.failed > 0 {
-            let first = t
-                .failures
-                .first()
-                .map(|f| format!(" First failure: {}", f.name))
-                .unwrap_or_default();
-            return format!("{} failed ({} failed, {} passed).{first}", p.action, t.failed, t.passed);
         }
         // Test runner exited non-zero without recording a failed test (e.g. SIGABRT/SIGSEGV crash).
         let detail = first_error_line(&[&p.stderr, &p.stdout])
@@ -489,13 +564,31 @@ fn build_summary(
             .find(|d| matches!(d.level.as_str(), "error" | "fatal"))
             .map(|d| format!(" First error: {}", d.short()))
             .unwrap_or_default();
-        return format!("{} failed with {errors} error(s).{first}", p.action);
+        if p.diagnostics.iter().all(is_format_error) {
+            let first = first.replacen(" First error:", " First:", 1);
+            return format!("{} failed: {errors} file(s) need formatting.{first}", p.action);
+        }
+        let at_least = if stopped_early(&p.stdout) || stopped_early(&p.stderr) {
+            "at least "
+        } else {
+            ""
+        };
+        return format!("{} failed with {at_least}{errors} error(s).{first}", p.action);
     }
     let detail = first_error_line(&[&p.stderr, &p.stdout])
         .map(|l| format!(": {}", clip_line(&l, 160)))
         .unwrap_or_default();
     let code = p.cap.code().map(|c| format!(" (exit {c})")).unwrap_or_default();
     format!("{} failed{code}{detail}", p.action)
+}
+
+fn is_format_error(d: &CompilerDiagnostic) -> bool {
+    matches!(d.code.as_deref(), Some("rustfmt" | "clang-format"))
+}
+
+/// Tests run at the same time by default.
+fn default_test_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get())
 }
 
 fn require_tool(name: &str) -> Result<PathBuf, String> {
