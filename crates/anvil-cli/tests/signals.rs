@@ -148,3 +148,51 @@ fn a_client_that_ignores_sigchld_gets_the_real_exit_status() {
     assert!(ran.get("timed_out").is_none(), "{text}");
     assert!(answer(1)["error"].as_str().unwrap().contains("No such file"), "{text}");
 }
+
+/// clangd writes a precompiled header per open file to its temporary directory, and only deletes
+/// them when it ends by itself.
+#[test]
+fn clangd_leaves_no_temporary_files_behind() {
+    if anvil_core::tools::find_tool("clangd").is_none() {
+        eprintln!("skipping: clangd is not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("a.cpp"),
+        "#include <string>\nint main() { return 0; }\n",
+    )
+    .unwrap();
+    let left = || -> Vec<std::path::PathBuf> {
+        let entries = std::fs::read_dir(tmp.path()).unwrap();
+        entries
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                name.starts_with("anvil-clangd-") || name.ends_with(".pch")
+            })
+            .collect()
+    };
+    let start = || {
+        let server = start_call(tmp.path(), "lsp_diagnostics", json!({"file": "a.cpp"}));
+        let mine = format!("anvil-clangd-{}-", server.id());
+        wait_for("the precompiled header", || {
+            left().iter().any(|dir| {
+                dir.file_name().unwrap().to_string_lossy().starts_with(&mine)
+                    && std::fs::read_dir(dir).is_ok_and(|mut files| files.next().is_some())
+            })
+        });
+        server
+    };
+    end_with(start(), libc::SIGTERM);
+    assert_eq!(left(), Vec::<std::path::PathBuf>::new());
+
+    // Nothing can clean up after SIGKILL: the next server does.
+    end_with(start(), libc::SIGKILL);
+    let abandoned = left();
+    assert_eq!(abandoned.len(), 1);
+    let next = start();
+    assert!(!abandoned[0].exists());
+    end_with(next, libc::SIGTERM);
+    assert_eq!(left(), Vec::<std::path::PathBuf>::new());
+}

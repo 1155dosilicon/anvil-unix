@@ -19,6 +19,7 @@ use crate::edit::{
     touched_files, verify_rename, Change, EditItem, EditPolicy, FileChange, RawEdit, RenameCheck,
 };
 use crate::error::{LspError, Result};
+use crate::includes::{self, Unit};
 use crate::leftover::{self, CodeUse, LeftoverKind, Leftovers};
 use crate::scan::{hash_bytes, Stamp};
 use crate::types::{
@@ -27,6 +28,7 @@ use crate::types::{
     LocationItem, SymbolItem,
 };
 use crate::uri::clean_posix_path;
+use crate::uses::{is_shared_using, is_using_usr, may_be_overloads, owner_name, renamed_usr, Survey};
 
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const DEFAULT_INIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -47,10 +49,11 @@ const INDEX_START_GRACE: Duration = Duration::from_secs(3);
 const DEFAULT_MAX_SERVERS: usize = 3;
 /// Files opened to complete a rename clangd's index has only part of.
 const MAX_READ_MORE: usize = 40;
-/// Remaining uses clangd is asked about one by one, and for how long.
-const MAX_ASKED_USES: usize = 300;
-const ASK_USES_BUDGET: Duration = Duration::from_secs(10);
-const ASK_USE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Up to this many sources clangd is asked about plain uses that it did not link to the symbol.
+const MAX_PLAIN_SOURCES: usize = 16;
+/// How long a rename may take when clangd has to be asked about many remaining uses: MCP
+/// clients give up on a call after a minute or more. The next call goes on from there.
+const RENAME_BUDGET: Duration = Duration::from_secs(50);
 /// Attempts to get a rename that matches the files on disk before refusing it.
 const RENAME_ATTEMPTS: u32 = 4;
 
@@ -281,6 +284,7 @@ pub struct LspPool {
     init_timeout: Duration,
     req_timeout: Duration,
     ready_wait: Duration,
+    rename_budget: Duration,
 }
 
 impl LspPool {
@@ -294,6 +298,7 @@ impl LspPool {
             init_timeout: DEFAULT_INIT_TIMEOUT,
             req_timeout: DEFAULT_REQ_TIMEOUT,
             ready_wait: DEFAULT_READY_WAIT,
+            rename_budget: RENAME_BUDGET,
         }
     }
 
@@ -499,7 +504,12 @@ impl LspPool {
             LanguageKind::Cpp => client
                 .symbol_usrs(file, line, col, self.req_timeout, cancel)
                 .ok()
-                .and_then(|usrs| usrs.first().map(|usr| usr_scope(usr, file)))
+                .and_then(|usrs| {
+                    // What the name means, wherever the question starts: not the `using`
+                    // declaration it goes through, and the class rather than its constructor.
+                    let meant = usrs.iter().rfind(|usr| !is_using_usr(usr)).or(usrs.first())?;
+                    Some(usr_scope(renamed_usr(meant), file))
+                })
                 .unwrap_or(Scope::Project),
             LanguageKind::Rust => {
                 let [Change::Edit { file: edited, edits }] = plan else {
@@ -978,6 +988,7 @@ impl LspPool {
         cancel: Option<&AtomicBool>,
     ) -> Result<RenameOutcome> {
         check_cancel(cancel)?;
+        let deadline = Instant::now() + self.rename_budget;
         let (abs, client) = self.file_client(file, cancel)?;
         let nothing = || {
             LspError::Invalid(format!(
@@ -991,10 +1002,14 @@ impl LspPool {
         let has_db = client.kind() == LanguageKind::Rust || has_compile_db(client.workspace_root(), &abs);
         let mut attempt = 0;
         let mut read_more = client.kind() == LanguageKind::Cpp && has_db;
-        let (plan, scope, leftovers, kept) = loop {
+        let (plan, scope, leftovers, kept, unready, unchecked) = loop {
             attempt += 1;
             self.settle_cross_file(&client, &abs, cancel)?;
-            let edit = client.rename_with_cancel(&abs, line, col, new_name, self.req_timeout, cancel)?;
+            // An answer given now stays partial even if the server gets ready before the end.
+            let unready = Self::cross_file_gap(&client);
+            let edit = client
+                .rename_with_cancel(&abs, line, col, new_name, self.req_timeout, cancel)
+                .map_err(explain_file_limit)?;
             if edit.is_null() {
                 return Err(nothing());
             }
@@ -1028,27 +1043,33 @@ impl LspPool {
                 client.open_files(&unread.iter().map(PathBuf::as_path).collect::<Vec<_>>());
                 continue;
             }
-            if client.kind() == LanguageKind::Rust || leftovers.code.is_empty() {
-                break (plan, scope, leftovers, kept);
+            let using = using_declarations(&plan);
+            let using: Vec<CodeUse> = using.into_iter().map(|(u, _)| u).collect();
+            let settled = leftovers.code.is_empty() && using.is_empty();
+            if client.kind() == LanguageKind::Rust || settled || unready.is_some() {
+                break (plan, scope, leftovers, kept, unready, Unchecked::default());
             }
-            let (plan, suspects) = self.add_missed_uses(
+            let (plan, suspects, unchecked) = self.add_missed_uses(
                 &client,
                 &abs,
                 (line, col),
                 (&check.old, new_name),
                 plan,
-                &leftovers.code,
+                (&leftovers.code, using),
+                (has_db, deadline),
                 cancel,
             )?;
             let leftovers = self.leftovers(&client, &abs, &check, scope, &plan, &suspects);
-            break (plan, scope, leftovers, kept);
+            break (plan, scope, leftovers, kept, unready, unchecked);
         };
         let leftovers = Some(leftovers)
             .filter(|l| l.total > 0 || l.search_truncated)
             .map(|mut l| {
-                // A name shared by many symbols (`new`, `len`): the count is enough.
                 if l.likely == 0 {
+                    // A name shared by many symbols (`new`, `len`): the count is enough.
                     l.items.truncate(if l.total > 10 { 0 } else { 3 });
+                } else {
+                    l.items.truncate(l.likely);
                 }
                 l
             });
@@ -1062,7 +1083,8 @@ impl LspPool {
 
         // A partial rename compiles nowhere: never write one.
         let local = client.kind() == LanguageKind::Cpp && scope == Scope::Function;
-        let gap = Self::cross_file_gap(&client).filter(|_| !local).or_else(|| {
+        let gap = unready.or_else(|| Self::cross_file_gap(&client)).filter(|_| !local);
+        let gap = gap.or_else(|| unchecked.gap(&check.old)).or_else(|| {
             // Without a compilation database, a symbol other files can see is safe to rename
             // only if no other file mentions its name.
             let elsewhere = leftovers
@@ -1083,7 +1105,7 @@ impl LspPool {
         let note = match (gap, &leftovers) {
             (Some(why), _) if apply => Some(format!("nothing was written: {why}")),
             (Some(why), _) => Some(why),
-            (None, Some(l)) => Some(leftover_note(&check.old, l)),
+            (None, Some(l)) => Some(leftover_note(&check.old, l, unchecked.uses)),
             (None, None) => None,
         };
         let note = match (note, kept) {
@@ -1104,7 +1126,8 @@ impl LspPool {
     /// clangd's index files a use of a name brought in by `using ns::Name;` under that
     /// declaration, so a rename started elsewhere misses it. Ask what the remaining plain-code
     /// uses mean and add to `plan` those of the same symbol. Also returns the uses that may
-    /// mean it although clangd does not confirm it.
+    /// mean it although clangd does not confirm it, and how many it was not asked about.
+    /// `using`: the `using` declarations that `plan` edits.
     #[allow(clippy::too_many_arguments)]
     fn add_missed_uses(
         &self,
@@ -1113,74 +1136,166 @@ impl LspPool {
         (line, col): (u32, u32),
         (old, new_name): (&str, &str),
         mut plan: Vec<Change>,
-        uses: &[CodeUse],
+        (uses, using_edits): (&[CodeUse], Vec<CodeUse>),
+        (has_db, deadline): (bool, Instant),
         cancel: Option<&AtomicBool>,
-    ) -> Result<(Vec<Change>, HashSet<CodeUse>)> {
+    ) -> Result<(Vec<Change>, HashSet<CodeUse>, Unchecked)> {
         let target: HashSet<String> = client
             .symbol_usrs(file, line, col, self.req_timeout, cancel)?
             .iter()
             .filter(|usr| !is_using_usr(usr))
             .map(|usr| renamed_usr(usr).to_string())
             .collect();
-        let using = plan.iter().any(|c| match c {
-            Change::Edit { file, edits } => {
-                std::fs::read_to_string(file).is_ok_and(|text| leftover::edits_using_declaration(&text, edits))
-            }
-            _ => false,
-        });
-        // Without such a declaration only files clangd parses anyway are worth asking about.
-        let edited: HashSet<PathBuf> = edited_files(&plan).map(Path::to_path_buf).collect();
-        let mut order: Vec<&CodeUse> = uses
-            .iter()
-            .filter(|u| using || edited.contains(&u.file) || client.is_open(&u.file))
+        // The index may have missed a declaration: a header that relies on what its users include
+        // first means nothing by itself.
+        let unplanned = |u: &CodeUse| Change::Edit {
+            file: u.file.clone(),
+            edits: vec![rename_edit(u, old, new_name)],
+        };
+        let candidates: Vec<Change> = uses.iter().filter(|u| u.qualified).map(unplanned).collect();
+        let unlinked: HashSet<CodeUse> = using_declarations(&merge_aliases(candidates))
+            .into_iter()
+            .filter(|(_, owner)| target.iter().any(|t| owner_name(t) == owner))
+            .map(|(u, _)| u)
             .collect();
-        order.sort_by_key(|u| !edited.contains(&u.file));
+        let using = !using_edits.is_empty() || !unlinked.is_empty();
+        // Without such a declaration the index has every use it could resolve. It may have failed
+        // at any member or qualified name; at a plain one, only files clangd parses anyway or
+        // that may not see the declaration are worth asking about.
+        let edited: HashSet<PathBuf> = edited_files(&plan).map(Path::to_path_buf).collect();
+        let (mut order, rest): (Vec<&CodeUse>, Vec<&CodeUse>) = uses
+            .iter()
+            .partition(|u| using || (has_db && u.qualified) || edited.contains(&u.file) || client.is_open(&u.file));
+        let canonical = |f: &Path| std::fs::canonicalize(f).unwrap_or_else(|_| f.to_path_buf());
+        let plain: HashSet<PathBuf> = uses
+            .iter()
+            .filter(|u| !using && !u.qualified)
+            .map(|u| canonical(&u.file))
+            .collect();
+        let doubtful = if plain.is_empty() {
+            HashMap::new()
+        } else {
+            includes::doubtful(&compile_db_units(client.workspace_root()), &plain)
+        };
+        let sources: HashSet<&Path> = rest
+            .iter()
+            .map(|u| u.file.as_path())
+            .filter(|f| !is_cpp_header(f))
+            .collect();
+        let few = has_db && sources.len() <= MAX_PLAIN_SOURCES;
+        order.extend(
+            rest.into_iter()
+                .filter(|u| (few && !is_cpp_header(&u.file)) || doubtful.contains_key(&canonical(&u.file))),
+        );
+        // The declarations first: they may show that the rename is not possible.
+        order.sort_by_key(|u| (!unlinked.contains(*u), !edited.contains(&u.file)));
+        let mut order: Vec<CodeUse> = order.into_iter().cloned().collect();
+        let count = using_edits.len();
+        order.splice(0..0, using_edits);
+        // One of the declarations that change, or have to, also names something else.
+        let is_shared = |u: &CodeUse, usrs: &[String]| {
+            let renamed = || usrs.iter().any(|usr| target.contains(renamed_usr(usr)));
+            (order[..count].contains(u) || (unlinked.contains(u) && renamed())) && is_shared_using(&target, usrs)
+        };
+        let survey = Survey {
+            client,
+            name: old,
+            target: &target,
+            using,
+            enough: &|u, usrs| is_shared(u, usrs),
+            // Some time even after a long wait for the index, so that each call gets further.
+            deadline: deadline.max(Instant::now() + self.rename_budget / 5),
+            cancel,
+        };
+        let (answers, progress) = survey.run(&order)?;
 
-        let started = Instant::now();
-        let mut files: HashSet<&Path> = HashSet::new();
+        let mut unchecked = Unchecked {
+            using,
+            progress,
+            asked: order.len(),
+            ..Unchecked::default()
+        };
+        let mut shared = order
+            .iter()
+            .find(|u| answers.get(u).is_some_and(|m| is_shared(u, &m.usrs)));
+        let unclear = |u: &&CodeUse| {
+            answers
+                .get(u)
+                .is_none_or(|m| m.inferred || m.usrs.iter().all(|usr| is_using_usr(usr)))
+        };
+        let mut declarations = order
+            .iter()
+            .enumerate()
+            .filter(|(i, u)| *i < count || unlinked.contains(u))
+            .map(|(_, u)| u);
+        let unclear_using = declarations.find(unclear);
+        if shared.is_none() && unclear_using.is_some() && survey.has_other_overload()? {
+            shared = unclear_using;
+        }
+        unchecked.shared_using = shared.map(|u| (u.file.clone(), u.line + 1));
         let mut suspects = HashSet::new();
-        for (asked, found) in order.into_iter().enumerate() {
-            check_cancel(cancel)?;
-            files.insert(&found.file);
-            let within_budget =
-                asked < MAX_ASKED_USES && files.len() <= MAX_READ_MORE && started.elapsed() < ASK_USES_BUDGET;
-            let answer = if within_budget {
-                client.symbol_usrs(
-                    &found.file,
-                    found.line + 1,
-                    found.character + 1,
-                    ASK_USE_TIMEOUT,
-                    cancel,
-                )
-            } else {
-                Ok(Vec::new())
+        if unchecked.shared_using.is_some() {
+            return Ok((plan, suspects, unchecked));
+        }
+        let mut unchecked_files: HashSet<&Path> = HashSet::new();
+        for (i, found) in order.iter().enumerate() {
+            let Some(meaning) = answers.get(found) else {
+                unchecked.uses += 1;
+                unchecked_files.insert(&found.file);
+                suspects.insert(found.clone());
+                continue;
             };
-            let usrs = match answer {
-                Ok(usrs) => usrs,
-                Err(LspError::Cancelled) => return Err(LspError::Cancelled),
-                Err(_) => Vec::new(),
-            };
-            if usrs.iter().any(|usr| target.contains(usr)) {
-                let edit = RawEdit {
-                    start_line: found.line,
-                    start_char: found.character,
-                    end_line: found.line,
-                    end_char: found.character + old.encode_utf16().count() as u32,
-                    new_text: new_name.to_string(),
-                };
+            if i < count {
+                continue;
+            }
+            let usrs = &meaning.usrs;
+            if usrs.iter().any(|usr| target.contains(renamed_usr(usr))) {
                 plan.push(Change::Edit {
                     file: found.file.clone(),
-                    edits: vec![edit],
+                    edits: vec![rename_edit(found, old, new_name)],
                 });
-            } else if (using && (usrs.is_empty() || usrs.iter().any(|usr| is_using_usr(usr))))
-                || (within_budget && usrs.is_empty() && found.qualified)
-            {
-                // Another overload behind the renamed `using`, a member of a template
-                // parameter, or an occurrence nobody looked at.
+                continue;
+            }
+            let through_using = meaning.inferred || usrs.iter().any(|usr| is_using_usr(usr));
+            let mut meant = usrs.iter().filter(|usr| !is_using_usr(usr)).peekable();
+            let unknown = meant.peek().is_none();
+            // Another overload behind the renamed `using`, if clangd did not say what that
+            // declaration brings in, or a specialization, which has to change with its template.
+            let overload = through_using
+                && meant.any(|usr| {
+                    (unclear_using.is_some() || usr.contains('<')) && target.iter().any(|t| may_be_overloads(usr, t))
+                });
+            let suspect = if using {
+                unknown || overload
+            } else if found.qualified {
+                // A member of a template parameter, or code clangd cannot make sense of.
+                unknown
+            } else {
+                // In code that compiles, a plain name nobody knows is disabled by `#if`.
+                unknown && {
+                    let itself = [found.file.clone()];
+                    let sources = match doubtful.get(&canonical(&found.file)) {
+                        Some(sources) => sources.as_slice(),
+                        // The index has what the sources that include it make of it.
+                        None if is_cpp_header(&found.file) => &[],
+                        None => &itself,
+                    };
+                    let mut broken = false;
+                    for source in sources {
+                        broken = client.is_broken(source, survey.deadline, cancel)?.unwrap_or(true);
+                        if broken {
+                            break;
+                        }
+                    }
+                    broken
+                }
+            };
+            if suspect {
                 suspects.insert(found.clone());
             }
         }
-        Ok((merge_aliases(plan), suspects))
+        unchecked.files = unchecked_files.len();
+        Ok((merge_aliases(plan), suspects, unchecked))
     }
 
     /// Uses of the old name that the rename `plan` does not cover.
@@ -1535,6 +1650,16 @@ fn clangd_limit_args(program: &Path) -> Vec<String> {
     .collect()
 }
 
+/// Old versions of clangd (14, for one) have a fixed limit of files per rename.
+fn explain_file_limit(e: LspError) -> LspError {
+    match e {
+        LspError::Rpc { message, .. } if message.contains("exceeds the max limit") => LspError::Invalid(format!(
+            "nothing was written: {message}. This clangd cannot be told to rename in more files; install a newer one, or rename with a text search and the compiler"
+        )),
+        e => e,
+    }
+}
+
 /// Matches at which the server for `kind` cuts a symbol search.
 fn symbol_limit(kind: LanguageKind) -> usize {
     match kind {
@@ -1571,23 +1696,6 @@ fn usr_scope(usr: &str, file: &Path) -> Scope {
         _ if is_cpp_header(file) => Scope::Project,
         _ => Scope::File,
     }
-}
-
-/// USR of a `using ns::Name;` declaration.
-fn is_using_usr(usr: &str) -> bool {
-    usr.contains("@UD@")
-}
-
-/// The symbol a rename of `usr` renames: the class, for its constructors and destructor.
-fn renamed_usr(usr: &str) -> &str {
-    if let Some((class, function)) = usr.rsplit_once("@F@") {
-        let name = function.split('#').next().unwrap_or("").trim_start_matches('~');
-        let class_name = class.rsplit(['@', '>']).next().unwrap_or("");
-        if !name.is_empty() && name == class_name {
-            return class;
-        }
-    }
-    usr
 }
 
 /// rust-analyzer moves the file of a renamed module even if `#[path = "..."]` names it, and
@@ -1633,7 +1741,86 @@ fn keep_path_modules(plan: Vec<Change>) -> (Vec<Change>, Option<String>) {
     (kept, Some(note.to_string()))
 }
 
-fn leftover_note(old: &str, l: &Leftovers) -> String {
+fn rename_edit(found: &CodeUse, old: &str, new_name: &str) -> RawEdit {
+    RawEdit {
+        start_line: found.line,
+        start_char: found.character,
+        end_line: found.line,
+        end_char: found.character + old.encode_utf16().count() as u32,
+        new_text: new_name.to_string(),
+    }
+}
+
+/// The names in `using ns::Name;` declarations that `plan` renames, each with its `ns`, in a
+/// fixed order.
+fn using_declarations(plan: &[Change]) -> Vec<(CodeUse, String)> {
+    let mut found = Vec::new();
+    for change in plan {
+        let Change::Edit { file, edits } = change else { continue };
+        if LanguageKind::from_path(file) == Some(LanguageKind::Rust) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(file) else { continue };
+        let text = String::from_utf8_lossy(&bytes);
+        for edit in leftover::using_declaration_edits(&text, edits) {
+            let name = CodeUse {
+                file: file.clone(),
+                line: edit.start_line,
+                character: edit.start_char,
+                qualified: true,
+            };
+            found.push((name, leftover::qualifier(&text, edit).to_string()));
+        }
+    }
+    found.sort_by(|(a, _), (b, _)| (&a.file, a.line, a.character).cmp(&(&b.file, b.line, b.character)));
+    found
+}
+
+/// Uses clangd was not asked about because the time was over.
+#[derive(Debug, Default)]
+struct Unchecked {
+    /// Where the rename edits a `using` declaration that also names something else.
+    shared_using: Option<(PathBuf, u32)>,
+    uses: usize,
+    files: usize,
+    /// Uses to ask about.
+    asked: usize,
+    /// The rename edits a `using ns::Name;` declaration.
+    using: bool,
+    /// This call got answers that the ones before it did not have.
+    progress: bool,
+}
+
+impl Unchecked {
+    /// Why the rename must wait for the rest of the answers.
+    fn gap(&self, old: &str) -> Option<String> {
+        if let Some((file, line)) = &self.shared_using {
+            return Some(format!(
+                "`using ...::{old};` at {}:{line} also brings in another symbol named `{old}` (such as another overload), so renaming only this one breaks the build whether that declaration changes or not. Rename by hand: keep the declaration, add one for the new name next to it, change the uses of this symbol and compile",
+                file.display()
+            ));
+        }
+        if self.uses == 0 {
+            return None;
+        }
+        let why = format!(
+            "there was no time to check {} of {} uses of the name `{old}` (in {} file(s))",
+            self.uses, self.asked, self.files
+        );
+        if self.progress {
+            Some(format!("{why}: call again, the check goes on from there"))
+        } else if self.using {
+            // Every use left alone behind a renamed `using` declaration breaks the build.
+            Some(format!(
+                "{why}, and this rename edits a `using` declaration, so skipping them would break the build: clangd is too slow or stuck on those files, rename with a text search and the compiler instead"
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+fn leftover_note(old: &str, l: &Leftovers, unchecked: usize) -> String {
     let mut parts = Vec::new();
     if l.likely > 0 {
         let has = |k: LeftoverKind| l.items.iter().any(|i| i.kind == k);
@@ -1644,16 +1831,31 @@ fn leftover_note(old: &str, l: &Leftovers) -> String {
         if has(LeftoverKind::NotInBuild) {
             places.push("files missing from compile_commands.json");
         }
-        if has(LeftoverKind::Code) && (l.likely == l.total || places.is_empty()) {
+        if has(LeftoverKind::Code) || places.is_empty() {
             places.push("code the server did not link to it");
         }
         if has(LeftoverKind::DocTest) {
             places.push("doc examples");
         }
+        let shown = if l.items.len() < l.likely {
+            format!(" (`leftovers` lists the first {})", l.items.len())
+        } else {
+            String::new()
+        };
         parts.push(format!(
-            "`{old}` is still used in {}, which the language server did not rename: fix those by hand if they mean this symbol",
+            "`{old}` is still used {} time(s) in {}, which the language server did not rename: fix those by hand if they mean this symbol{shown}",
+            l.likely,
             places.join(" and ")
         ));
+        if unchecked > 0 {
+            parts.push(format!("there was no time to check {unchecked} of them"));
+        }
+        if l.total > l.likely {
+            parts.push(format!(
+                "it also appears {} more time(s) where it is probably another symbol with the same name, or code disabled by cfg/#if",
+                l.total - l.likely
+            ));
+        }
     } else if l.total > 0 {
         parts.push(format!(
             "`{old}` still appears {} time(s) in code the server did not link to this symbol: another symbol with the same name, code disabled by cfg/#if, or code it cannot resolve",
@@ -1792,17 +1994,32 @@ fn compile_db_sources(root: &Path) -> HashSet<PathBuf> {
         .collect()
 }
 
+/// Arguments of an entry's command.
+fn entry_args(entry: &Value) -> Vec<&str> {
+    match (entry.get("arguments"), entry.get("command")) {
+        (Some(Value::Array(a)), _) => a.iter().filter_map(Value::as_str).collect(),
+        (_, Some(Value::String(c))) => c.split_whitespace().collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn compile_db_units(root: &Path) -> Vec<Unit> {
+    compile_db_entries(root)
+        .iter()
+        .filter_map(|e| {
+            let source = std::fs::canonicalize(entry_source(e)?).ok()?;
+            Some(Unit::new(source, &e.0, &entry_args(&e.1)))
+        })
+        .collect()
+}
+
 /// Include directories of the project that are outside `root` and not system ones: headers
 /// there matter as much as the project's own.
 fn outside_include_dirs(root: &Path) -> Vec<PathBuf> {
     let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut dirs: Vec<PathBuf> = Vec::new();
     for (base, entry) in compile_db_entries(root) {
-        let args: Vec<&str> = match (entry.get("arguments"), entry.get("command")) {
-            (Some(Value::Array(a)), _) => a.iter().filter_map(Value::as_str).collect(),
-            (_, Some(Value::String(c))) => c.split_whitespace().collect(),
-            _ => continue,
-        };
+        let args = entry_args(&entry);
         for (i, arg) in args.iter().enumerate() {
             let dir = match arg.strip_prefix("-I").or_else(|| arg.strip_prefix("-iquote")) {
                 Some("") => args.get(i + 1).copied(),
@@ -1823,6 +2040,7 @@ fn outside_include_dirs(root: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::MAX_KEPT_CHANGES;
 
     #[test]
     fn clangd_usrs_tell_the_scope() {
@@ -1842,6 +2060,18 @@ mod tests {
         ] {
             assert_eq!(usr_scope(usr, Path::new("/p").join(file).as_path()), scope, "{usr}");
         }
+    }
+
+    #[test]
+    fn the_file_limit_of_old_clangds_is_explained() {
+        let rpc = |message: &str| LspError::Rpc {
+            method: "textDocument/rename".into(),
+            code: -32001,
+            message: message.into(),
+        };
+        let e = explain_file_limit(rpc("The number of affected files exceeds the max limit 50")).to_string();
+        assert!(e.starts_with("nothing was written: ") && e.contains("newer"), "{e}");
+        assert!(matches!(explain_file_limit(rpc("other")), LspError::Rpc { .. }));
     }
 
     #[test]
@@ -2284,13 +2514,16 @@ while True:
                 end_char: character + 1,
                 new_text: "Y".into(),
             };
-            assert_eq!(leftover::edits_using_declaration(text, &[edit]), expected, "{text}");
+            let found = !leftover::using_declaration_edits(text, &[edit]).is_empty();
+            assert_eq!(found, expected, "{text}");
         }
         for (usr, renamed) in [
             ("c:@N@n@S@Box@F@Box#I#", "c:@N@n@S@Box"),
             ("c:@N@n@S@Box@F@~Box#", "c:@N@n@S@Box"),
             ("c:@N@n@S@Box@F@get#", "c:@N@n@S@Box@F@get#"),
             ("c:@F@Box#", "c:@F@Box#"),
+            ("c:@N@n@ST>1#T@Box@FT@>1#TBox#t0.0#", "c:@N@n@ST>1#T@Box"),
+            ("c:@N@n@S@Box@FT@>1#TgetBox#t0.0#", "c:@N@n@S@Box@FT@>1#TgetBox#t0.0#"),
         ] {
             assert_eq!(renamed_usr(usr), renamed);
         }
@@ -2393,11 +2626,366 @@ while True:
             .replace("{ Pedido p", "{ Ordem p");
         assert_eq!(read(&root, "src/main.cpp"), renamed);
 
-        // The declaration names both overloads and only one is renamed.
+        // The declaration names both overloads: renaming one of them cannot work.
         let out = rename_ready(&pool, &header, (5, 5), "gn");
+        assert!(!out.applied && !out.complete, "{out:?}");
+        assert_eq!(read(&root, "src/main.cpp"), renamed);
+    }
+
+    /// Qualified uses, whose answers say nothing about the `using` declarations, are asked about
+    /// at the same time as the others: the outcome must not depend on which comes first.
+    #[test]
+    fn live_clangd_never_renames_one_overload_of_a_shared_using() {
+        if !has_tools(&["clangd"]) {
+            return;
+        }
+        let header = "#pragma once\nnamespace util {\nint fmt(int);\nint fmt(double);\nint only(int);\nstruct item {};\nint item(int);\n}\n";
+        let mut files = vec![("include/fmt.hpp".to_string(), header.to_string())];
+        for i in 0..12 {
+            let text = format!("#include \"fmt.hpp\"\nint a{i}() {{ return util::fmt({i}) + util::fmt({i}.5); }}\n");
+            files.push((format!("src/a{i}.cpp"), text));
+        }
+        for i in 0..2 {
+            let text = format!(
+                "#include \"fmt.hpp\"\nusing util::fmt;\nusing util::only;\nusing util::item;\nint b{i}() {{ struct item t; (void)t; return fmt({i}) + fmt({i}.5) + only(1) + item(2); }}\n"
+            );
+            files.push((format!("src/b{i}.cpp"), text));
+        }
+        let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
+        let (_tmp, root) = project(&files);
+        let sources: Vec<&str> = files[1..].iter().map(|f| f.0).collect();
+        std::fs::write(root.join("compile_commands.json"), compile_db(&root, &sources)).unwrap();
+        for _ in 0..4 {
+            let pool = LspPool::new(Some(root.clone()));
+            // Both overloads, then the class and the function that share a name.
+            for (at, old) in [((4, 5), "fmt"), ((3, 5), "fmt"), ((6, 8), "item"), ((7, 5), "item")] {
+                let out = rename_ready(&pool, &root.join("include/fmt.hpp"), at, "novo");
+                let note = out.note.clone().unwrap_or_default();
+                assert!(!out.applied && !out.complete, "{out:?}");
+                assert!(
+                    note.contains("nothing was written") && note.contains(&format!("using ...::{old};")),
+                    "{note}"
+                );
+                assert!(note.contains("src/b0.cpp"), "{note}");
+            }
+            for (name, text) in &files {
+                assert_eq!(read(&root, name), *text, "{name}");
+            }
+        }
+        // Another overload behind another declaration does not matter.
+        let two = "namespace util { int only(double); }\nusing util::only;\nint c() { return only(2.5); }\n";
+        std::fs::write(root.join("src/c.cpp"), two).unwrap();
+        let sources: Vec<&str> = sources.into_iter().chain(["src/c.cpp"]).collect();
+        std::fs::write(root.join("compile_commands.json"), compile_db(&root, &sources)).unwrap();
+        // A declaration that brings in nothing else changes along with the function.
+        let pool = LspPool::new(Some(root.clone()));
+        let out = rename_ready(&pool, &root.join("include/fmt.hpp"), (5, 5), "novo");
+        assert!(out.applied && out.complete && out.total_edits == 5, "{out:?}");
+        assert!(read(&root, "src/b1.cpp").contains("using util::novo;"));
+        assert_eq!(read(&root, "src/c.cpp"), two);
+    }
+
+    /// clangd cannot tell what a declaration in such a header names, and its index has the
+    /// contents of the header only sometimes.
+    #[test]
+    fn live_clangd_never_renames_an_overload_behind_an_unclear_using() {
+        if !has_tools(&["clangd"]) {
+            return;
+        }
+        let main = "#include \"a.hpp\"\n#include \"dep.hpp\"\nint x() { return f(1) + f(2.5); }\n";
+        let dep = "#pragma once\nusing u::f;\ninline int dep() { return f(1); }\n";
+        let (_tmp, root) = project(&[
+            (
+                "include/a.hpp",
+                "#pragma once\nnamespace u { int f(int); int f(double); }\n",
+            ),
+            ("include/dep.hpp", dep),
+            ("src/x.cpp", main),
+        ]);
+        std::fs::write(root.join("compile_commands.json"), compile_db(&root, &["src/x.cpp"])).unwrap();
+        for _ in 0..4 {
+            let _ = std::fs::remove_dir_all(root.join(".cache"));
+            let pool = LspPool::new(Some(root.clone()));
+            let out = rename_ready(&pool, &root.join("include/a.hpp"), (2, 19), "g");
+            let note = out.note.clone().unwrap_or_default();
+            assert!(!out.applied && note.contains("nothing was written"), "{out:?}");
+            assert!(note.contains("include/dep.hpp:2"), "{note}");
+            assert_eq!(
+                (read(&root, "src/x.cpp"), read(&root, "include/dep.hpp")),
+                (main.into(), dep.into())
+            );
+        }
+    }
+
+    #[test]
+    fn live_clangd_reports_plain_uses_in_files_that_miss_a_header() {
+        if !has_tools(&["clangd"]) {
+            return;
+        }
+        let good = "#include \"m.hpp\"\nusing namespace m;\nint f(const Nodo& n) { return n.v; }\n";
+        // Fine for the compiler: the missing header and the unknown name are disabled.
+        let ported = "#include \"m.hpp\"\n#ifdef _WIN32\n#include <none/windows.h>\nNodo w;\n#endif\nint g(m::Nodo n) { return n.v; }\n";
+        // Through a header that is found, and in another that only this source includes.
+        let lost =
+            "#include \"all.hpp\"\n#include \"part.hpp\"\nusing namespace m;\nint h(const Nodo& n) { return n.v; }\n";
+        let (_tmp, root) = project(&[
+            (
+                "include/m.hpp",
+                "#pragma once\nnamespace m { struct Nodo { int v; }; }\n",
+            ),
+            ("include/all.hpp", "#pragma once\n#include \"gone/m.hpp\"\n"),
+            (
+                "include/part.hpp",
+                "#pragma once\ninline int part(Nodo n) { return n.v; }\n",
+            ),
+            ("src/good.cpp", good),
+            ("src/ported.cpp", ported),
+            ("src/lost.cpp", lost),
+        ]);
+        let header = root.join("include/m.hpp");
+        let db = root.join("compile_commands.json");
+        std::fs::write(&db, compile_db(&root, &["src/good.cpp", "src/ported.cpp"])).unwrap();
+        let pool = LspPool::new(Some(root.clone()));
+        std::fs::remove_file(root.join("include/part.hpp")).unwrap();
+        std::fs::remove_file(root.join("src/lost.cpp")).unwrap();
+        let out = rename_ready(&pool, &header, (2, 22), "Vert");
+        assert!(out.applied && out.complete, "{out:?}");
+        drop(pool);
+
+        for (name, text) in [
+            (
+                "include/part.hpp",
+                "#pragma once\ninline int part(Vert n) { return n.v; }\n",
+            ),
+            ("src/lost.cpp", &lost.replace("Nodo", "Vert")),
+        ] {
+            std::fs::write(root.join(name), text).unwrap();
+        }
+        std::fs::write(
+            &db,
+            compile_db(&root, &["src/good.cpp", "src/ported.cpp", "src/lost.cpp"]),
+        )
+        .unwrap();
+        let pool = LspPool::new(Some(root.clone()));
+        let out = rename_ready(&pool, &header, (2, 22), "Item");
         assert!(out.applied && !out.complete, "{out:?}");
-        assert!(read(&root, "src/main.cpp").contains("gn(1) + fn("), "{out:?}");
-        assert_eq!(out.leftovers.unwrap().items[0].line, 5);
+        let note = out.note.clone().unwrap_or_default();
+        assert!(note.contains("still used 2 time(s)"), "{note}");
+        let listed: Vec<PathBuf> = out.leftovers.unwrap().items.into_iter().map(|l| l.file).collect();
+        assert_eq!(listed, [root.join("include/part.hpp"), root.join("src/lost.cpp")]);
+    }
+
+    /// Each open file costs clangd tens of MB if its headers are large.
+    #[test]
+    fn live_clangd_keeps_few_of_the_files_a_rename_edits_open() {
+        if !has_tools(&["clangd"]) {
+            return;
+        }
+        let source =
+            |i: usize| format!("#include \"core.hpp\"\nint f{i}(core::Nodo& n) {{ return n.get() + n.id; }}\n");
+        let (_tmp, root, names) = many_sources(30, source);
+        let pool = LspPool::new(Some(root.clone()));
+        let header = root.join("include/core.hpp");
+        let mut now = (String::from("get"), String::from("id"));
+        for (at, new) in [((3, 27), "ler"), ((3, 19), "num"), ((3, 28), "obter")] {
+            let out = rename_ready(&pool, &header, at, new);
+            assert!(out.applied && out.complete && out.total_edits >= 31, "{out:?}");
+            if at.1 == 19 {
+                now.1 = new.into();
+            } else {
+                now.0 = new.into();
+            }
+            for (i, name) in names.iter().enumerate() {
+                let text = source(i).replace("get", &now.0).replace(".id", &format!(".{}", now.1));
+                assert_eq!(read(&root, name), text, "{name}");
+            }
+            let client = pool.existing_client(LanguageKind::Cpp, &root).unwrap();
+            assert!(client.open_document_count() <= MAX_KEPT_CHANGES);
+        }
+    }
+
+    /// A project of `n` sources that include `include/core.hpp`; `source(i)` is their text.
+    fn many_sources(n: usize, source: impl Fn(usize) -> String) -> (tempfile::TempDir, PathBuf, Vec<String>) {
+        let core = "#pragma once\nnamespace core {\nstruct Nodo { int id; int get() const { return id; } };\n}\nstruct Outra { int get() const { return 7; } };\n";
+        let (tmp, root) = project(&[("include/core.hpp", core)]);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let names: Vec<String> = (0..n).map(|i| format!("src/f{i}.cpp")).collect();
+        for (i, name) in names.iter().enumerate() {
+            std::fs::write(root.join(name), source(i)).unwrap();
+        }
+        let listed: Vec<&str> = names.iter().map(String::as_str).collect();
+        std::fs::write(root.join("compile_commands.json"), compile_db(&root, &listed)).unwrap();
+        (tmp, root, names)
+    }
+
+    #[test]
+    fn live_clangd_completes_a_using_rename_in_many_files_or_writes_nothing() {
+        if !has_tools(&["clangd"]) {
+            return;
+        }
+        let source = |i: usize| {
+            format!(
+                "#include \"core.hpp\"\nusing core::Nodo;\nint f{i}(const Nodo& n) {{ Nodo c = n; return c.get(); }}\n"
+            )
+        };
+        // clangd 14 renames in 50 files at most, whatever its flags.
+        let unlimited = find_tool("clangd").is_some_and(|p| {
+            clangd_limit_args(&p)
+                .iter()
+                .any(|a| a.starts_with("--rename-file-limit"))
+        });
+        let n = if unlimited { 70 } else { 45 };
+        let (_tmp, root, names) = many_sources(n, source);
+        let header = root.join("include/core.hpp");
+        let mut pool = LspPool::new(Some(root.clone()));
+
+        // No time to ask about any use.
+        pool.rename_budget = Duration::ZERO;
+        let out = rename_ready(&pool, &header, (3, 8), "Vert");
+        let note = out.note.clone().unwrap_or_default();
+        assert!(!out.applied && !out.complete, "{out:?}");
+        assert!(
+            note.contains("nothing was written") && note.contains(&format!("{0} of {0}", 3 * n)),
+            "{note}"
+        );
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(read(&root, name), source(i));
+        }
+
+        pool.rename_budget = Duration::from_secs(300);
+        let out = rename_ready(&pool, &header, (3, 8), "Vert");
+        assert!(out.applied && out.complete && out.leftovers.is_none(), "{out:?}");
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(read(&root, name), source(i).replace("Nodo", "Vert"), "{name}");
+        }
+        let client = pool.existing_client(LanguageKind::Cpp, &root).unwrap();
+        assert!(client.open_document_count() <= MAX_KEPT_CHANGES);
+        drop(client);
+
+        // The next call sees what this one wrote, although not every file was kept open.
+        let out = rename_ready(&pool, &header, (3, 27), "valor");
+        assert!(out.applied && out.complete, "{out:?}");
+        for (i, name) in names.iter().enumerate() {
+            let text = source(i).replace("Nodo", "Vert").replace("get", "valor");
+            assert_eq!(read(&root, name), text, "{name}");
+        }
+    }
+
+    #[test]
+    fn live_clangd_reports_unresolved_member_uses_in_many_files() {
+        if !has_tools(&["clangd"]) {
+            return;
+        }
+        let source = |i: usize, class: &str| {
+            format!(
+                "#include \"core.hpp\"\nint f{i}() {{ Outra o; int x = o.get(); {class} c; return x + c.get(); }}\n"
+            )
+        };
+        // Every third file names a class that does not exist.
+        let broken = |i: usize| source(i, if i % 3 == 0 { "Falta" } else { "core::Nodo" });
+        let (_tmp, root, _) = many_sources(48, broken);
+        let pool = LspPool::new(Some(root.clone()));
+        let out = rename_ready(&pool, &root.join("include/core.hpp"), (3, 27), "valor");
+        let note = out.note.clone().unwrap_or_default();
+        assert!(
+            out.applied && !out.complete && note.contains("still used 16 time(s)"),
+            "{out:?}"
+        );
+        let left = out.leftovers.unwrap();
+        // The 48 uses and the declaration of the other class are counted, not listed.
+        assert_eq!((left.total, left.items.len()), (65, 5), "{left:?}");
+        assert!(left.items.iter().all(|l| l.line == 2 && l.kind == LeftoverKind::Code));
+
+        // The same project without errors: the other class does not matter.
+        let (_tmp, root, _) = many_sources(48, |i| source(i, "core::Nodo"));
+        let mut pool = LspPool::new(Some(root.clone()));
+        let header = root.join("include/core.hpp");
+        let out = rename_ready(&pool, &header, (3, 27), "valor");
+        assert!(out.applied && out.complete && out.total_edits == 49, "{out:?}");
+
+        // Uses nobody looked at are never taken for another symbol's.
+        pool.rename_budget = Duration::ZERO;
+        let out = rename_ready(&pool, &header, (5, 20), "get2");
+        assert!(out.applied && out.complete && out.leftovers.is_none(), "{out:?}");
+        std::fs::write(root.join("src/f0.cpp"), broken(0).replace("get", "valor")).unwrap();
+        let out = rename_ready(&pool, &header, (3, 27), "ler");
+        let note = out.note.clone().unwrap_or_default();
+        assert!(!out.complete && note.contains("no time to check 2 of them"), "{out:?}");
+    }
+
+    #[test]
+    fn live_clangd_tells_namesakes_behind_using_declarations_apart() {
+        if !has_tools(&["clangd"]) {
+            return;
+        }
+        let one = "#include \"n.hpp\"\nusing a::Nodo;\nint f(const Nodo& q) { auto p = Nodo(q.v); return p.v; }\n";
+        let two = "#include \"n.hpp\"\nusing b::Nodo;\nint g() { Nodo p; return p.w; }\n";
+        let (_tmp, root) = project(&[
+            (
+                "include/n.hpp",
+                "#pragma once\nnamespace a {\nstruct Nodo { int v; explicit Nodo(int x) : v(x) {} };\n}\nnamespace b { struct Nodo { int w = 0; }; }\n",
+            ),
+            ("src/one.cpp", one),
+            ("src/two.cpp", two),
+        ]);
+        let db = compile_db(&root, &["src/one.cpp", "src/two.cpp"]);
+        std::fs::write(root.join("compile_commands.json"), db).unwrap();
+        // Wherever the rename starts: the class, the `using` declaration, a use and a constructor.
+        let mut old = "Nodo";
+        for (file, at, new) in [
+            ("include/n.hpp", (3, 8), "Vert"),
+            ("src/one.cpp", (2, 10), "Nodo"),
+            ("src/one.cpp", (3, 13), "Item"),
+            ("src/one.cpp", (2, 10), "Nodo"),
+            ("src/one.cpp", (3, 33), "Elem"),
+        ] {
+            let pool = LspPool::new(Some(root.clone()));
+            // clangd 14 finds the declaration and the class at some of these, and refuses.
+            let ambiguous = |e: LspError| e.to_string().contains("multiple symbols");
+            if at != (3, 8)
+                && pool
+                    .rename(&root.join(file), at.0, at.1, new, false)
+                    .is_err_and(ambiguous)
+            {
+                continue;
+            }
+            let out = rename_ready(&pool, &root.join(file), at, new);
+            assert!(out.applied && out.complete, "{old} to {new}: {out:?}");
+            assert_eq!(read(&root, "src/one.cpp"), one.replace("Nodo", new));
+            assert_eq!(read(&root, "src/two.cpp"), two);
+            old = new;
+        }
+    }
+
+    #[test]
+    fn a_cancelled_rename_stops_while_it_asks_about_uses() {
+        if !has_tools(&["clangd"]) {
+            return;
+        }
+        let (_tmp, root, _) = many_sources(3, |i| {
+            format!("#include \"core.hpp\"\nusing core::Nodo;\nint f{i}(Nodo n) {{ return n.id; }}\n")
+        });
+        let header = root.join("include/core.hpp");
+        let pool = LspPool::new(Some(root.clone()));
+        let (_, client) = pool.file_client(&header, None).unwrap();
+        let uses = [CodeUse {
+            file: root.join("src/f0.cpp"),
+            line: 2,
+            character: 7,
+            qualified: false,
+        }];
+        let survey = Survey {
+            client: &client,
+            name: "Nodo",
+            target: &HashSet::new(),
+            using: true,
+            enough: &|_, _| false,
+            deadline: Instant::now() + Duration::from_secs(300),
+            cancel: Some(&AtomicBool::new(true)),
+        };
+        let before = client.open_document_count();
+        assert!(matches!(survey.run(&uses), Err(LspError::Cancelled)));
+        assert_eq!(client.open_document_count(), before);
     }
 
     #[test]

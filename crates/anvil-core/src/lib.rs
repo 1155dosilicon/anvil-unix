@@ -5,6 +5,7 @@ pub mod envmode;
 pub mod error;
 pub mod paths;
 pub mod process;
+pub mod scratch;
 mod supervisor;
 pub mod tools;
 
