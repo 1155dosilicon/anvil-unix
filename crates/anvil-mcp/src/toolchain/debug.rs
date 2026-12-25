@@ -242,26 +242,51 @@ fn gdb_panic_script() -> String {
     )
 }
 
-/// The GDB commands that set the program's variables.
-fn gdb_environment(env: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
-    let mut commands = Vec::new();
-    let mut wrapped = String::new();
+/// Refuse the variables that no debugger can set as given.
+fn check_environment(env: &BTreeMap<String, String>) -> Result<(), String> {
     for (k, v) in env {
         if k.is_empty() || k.contains(['=', '\0']) || v.contains('\0') {
             return Err(format!(
                 "cannot set the variable {k:?} in `env`: a name must not be empty or contain `=`, and neither part can contain NUL"
             ));
         }
-        // `set environment` trims the value, and ends the name at a space.
-        if v.trim() == v && !k.contains(char::is_whitespace) {
-            commands.push(format!("set environment {k}={v}"));
-        } else {
-            wrapped.push(' ');
-            wrapped.push_str(&sh_quote(&format!("{k}={v}")));
-        }
     }
-    if !wrapped.is_empty() {
-        // Goes in the command line of the shell that starts the program.
+    Ok(())
+}
+
+/// The GDB commands that set the variables of `program`.
+fn gdb_environment(env: &BTreeMap<String, String>, program: &Path) -> Result<Vec<String>, String> {
+    let mut commands = Vec::new();
+    // `set environment` trims the value, and ends the name at a space.
+    let is_plain = |k: &str, v: &str| v.trim() == v && !k.contains(char::is_whitespace);
+    let (plain, padded): (Vec<_>, Vec<_>) = env.iter().partition(|(k, v)| is_plain(k, v));
+    commands.extend(plain.iter().map(|(k, v)| format!("set environment {k}={v}")));
+    if padded.is_empty() {
+        return Ok(commands);
+    }
+    // The wrapper goes in the command line of the shell that starts the program, before its path.
+    // GDB expects it to call `exec` exactly once.
+    if program.as_os_str().as_encoded_bytes().contains(&b'=') {
+        // `env` would take that path for one more variable and, left without a command, print the
+        // whole environment of this server.
+        let mut script = String::new();
+        for (k, v) in padded {
+            let is_name = k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !k.starts_with(|c: char| c.is_ascii_digit());
+            if !is_name {
+                return Err(format!(
+                    "GDB cannot set the variable {k:?} for a program with `=` in its path; use `debugger: \"lldb\"` or move the program"
+                ));
+            }
+            script.push_str(&format!("export {k}={}; ", sh_quote(v)));
+        }
+        script.push_str("exec \"$@\"");
+        commands.push(format!("set exec-wrapper /bin/sh -c {} sh", sh_quote(&script)));
+    } else {
+        let wrapped: String = padded
+            .iter()
+            .map(|(k, v)| format!(" {}", sh_quote(&format!("{k}={v}"))))
+            .collect();
         let tool = find_tool("env").ok_or_else(|| {
             "GDB cannot set a variable with spaces around its value without the `env` tool, which was not found on PATH"
                 .to_string()
@@ -296,7 +321,7 @@ fn gdb_args(
         Ok(shell) => format!("set environment SHELL={shell}"),
         Err(_) => "unset environment SHELL".into(),
     });
-    commands.extend(gdb_environment(&req.env)?);
+    commands.extend(gdb_environment(&req.env, program)?);
     // GDB words the reasons for a refused breakpoint in many ways; what matters is which one.
     for bp in &req.breakpoints {
         commands.push(gdb_echo(&format!("{GDB_BREAK}{}", bp.trim())));
@@ -558,6 +583,7 @@ pub(super) fn resolve_debugger(requested: Option<&str>, exe: &Path) -> Result<(P
 
 pub fn run_debug(req: &DebugRequest, ctx: &CallContext) -> Result<DebugReport, String> {
     let exe = resolve_program(&req.program, &req.cwd)?;
+    check_environment(&req.env)?;
     let _active = active_call();
     let (debugger, is_gdb) = resolve_debugger(req.debugger.as_deref(), &exe)?;
     // One directory for the program's stdin and the debugger's script, removed on return.
@@ -903,6 +929,64 @@ int main(int argc, char **argv) {
         assert_eq!(rep.exit_status, Some(7), "{rep:?}");
         for bad in [("", "v"), ("A=B", "v"), ("A", "x\0y")] {
             assert!(run(&[bad]).unwrap_err().contains("cannot set the variable"), "{bad:?}");
+        }
+    }
+
+    /// `env` takes a path with `=` for a variable, and then prints the environment of the server.
+    #[test]
+    fn a_program_path_with_an_equals_sign_never_prints_the_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = "#include <stdlib.h>\n#include <string.h>\nint main(int argc, char **argv) {\n  const char *a = getenv(\"A\"), *b = getenv(\"B\");\n  return argc == 2 && !strcmp(argv[1], \" x=y \") && a && b && !strcmp(a, \" it's $HOME \\n\") && !strcmp(b, \"c\") ? 7 : 1;\n}\n";
+        let Some(built) = compile(tmp.path(), "eq.c", src) else {
+            return;
+        };
+        let dir = tmp.path().join("a=b dir");
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("p=q");
+        std::fs::copy(&built, &exe).unwrap();
+        for d in debuggers() {
+            let run = |env: &[(&str, &str)]| {
+                run_debug(
+                    &DebugRequest {
+                        program: exe.clone(),
+                        args: vec![" x=y ".into()],
+                        cwd: tmp.path().to_path_buf(),
+                        stdin: None,
+                        env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                        breakpoints: vec!["main".into()],
+                        commands: vec!["continue".into()],
+                        debugger: Some(d.into()),
+                        timeout: Duration::from_secs(60),
+                    },
+                    &CallContext::default(),
+                )
+            };
+            let shown = |r: &Result<DebugReport, String>| match r {
+                Ok(rep) => serde_json::to_string(rep).unwrap(),
+                Err(e) => e.clone(),
+            };
+            // Cargo sets this one for every test.
+            let leaks = |r: &Result<DebugReport, String>| shown(r).contains("CARGO_MANIFEST_DIR=");
+            if d == "gdb" {
+                let rep = run(&[("A", " it's $HOME \n"), ("B", "c")]);
+                assert!(!leaks(&rep), "{d} printed the environment");
+                let rep = rep.unwrap();
+                assert_eq!(rep.exit_status, Some(7), "{rep:?}");
+                assert!(rep.stop_reason.is_none(), "{rep:?}");
+                let odd = run(&[("A.B", " x ")]);
+                assert!(!leaks(&odd), "{d} printed the environment");
+                assert!(odd.unwrap_err().contains("`=` in its path"));
+            } else {
+                let rep = run(&[("A", " pad ")]);
+                assert!(!leaks(&rep), "{d} printed the environment");
+                assert_eq!(rep.unwrap().exit_status, Some(1));
+            }
+            for bad in [("", "v"), ("A=B", "v")] {
+                assert!(
+                    run(&[bad]).unwrap_err().contains("cannot set the variable"),
+                    "{d} {bad:?}"
+                );
+            }
         }
     }
 
