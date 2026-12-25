@@ -603,7 +603,8 @@ mod runner_tests {
         req.build.timeout = Duration::from_secs(4);
         let rep = run_cc_test(&req, &ctx).unwrap();
         assert!(
-            rep.timed_out && rep.summary.contains("still running: m:hang"),
+            // Older Meson leaves the project name out.
+            rep.timed_out && (rep.summary.contains("running: m:hang") || rep.summary.contains("running: hang")),
             "{rep:?}"
         );
         assert!(rep.tests.unwrap().failures[0].message.contains("1 == 2"));

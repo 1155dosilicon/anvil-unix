@@ -33,14 +33,31 @@ fn sanitizer_set(value: &str) -> Vec<&str> {
 /// Whether the build dir was configured with the C/C++ compiler `requested` (`gcc`/`clang`).
 /// `None` when Meson does not say.
 fn meson_compiler_matches(build_dir: &Path, requested: &str) -> Option<bool> {
+    let ids = compiler_ids(build_dir).or_else(|| {
+        // Older Meson (0.61, Ubuntu 22.04) has no `intro-compilers.json`.
+        let log = std::fs::read(build_dir.join("meson-logs/meson-log.txt")).ok()?;
+        Some(compiler_ids_from_log(&String::from_utf8_lossy(&log)))
+    })?;
+    let family = if requested.starts_with("clang") { "clang" } else { "gcc" };
+    (!ids.is_empty()).then(|| ids.iter().all(|id| id == family))
+}
+
+fn compiler_ids(build_dir: &Path) -> Option<Vec<String>> {
     let text = std::fs::read_to_string(build_dir.join("meson-info/intro-compilers.json")).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
-    let ids: Vec<&str> = ["c", "cpp"]
-        .iter()
-        .filter_map(|l| v["host"][l]["id"].as_str())
-        .collect();
-    let family = if requested.starts_with("clang") { "clang" } else { "gcc" };
-    (!ids.is_empty()).then(|| ids.iter().all(|id| *id == family))
+    let ids = ["c", "cpp"].iter().filter_map(|l| v["host"][l]["id"].as_str());
+    Some(ids.map(str::to_string).collect())
+}
+
+/// `C compiler for the host machine: cc (gcc 11.4.0 "cc (Ubuntu ...) 11.4.0")` gives `gcc`.
+fn compiler_ids_from_log(log: &str) -> Vec<String> {
+    log.lines()
+        .filter(|l| {
+            l.starts_with("C compiler for the host machine:") || l.starts_with("C++ compiler for the host machine:")
+        })
+        .filter_map(|l| l.split_once(" (")?.1.split_whitespace().next())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Present when the sanitizers of this build dir came from a `sanitizers` parameter.
@@ -127,6 +144,17 @@ pub(super) fn build_meson_project(req: &CcBuildRequest, ctx: &CallContext) -> Re
         || switch_compiler;
     if needs_setup {
         did_configure = true;
+        if already_init && !options.is_empty() {
+            // Up to Meson 1.3 at least, `setup --reconfigure -Db_sanitize=...` reports the new value
+            // but generates the old flags. Stored first, it applies. `setup` reports any error.
+            let mut store = Command::new(&meson);
+            store
+                .arg("configure")
+                .arg(&build_path)
+                .args(&options)
+                .current_dir(&req.workspace);
+            run_cmd(&mut store, req.timeout, "meson configure", None, &env, ctx)?;
+        }
         let mut setup_args = vec!["setup".into(), build_path.display().to_string()];
         if switch_compiler {
             // Meson cannot change the compiler of a build dir; `--wipe` starts it over with
@@ -247,6 +275,12 @@ pub(super) fn build_meson_project(req: &CcBuildRequest, ctx: &CallContext) -> Re
 #[cfg(test)]
 mod meson_tests {
     use super::*;
+
+    #[test]
+    fn reads_the_compiler_from_the_log_of_older_meson() {
+        let log = "Project name: m\nC compiler for the host machine: cc (gcc 11.4.0 \"cc (Ubuntu 11.4.0) 11.4.0\")\nC linker for the host machine: cc ld.bfd 2.38\nC++ compiler for the host machine: clang++ (clang 14.0.0 \"Ubuntu clang\")\n";
+        assert_eq!(compiler_ids_from_log(log), ["gcc", "clang"]);
+    }
 
     #[test]
     fn existing_build_dirs_follow_the_requested_options() {
