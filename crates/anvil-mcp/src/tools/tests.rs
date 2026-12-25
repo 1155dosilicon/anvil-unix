@@ -135,11 +135,14 @@ fn lsp_relative_paths_cc_lint_singular_file_and_compact_tool_schemas() {
         &json!({ "file": "main.rs", "line": 1, "col": 1, "apply": true }),
     );
     assert!(bad_apply.is_error);
-    assert!(bad_apply.payload["error"].as_str().unwrap().contains("index integer"));
+    assert!(bad_apply.payload["error"]
+        .as_str()
+        .unwrap()
+        .contains("expected an integer"));
 
     let both_idx = registry.call_tool(
         "lsp_code_actions",
-        &json!({ "file": "main.rs", "line": 1, "col": 1, "action_index": 0, "apply": 0 }),
+        &json!({ "file": "main.rs", "line": 1, "col": 1, "action_index": 0, "apply": 1 }),
     );
     assert!(both_idx.is_error);
     assert!(both_idx.payload["error"].as_str().unwrap().contains("not both"));
@@ -272,7 +275,7 @@ fn lsp_relative_paths_cc_lint_singular_file_and_compact_tool_schemas() {
     // Keep `tools/list` lean so every agent turn spends fewer prompt tokens.
     let list_json = serde_json::to_string(&tools).unwrap();
     assert!(
-        list_json.len() < 18_000,
+        list_json.len() <= 13_308,
         "tools/list grew too large: {} bytes",
         list_json.len()
     );

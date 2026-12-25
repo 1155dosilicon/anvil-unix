@@ -1,39 +1,132 @@
 //! Tool catalogue: names, schemas and annotations.
+//!
+//! One catalogue serves two readers. `validate` uses it as written; `tools/list` sends a
+//! projection without the keys below, which only the server needs (every byte of
+//! `tools/list` is paid for in each agent session):
+//!
+//! * `minimum` / `maximum`: enforced here with an explicit error;
+//! * `x-alias`: older parameter names, still accepted;
+//! * `x-also`: extra accepted values besides `enum`;
+//! * `x-hidden`: accepted parameter that is not advertised.
+
+use std::sync::OnceLock;
 
 use super::*;
 
-/// MCP tool annotations (spec 2025-03-26+): hints for clients deciding what needs confirmation.
-pub(super) fn annotations(title: &str, read_only: bool, destructive: bool, idempotent: bool) -> Value {
+const SERVER_ONLY_KEYS: &[&str] = &["minimum", "maximum", "x-alias", "x-also", "x-hidden"];
+const MAX_TIMEOUT_SECS: u64 = 1800;
+
+/// What a tool may do, for clients deciding what needs confirmation.
+enum Effect {
+    /// Reads only. (Rust `lsp_*` calls still make rust-analyzer run build scripts and
+    /// proc-macros unless `ANVIL_UNTRUSTED` is set; the README and instructions say so.)
+    Read,
+    /// Edits source files in place.
+    Edit,
+    /// Runs project code, or tools driven by project files, that can do anything.
+    Execute,
+}
+
+fn annotations(effect: Effect) -> Value {
+    match effect {
+        Effect::Read => json!({ "readOnlyHint": true, "openWorldHint": false }),
+        Effect::Edit => json!({ "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false }),
+        Effect::Execute => json!({ "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true }),
+    }
+}
+
+fn typed(kind: &str, description: &str) -> Value {
+    if description.is_empty() {
+        json!({ "type": kind })
+    } else {
+        json!({ "type": kind, "description": description })
+    }
+}
+
+fn string(description: &str) -> Value {
+    typed("string", description)
+}
+
+fn flag(description: &str) -> Value {
+    typed("boolean", description)
+}
+
+fn strings(description: &str) -> Value {
+    let mut v = json!({ "type": "array", "items": { "type": "string" } });
+    if !description.is_empty() {
+        v["description"] = json!(description);
+    }
+    v
+}
+
+fn integer(description: &str, minimum: u64) -> Value {
+    let mut v = typed("integer", description);
+    v["minimum"] = json!(minimum);
+    v
+}
+
+fn one_of(values: &[&str], description: &str) -> Value {
+    let mut v = json!({ "type": "string", "enum": values });
+    if !description.is_empty() {
+        v["description"] = json!(description);
+    }
+    v
+}
+
+/// Attach a server-only key.
+fn with(mut prop: Value, key: &str, value: Value) -> Value {
+    prop[key] = value;
+    prop
+}
+
+fn hidden(prop: Value) -> Value {
+    with(prop, "x-hidden", json!(true))
+}
+
+fn timeout(default_secs: u64) -> Value {
+    with(
+        integer(&format!("Default {default_secs}, max {MAX_TIMEOUT_SECS}."), 1),
+        "maximum",
+        json!(MAX_TIMEOUT_SECS),
+    )
+}
+
+fn env() -> Value {
+    json!({ "type": "object", "additionalProperties": { "type": "string" } })
+}
+
+fn verbose() -> Value {
+    flag("More output.")
+}
+
+fn limit() -> Value {
+    integer("Default 50, max 200.", 1)
+}
+
+fn position_props() -> Value {
     json!({
-        "title": title,
-        "readOnlyHint": read_only,
-        "destructiveHint": destructive,
-        "idempotentHint": idempotent,
-        "openWorldHint": false
+        "file": string(""),
+        "line": integer("", 1),
+        "symbol": string("Identifier on `line`."),
+        "col": integer("Instead of `symbol`.", 1),
+        "occurrence": integer("Which match of `symbol`.", 1)
     })
 }
 
-pub(super) const VERBOSE_PROP: &str = "Full raw stdout/stderr.";
-
-pub(super) fn env_prop() -> Value {
+fn build_props() -> Value {
     json!({
-        "type": "object",
-        "additionalProperties": { "type": "string" },
-        "description": "Extra env vars (e.g. RUST_BACKTRACE, ASAN_OPTIONS, LD_LIBRARY_PATH)."
+        "workspace": string(""),
+        "build_system": one_of(&["auto", "cmake", "meson", "make"], ""),
+        "compiler": with(one_of(&["clang", "gcc"], ""), "x-also", json!(["clang++", "g++"])),
+        "sanitizers": strings("address, undefined, leak, thread, memory."),
+        "build_dir": string("Default `build`, or `build-san` with sanitizers."),
+        "build_type": string("Default: the configured one, else Debug."),
+        "static_link": flag(""),
+        "reconfigure": flag("")
     })
 }
 
-pub(super) fn position_props() -> Value {
-    json!({
-        "file": { "type": "string", "description": "Source file path." },
-        "line": { "type": "integer", "minimum": 1, "description": "1-based line." },
-        "col": { "type": "integer", "minimum": 1, "description": "1-based col (omit if `symbol` set)." },
-        "symbol": { "type": "string", "description": "Identifier on `line` (alternative to `col`)." },
-        "occurrence": { "type": "integer", "minimum": 1, "description": "1-based match index for `symbol` (1)." }
-    })
-}
-
-pub(super) fn with_props(mut base: Value, extra: Value) -> Value {
+fn merge(mut base: Value, extra: Value) -> Value {
     if let (Some(b), Some(e)) = (base.as_object_mut(), extra.as_object()) {
         for (k, v) in e {
             b.insert(k.clone(), v.clone());
@@ -42,295 +135,352 @@ pub(super) fn with_props(mut base: Value, extra: Value) -> Value {
     base
 }
 
+fn tool(name: &str, description: &str, effect: Effect, properties: Value, required: &[&str]) -> Value {
+    let mut schema = json!({ "type": "object", "properties": properties });
+    if !required.is_empty() {
+        schema["required"] = json!(required);
+    }
+    json!({
+        "name": name,
+        "description": description,
+        "annotations": annotations(effect),
+        "inputSchema": schema
+    })
+}
+
+/// Declare that the tool takes no other parameter. The server rejects unknown names for every
+/// tool, with a better message; the declaration only goes where a strict client gains from it
+/// (tools that run programs) and no undeclared alias would be refused.
+fn closed(mut tool: Value) -> Value {
+    tool["inputSchema"]["additionalProperties"] = json!(false);
+    tool
+}
+
+/// Every tool with its full schema, server-only keys included.
+pub(super) fn catalogue() -> &'static [Value] {
+    static TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+    TOOLS.get_or_init(build_catalogue)
+}
+
+/// `properties` and `required` of one tool.
+pub(super) fn input_schema(name: &str) -> Option<&'static Value> {
+    catalogue()
+        .iter()
+        .find(|t| t["name"] == name)
+        .map(|t| &t["inputSchema"])
+}
+
+fn build_catalogue() -> Vec<Value> {
+    vec![
+        tool(
+            "anvil_doctor",
+            "Check installed compilers, debuggers, build tools and language servers, and agent setup.",
+            Effect::Read,
+            json!({
+                "smoke_test": flag("Also compile and run C, C++, Rust and NASM samples."),
+                "verbose": flag("Every tool version and path.")
+            }),
+            &[],
+        ),
+        tool(
+            "rust_cargo",
+            "Run Cargo: structured errors with fixes, test failures, built executables.",
+            Effect::Execute,
+            json!({
+                "action": one_of(
+                    &["check", "build", "test", "clippy", "doc", "fmt_check", "fmt"],
+                    "`fmt` rewrites files."
+                ),
+                "workspace": string("Dir with Cargo.toml."),
+                "release": flag(""),
+                "package": string(""),
+                "test_filter": with(string("A filter that matches no test fails."), "x-alias", json!(["filter"])),
+                "extra_args": strings("e.g. --features x."),
+                "env": env(),
+                "timeout_secs": timeout(180),
+                "verbose": verbose()
+            }),
+            &["action"],
+        ),
+        tool(
+            "cc_build",
+            "Build C/C++/NASM: `files` compiles them directly; without it, builds the CMake, Meson or Make project. Refreshes clangd.",
+            Effect::Execute,
+            merge(
+                json!({
+                    "files": strings("Sources of one program."),
+                    "file": hidden(string("")),
+                    "output": string("Default: source path without extension; never replaces a non-ELF file.")
+                }),
+                merge(
+                    build_props(),
+                    json!({
+                        "target": string(""),
+                        "extra_args": strings("Compiler flags with `files`, else build-system flags."),
+                        "env": env(),
+                        "timeout_secs": timeout(180),
+                        "verbose": verbose()
+                    }),
+                ),
+            ),
+            &[],
+        ),
+        tool(
+            "cc_test",
+            "Build and run CTest, Meson or Make tests. Zero tests run is a failure.",
+            Effect::Execute,
+            merge(
+                build_props(),
+                json!({
+                    "filter": with(string("Test name or regex."), "x-alias", json!(["test_filter"])),
+                    "build": flag("Default true."),
+                    "extra_args": strings(""),
+                    "env": env(),
+                    "timeout_secs": timeout(180),
+                    "verbose": verbose()
+                }),
+            ),
+            &[],
+        ),
+        tool(
+            "cc_lint_format",
+            "Run clang-format or clang-tidy on files.",
+            Effect::Edit,
+            json!({
+                "tool": one_of(&["clang-format", "clang-tidy"], ""),
+                "mode": one_of(&["check", "fix"], "Default check; `fix` rewrites files."),
+                "files": strings(""),
+                "file": hidden(string("")),
+                "workspace": string(""),
+                "build_dir": string("Dir with compile_commands.json, if not auto-detected."),
+                "extra_args": strings("e.g. -checks=..., -style=..."),
+                "timeout_secs": timeout(120),
+                "verbose": verbose()
+            }),
+            &["tool"],
+        ),
+        closed(tool(
+            "run_program",
+            "Run a program, optionally under valgrind (memory errors, leaks) or strace (failed syscalls). Decodes crash signals and sanitizer reports.",
+            Effect::Execute,
+            json!({
+                "program": string(""),
+                "args": strings(""),
+                "workspace": string("Working dir."),
+                "stdin": string(""),
+                "env": env(),
+                "runner": one_of(&["direct", "valgrind", "strace"], ""),
+                "timeout_secs": timeout(30),
+                "verbose": verbose()
+            }),
+            &["program"],
+        )),
+        closed(tool(
+            "debug_run",
+            "Run a program under LLDB/GDB until it stops: stop reason, bounded backtrace, variables. On timeout, shows where it was stuck.",
+            Effect::Execute,
+            json!({
+                "program": string(""),
+                "args": strings(""),
+                "workspace": string("Working dir."),
+                "stdin": string(""),
+                "env": env(),
+                "breakpoints": strings("`file:line` or function."),
+                "commands": strings("Debugger commands to run at the stop."),
+                "debugger": one_of(&["lldb", "gdb", "rust-lldb", "rust-gdb"], ""),
+                "timeout_secs": timeout(60),
+                "verbose": verbose()
+            }),
+            &["program"],
+        )),
+        tool(
+            "lsp_diagnostics",
+            "Language server diagnostics for one file. Build to confirm that a project compiles.",
+            Effect::Read,
+            json!({
+                "file": string(""),
+                "wait_ms": with(integer("Default 15000 Rust, 8000 C/C++.", 0), "maximum", json!(120_000))
+            }),
+            &["file"],
+        ),
+        tool(
+            "lsp_hover",
+            "Type and docs of a symbol.",
+            Effect::Read,
+            merge(
+                position_props(),
+                json!({
+                    "expand_macro": flag("Expand the Rust macro instead."),
+                    "verbose": verbose()
+                }),
+            ),
+            &["file", "line"],
+        ),
+        tool(
+            "lsp_definition",
+            "Go to definition.",
+            Effect::Read,
+            position_props(),
+            &["file", "line"],
+        ),
+        tool(
+            "lsp_implementation",
+            "Implementations of a trait, virtual method or type.",
+            Effect::Read,
+            merge(position_props(), json!({ "limit": limit() })),
+            &["file", "line"],
+        ),
+        tool(
+            "lsp_type_definition",
+            "Go to the definition of an expression's type.",
+            Effect::Read,
+            position_props(),
+            &["file", "line"],
+        ),
+        tool(
+            "lsp_references",
+            "All uses of a symbol.",
+            Effect::Read,
+            merge(
+                position_props(),
+                json!({
+                    "include_declaration": flag("Default true."),
+                    "limit": limit()
+                }),
+            ),
+            &["file", "line"],
+        ),
+        tool(
+            "lsp_call_hierarchy",
+            "Callers and/or callees of a function.",
+            Effect::Read,
+            merge(
+                position_props(),
+                json!({
+                    "direction": with(
+                        one_of(&["incoming", "outgoing", "both"], "Default incoming (callers)."),
+                        "x-also",
+                        json!(["in", "callers", "out", "callees", "all"])
+                    ),
+                    "include_external": flag("Include stdlib/deps.")
+                }),
+            ),
+            &["file", "line"],
+        ),
+        tool(
+            "lsp_symbols",
+            "Symbols of `file` (`query` filters them), or workspace search by `query`.",
+            Effect::Read,
+            json!({
+                "file": string(""),
+                "query": string(""),
+                "workspace": string(""),
+                "language": with(
+                    one_of(&["rust", "c", "cpp"], ""),
+                    "x-also",
+                    json!(["rs", "rust-analyzer", "cc", "c++", "cxx", "clangd"])
+                ),
+                "include_external": flag("Include system headers/deps."),
+                "limit": limit()
+            }),
+            &[],
+        ),
+        tool(
+            "lsp_rename",
+            "Rename a symbol across the project and write the files; `apply: false` (or `dry_run: true`) only previews. Refuses when the result may be incomplete.",
+            Effect::Edit,
+            merge(
+                position_props(),
+                json!({
+                    "new_name": string(""),
+                    "apply": flag("Default true."),
+                    "verbose": flag("List every edit.")
+                }),
+            ),
+            &["file", "line", "new_name"],
+        ),
+        tool(
+            "lsp_code_actions",
+            "List quick fixes and refactorings; pass `action_index` or `title` to apply one.",
+            Effect::Edit,
+            merge(
+                position_props(),
+                json!({
+                    "end_line": integer("", 1),
+                    "end_col": integer("Exclusive.", 1),
+                    "action_index": with(integer("0-based.", 0), "x-alias", json!(["apply"])),
+                    "title": string("Exact or substring.")
+                }),
+            ),
+            &["file", "line"],
+        ),
+        tool("skill_list", "List the coding guides.", Effect::Read, json!({}), &[]),
+        tool(
+            "skill_read",
+            "Read a coding guide.",
+            Effect::Read,
+            json!({ "name": string("e.g. rust-systems, c-modern.") }),
+            &["name"],
+        ),
+    ]
+}
+
 impl ToolRegistry {
-    /// MCP `tools/list` schema definitions — concise and explicit so even small models pick accurately.
+    /// MCP `tools/list` definitions: the catalogue without its server-only keys.
     pub fn list_tools(&self) -> Vec<Value> {
-        vec![
-            json!({
-                "name": "anvil_doctor",
-                "description": "Check Linux/Unix system toolchains (Clang, GCC, Rust, CMake, Ninja, Make, Meson, NASM, LLDB/GDB, Valgrind, strace, LSPs) and agents; optional smoke tests.",
-                "annotations": annotations("Anvil Unix doctor", true, false, true),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "smoke_test": { "type": "boolean", "description": "Compile+run C/C++/Rust/NASM smoke tests." },
-                        "verbose": { "type": "boolean", "description": "Full tool versions/paths and agent configs." }
-                    }
-                }
-            }),
-            json!({
-                "name": "rust_cargo",
-                "description": "Run system Cargo. Returns summary, diagnostics (errors first, notes/fixes), tests, output/executables; auto-retries --offline on network failure.",
-                "annotations": annotations("Cargo", false, false, false),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "action": {
-                            "type": "string",
-                            "enum": ["check", "build", "test", "clippy", "doc", "fmt_check", "fmt"],
-                            "description": "Action (`doc` uses --no-deps; `fmt` writes)."
-                        },
-                        "workspace": { "type": "string", "description": "Dir with Cargo.toml." },
-                        "release": { "type": "boolean", "description": "Pass --release." },
-                        "package": { "type": "string", "description": "-p <package>." },
-                        "test_filter": { "type": "string", "description": "Test filter (alias: `filter`)." },
-                        "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra args." },
-                        "env": env_prop(),
-                        "timeout_secs": { "type": "integer", "description": "Timeout s (180)." },
-                        "verbose": { "type": "boolean", "description": VERBOSE_PROP }
-                    },
-                    "required": ["action"]
-                }
-            }),
-            json!({
-                "name": "cc_build",
-                "description": "Build C/C++/NASM: `files`/`file` for direct Clang/GCC/NASM build, or omit for CMake+Ninja, Meson, or Make (auto-detected; refreshes clangd when compile_commands.json updates).",
-                "annotations": annotations("Build C/C++/NASM", false, false, true),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "workspace": { "type": "string", "description": "Project root." },
-                        "files": { "type": "array", "items": { "type": "string" }, "description": "Sources for direct Clang/GCC/NASM build." },
-                        "file": { "type": "string", "description": "Single source (alias)." },
-                        "output": { "type": "string", "description": "Output path (default `<stem>` alongside source)." },
-                        "build_system": { "type": "string", "enum": ["auto", "cmake", "meson", "make"], "description": "Build system ('auto')." },
-                        "compiler": { "type": "string", "enum": ["clang", "gcc"], "description": "Compiler preference (auto: clang)." },
-                        "sanitizers": { "type": "array", "items": { "type": "string" }, "description": "Sanitizers (address, undefined, leak, thread, memory); defaults to build-san/." },
-                        "build_dir": { "type": "string", "description": "Build dir ('build', or 'build-san' with sanitizers)." },
-                        "build_type": { "type": "string", "description": "Build type (current one, else 'Debug')." },
-                        "target": { "type": "string", "description": "Build target." },
-                        "static_link": { "type": "boolean", "description": "Pass -static (ignored with sanitizers)." },
-                        "reconfigure": { "type": "boolean", "description": "Force CMake/Meson reconfigure (false)." },
-                        "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra flags." },
-                        "env": env_prop(),
-                        "timeout_secs": { "type": "integer", "description": "Timeout s (180)." },
-                        "verbose": { "type": "boolean", "description": VERBOSE_PROP }
-                    }
-                }
-            }),
-            json!({
-                "name": "cc_test",
-                "description": "Build and test C/C++ project (CMake/CTest, Meson test, or Make test/check). Returns tests and diagnostics.",
-                "annotations": annotations("Test C/C++", false, false, false),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "workspace": { "type": "string", "description": "Project root." },
-                        "build_system": { "type": "string", "enum": ["auto", "cmake", "meson", "make"], "description": "Build system ('auto')." },
-                        "compiler": { "type": "string", "enum": ["clang", "gcc"], "description": "Compiler preference." },
-                        "sanitizers": { "type": "array", "items": { "type": "string" }, "description": "Sanitizers (address, undefined, leak, thread, memory)." },
-                        "build_dir": { "type": "string", "description": "Build dir ('build', or 'build-san' with sanitizers)." },
-                        "build_type": { "type": "string", "description": "Build type (current one, else 'Debug')." },
-                        "filter": { "type": "string", "description": "Test filter regex/name (alias: `test_filter`)." },
-                        "build": { "type": "boolean", "description": "Build first (true)." },
-                        "static_link": { "type": "boolean", "description": "Same as cc_build." },
-                        "reconfigure": { "type": "boolean", "description": "Force reconfigure (false)." },
-                        "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra flags." },
-                        "env": env_prop(),
-                        "timeout_secs": { "type": "integer", "description": "Timeout s/step (180)." },
-                        "verbose": { "type": "boolean", "description": VERBOSE_PROP }
-                    }
-                }
-            }),
-            json!({
-                "name": "cc_lint_format",
-                "description": "Run clang-format or clang-tidy (check/fix). clang-tidy uses default checks without .clang-tidy and auto-finds compile_commands.json.",
-                "annotations": annotations("clang-format / clang-tidy", false, false, true),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "tool": { "type": "string", "enum": ["clang-format", "clang-tidy"], "description": "Tool." },
-                        "mode": { "type": "string", "enum": ["check", "fix"], "description": "Mode ('check')." },
-                        "files": { "type": "array", "items": { "type": "string" }, "description": "Source files." },
-                        "file": { "type": "string", "description": "Single source (alias)." },
-                        "workspace": { "type": "string", "description": "Working dir." },
-                        "build_dir": { "type": "string", "description": "Dir with compile_commands.json." },
-                        "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Extra flags (e.g. -checks=..., -style=...)." },
-                        "timeout_secs": { "type": "integer", "description": "Timeout s (120)." },
-                        "verbose": { "type": "boolean", "description": VERBOSE_PROP }
-                    },
-                    "required": ["tool"]
-                }
-            }),
-            json!({
-                "name": "run_program",
-                "description": "Run a binary directly or under `valgrind` / `strace` with args/stdin/env/timeout. Decodes POSIX crash signals, ASan/UBSan, Valgrind leaks/errors, and failed syscalls.",
-                "annotations": annotations("Run program", false, true, false),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "program": { "type": "string", "description": "Executable path." },
-                        "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments." },
-                        "workspace": { "type": "string", "description": "Working dir." },
-                        "stdin": { "type": "string", "description": "Stdin text." },
-                        "env": env_prop(),
-                        "runner": { "type": "string", "enum": ["direct", "valgrind", "strace"], "description": "Runner ('direct')." },
-                        "timeout_secs": { "type": "integer", "description": "Timeout s (30)." },
-                        "verbose": { "type": "boolean", "description": VERBOSE_PROP }
-                    },
-                    "required": ["program"]
-                }
-            }),
-            json!({
-                "name": "debug_run",
-                "description": "Batch debug under LLDB/GDB (auto-prefers rust-lldb for Rust binaries). Supports stdin/env/breakpoints; returns stop_reason, backtrace, variables, and unresolved_breakpoints.",
-                "annotations": annotations("Debug (LLDB/GDB)", false, true, false),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "program": { "type": "string", "description": "Executable path." },
-                        "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments." },
-                        "workspace": { "type": "string", "description": "Working dir." },
-                        "stdin": { "type": "string", "description": "Stdin text redirected to target." },
-                        "env": env_prop(),
-                        "breakpoints": { "type": "array", "items": { "type": "string" }, "description": "`file:line` or function names." },
-                        "commands": { "type": "array", "items": { "type": "string" }, "description": "Extra commands at stop." },
-                        "debugger": { "type": "string", "enum": ["lldb", "gdb", "rust-lldb", "rust-gdb"], "description": "Auto: rust-lldb for Rust, else lldb/gdb." },
-                        "timeout_secs": { "type": "integer", "description": "Timeout s (60)." },
-                        "verbose": { "type": "boolean", "description": "Full transcript." }
-                    },
-                    "required": ["program"]
-                }
-            }),
-            json!({
-                "name": "lsp_diagnostics",
-                "description": "1-based LSP diagnostics for a Rust/C/C++ file. Call again if `complete: false`.",
-                "annotations": annotations("LSP diagnostics", true, false, true),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "file": { "type": "string", "description": "Source/header path." },
-                        "wait_ms": { "type": "integer", "description": "Wait budget ms (15000 Rust, 8000 C/C++)." }
-                    },
-                    "required": ["file"]
-                }
-            }),
-            json!({
-                "name": "lsp_hover",
-                "description": "Type signature/docs at 1-based (line, col or symbol); set `expand_macro: true` on a Rust macro/derive to expand via rust-analyzer.",
-                "annotations": annotations("LSP hover", true, false, true),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": with_props(position_props(), json!({
-                        "expand_macro": { "type": "boolean", "description": "Expand Rust macro instead of hover (false)." },
-                        "verbose": { "type": "boolean", "description": "Full macro expansion." }
-                    })),
-                    "required": ["file", "line"]
-                }
-            }),
-            json!({
-                "name": "lsp_definition",
-                "description": "Go to definition at 1-based (line, col or symbol) with source snippets.",
-                "annotations": annotations("LSP go to definition", true, false, true),
-                "inputSchema": { "type": "object", "properties": position_props(), "required": ["file", "line"] }
-            }),
-            json!({
-                "name": "lsp_implementation",
-                "description": "Find concrete trait/virtual implementations at 1-based (line, col or symbol) with snippets.",
-                "annotations": annotations("LSP implementations", true, false, true),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": with_props(position_props(), json!({
-                        "limit": { "type": "integer", "minimum": 1, "description": "Max results (50, max 200)." }
-                    })),
-                    "required": ["file", "line"]
-                }
-            }),
-            json!({
-                "name": "lsp_type_definition",
-                "description": "Go to the type definition of a variable/expression at 1-based (line, col or symbol) with snippets.",
-                "annotations": annotations("LSP type definition", true, false, true),
-                "inputSchema": { "type": "object", "properties": position_props(), "required": ["file", "line"] }
-            }),
-            json!({
-                "name": "lsp_references",
-                "description": "Find all references at 1-based (line, col or symbol) with source snippets.",
-                "annotations": annotations("LSP references", true, false, true),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": with_props(position_props(), json!({
-                        "include_declaration": { "type": "boolean", "description": "Include declaration (true)." },
-                        "limit": { "type": "integer", "minimum": 1, "description": "Max results (50, max 200)." }
-                    })),
-                    "required": ["file", "line"]
-                }
-            }),
-            json!({
-                "name": "lsp_call_hierarchy",
-                "description": "Incoming callers and/or outgoing callees at 1-based (line, col or symbol) with snippets (externals omitted unless `include_external: true`).",
-                "annotations": annotations("LSP call hierarchy", true, false, true),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": with_props(position_props(), json!({
-                        "direction": { "type": "string", "enum": ["incoming", "outgoing", "both"], "description": "Direction ('incoming')." },
-                        "include_external": { "type": "boolean", "description": "Include stdlib/dep calls (false)." }
-                    })),
-                    "required": ["file", "line"]
-                }
-            }),
-            json!({
-                "name": "lsp_symbols",
-                "description": "Document symbols (`file`, optionally filtered by `query`) or workspace search (`query`; project ranked first, externals omitted unless `include_external: true`).",
-                "annotations": annotations("LSP symbols", true, false, true),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "file": { "type": "string", "description": "File for document symbols." },
-                        "query": { "type": "string", "description": "Workspace query, or filter when `file` is set." },
-                        "workspace": { "type": "string", "description": "Workspace dir." },
-                        "language": { "type": "string", "enum": ["rust", "c", "cpp"], "description": "Language hint." },
-                        "include_external": { "type": "boolean", "description": "Include external headers/deps (false)." },
-                        "limit": { "type": "integer", "minimum": 1, "description": "Max results (50, max 200)." }
-                    }
-                }
-            }),
-            json!({
-                "name": "lsp_rename",
-                "description": "Semantic rename at 1-based (line, col or symbol) across project (apply=false previews). Refuses edits outside project or while indexing.",
-                "annotations": annotations("LSP rename", false, false, false),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": with_props(position_props(), json!({
-                        "new_name": { "type": "string", "description": "New identifier." },
-                        "apply": { "type": "boolean", "description": "Write edits (true); false previews." },
-                        "verbose": { "type": "boolean", "description": "Include individual edits after apply (false)." }
-                    })),
-                    "required": ["file", "line", "new_name"]
-                }
-            }),
-            json!({
-                "name": "lsp_code_actions",
-                "description": "List quick fixes/refactorings at 1-based (line, col or symbol) / range; pass `action_index` or `title` to apply.",
-                "annotations": annotations("LSP code actions", false, false, false),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": with_props(position_props(), json!({
-                        "end_line": { "type": "integer", "minimum": 1, "description": "1-based end line." },
-                        "end_col": { "type": "integer", "minimum": 1, "description": "1-based end col (exclusive)." },
-                        "action_index": { "type": "integer", "minimum": 0, "description": "0-based action index to apply (alias: `apply`)." },
-                        "title": { "type": "string", "description": "Action title (exact or substring)." }
-                    })),
-                    "required": ["file", "line"]
-                }
-            }),
-            json!({
-                "name": "skill_list",
-                "description": "List built-in Anvil coding guides.",
-                "annotations": annotations("List skills", true, false, true),
-                "inputSchema": { "type": "object", "properties": {} }
-            }),
-            json!({
-                "name": "skill_read",
-                "description": "Read a built-in Anvil coding guide by name.",
-                "annotations": annotations("Read skill", true, false, true),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "name": { "type": "string", "description": "Guide name (e.g. 'rust-systems', 'c-modern')." }
-                    },
-                    "required": ["name"]
-                }
-            }),
-        ]
+        let mut tools = catalogue().to_vec();
+        for tool in &mut tools {
+            let Some(props) = tool["inputSchema"]["properties"].as_object_mut() else {
+                continue;
+            };
+            props.retain(|_, p| p.get("x-hidden").is_none());
+            for prop in props.values_mut().filter_map(Value::as_object_mut) {
+                prop.retain(|k, _| !SERVER_ONLY_KEYS.contains(&k.as_str()));
+            }
+        }
+        tools
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    fn wire() -> Vec<Value> {
+        let tmp = tempfile::tempdir().unwrap();
+        ToolRegistry::new(
+            AnvilLayout::new(tmp.path().join("anvil")),
+            tmp.path().join("anvil-unix"),
+            tmp.path().to_path_buf(),
+            EnvMode::Sandbox(tmp.path().join("sandbox")),
+        )
+        .list_tools()
+    }
+
+    #[test]
+    fn tools_list_is_lean_and_hides_server_only_keys() {
+        let tools = wire();
+        assert_eq!(tools.len(), 19);
+        let text = serde_json::to_string(&tools).unwrap();
+        // 0.1.2 sent 17,744 bytes. Stay at least 25% below that.
+        assert!(text.len() <= 13_308, "tools/list grew to {} bytes", text.len());
+        for key in SERVER_ONLY_KEYS {
+            assert!(!text.contains(&format!("\"{key}\"")), "{key} leaked into tools/list");
+        }
+    }
+
+    #[test]
+    fn annotations_do_not_promise_safety_for_tools_that_run_or_rewrite_code() {
+        let tools = wire();
+        let hints = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap()["annotations"].clone();
+        for name in ["rust_cargo", "cc_build", "cc_test", "run_program", "debug_run"] {
+            assert_eq!(hints(name)["destructiveHint"], true, "{name}");
+            assert_eq!(hints(name)["openWorldHint"], true, "{name}");
+        }
+        for name in ["cc_lint_format", "lsp_rename", "lsp_code_actions"] {
+            assert_eq!(hints(name)["readOnlyHint"], false, "{name}");
+            assert_eq!(hints(name)["destructiveHint"], true, "{name}");
+        }
+        assert_eq!(hints("lsp_hover")["readOnlyHint"], true);
     }
 }

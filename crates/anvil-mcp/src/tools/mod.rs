@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anvil_agents::{detect_all, skills as agent_skills, AgentContext};
@@ -19,14 +20,18 @@ use crate::toolchain::{
 };
 
 mod args;
+mod limit;
 mod lsp;
 mod schema;
 #[cfg(test)]
 mod tests;
+mod validate;
 
 use args::*;
+use limit::cap_payload;
 #[cfg(test)]
 use lsp::*;
+use validate::normalize_args;
 
 /// Default location results kept for `lsp_references` and `lsp_implementation`.
 const DEFAULT_REFS_LIMIT: usize = 50;
@@ -40,6 +45,19 @@ const MAX_LIST_LIMIT: usize = 200;
 const MAX_SYMBOL_DETAIL_CHARS: usize = 100;
 /// Default byte cap on `rust-analyzer/expandMacro` output (full output with `verbose: true`).
 const MAX_MACRO_EXPANSION_BYTES: usize = 16_000;
+
+/// How a call may be ordered against the others in flight (see `protocol`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallClass {
+    /// Depends on nothing in the workspace: guides and the doctor.
+    Independent,
+    /// Reads sources or language server state.
+    Read,
+    /// Builds or runs something. It does not edit sources itself, but the code it runs might.
+    Execute,
+    /// Edits sources.
+    Write,
+}
 
 pub struct ToolCallOutcome {
     pub payload: Value,
@@ -76,6 +94,8 @@ pub struct ToolRegistry {
     default_workspace: PathBuf,
     env_mode: EnvMode,
     lsp: LspPool,
+    /// Bumped whenever language servers are restarted because the build changed.
+    lsp_restarts: AtomicU64,
 }
 
 impl ToolRegistry {
@@ -87,6 +107,7 @@ impl ToolRegistry {
             default_workspace,
             env_mode,
             lsp,
+            lsp_restarts: AtomicU64::new(0),
         }
     }
 
@@ -101,29 +122,50 @@ impl ToolRegistry {
         self.lsp.evict_stale();
     }
 
-    /// True when this tool call is pure read-only and safe to execute concurrently
-    /// with other read-only calls on the MCP transport.
-    pub fn is_concurrent_read_only(&self, name: &str, args: &Value) -> bool {
+    /// How the MCP transport may schedule this call.
+    pub fn call_class(&self, name: &str, args: &Value) -> CallClass {
+        let normalized = normalize_args(name, args);
+        // Invalid arguments fail before doing anything, but classify them conservatively.
+        let args = normalized.as_ref().unwrap_or(args);
+        let write_if = |edits: bool, otherwise: CallClass| if edits { CallClass::Write } else { otherwise };
         match name {
-            "anvil_doctor"
-            | "lsp_diagnostics"
+            "lsp_diagnostics"
             | "lsp_hover"
             | "lsp_definition"
             | "lsp_implementation"
             | "lsp_type_definition"
             | "lsp_references"
             | "lsp_symbols"
-            | "lsp_call_hierarchy"
-            | "skill_list"
-            | "skill_read" => true,
-            "lsp_rename" => bool_arg(args, "apply") == Some(false),
+            | "lsp_call_hierarchy" => CallClass::Read,
+            "lsp_rename" => write_if(bool_arg(args, "apply") != Some(false), CallClass::Read),
             "lsp_code_actions" => {
-                args.get("action_index").is_none_or(Value::is_null)
-                    && args.get("apply").is_none_or(Value::is_null)
-                    && str_arg(args, "title").is_none()
+                let applies = ["action_index", "apply", "title"]
+                    .iter()
+                    .any(|k| args.get(*k).is_some_and(|v| !v.is_null()));
+                write_if(applies, CallClass::Read)
             }
-            _ => false,
+            "cc_lint_format" => write_if(str_arg(args, "mode") == Some("fix"), CallClass::Execute),
+            "rust_cargo" => {
+                let fixes = args["extra_args"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == "--fix"));
+                write_if(fixes || str_arg(args, "action") == Some("fmt"), CallClass::Execute)
+            }
+            "cc_build" | "cc_test" | "run_program" | "debug_run" => CallClass::Execute,
+            // `anvil_doctor`, `skill_*` and unknown names.
+            _ => CallClass::Independent,
         }
+    }
+
+    /// True when this call only reads.
+    pub fn is_concurrent_read_only(&self, name: &str, args: &Value) -> bool {
+        matches!(self.call_class(name, args), CallClass::Independent | CallClass::Read)
+    }
+
+    /// Restart the C/C++ language server after the build configuration changed.
+    fn refresh_clangd(&self, workspace: &Path) {
+        self.lsp_restarts.fetch_add(1, Ordering::SeqCst);
+        self.lsp.invalidate(LanguageKind::Cpp, workspace);
     }
 
     /// Execute a tool without cancellation or progress reporting.
@@ -132,10 +174,33 @@ impl ToolRegistry {
     }
 
     /// Execute a tool; `ctx` carries cancellation and progress from the MCP request.
+    ///
+    /// Every call passes here, so this is where arguments are validated and the size of
+    /// the response is capped.
     pub fn call_tool_with(&self, name: &str, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
+        let args = match normalize_args(name, args) {
+            Ok(v) => v,
+            Err(e) => return ToolCallOutcome::err(e),
+        };
         let mut ctx = ctx.clone();
-        ctx.verbose = bool_arg(args, "verbose").unwrap_or(false);
-        let ctx = &ctx;
+        ctx.verbose = bool_arg(&args, "verbose").unwrap_or(false);
+
+        let restarts = self.lsp_restarts.load(Ordering::SeqCst);
+        let mut outcome = self.dispatch(name, &args, &ctx);
+        // Reads may run while a build does. If that build restarted the language server
+        // under this read, the failure says nothing about the code: ask the new server.
+        if outcome.is_error
+            && self.lsp_restarts.load(Ordering::SeqCst) != restarts
+            && !ctx.cancel.load(Ordering::Relaxed)
+            && self.call_class(name, &args) == CallClass::Read
+        {
+            outcome = self.dispatch(name, &args, &ctx);
+        }
+        cap_payload(&mut outcome.payload, ctx.verbose);
+        outcome
+    }
+
+    fn dispatch(&self, name: &str, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
         match name {
             "anvil_doctor" => self.call_doctor(args, ctx),
             "rust_cargo" => self.call_rust_cargo(args, ctx),
@@ -299,7 +364,7 @@ impl ToolRegistry {
         match run_cc_build(&req, ctx) {
             Ok(report) => {
                 if report.refresh_clangd {
-                    self.lsp.invalidate(LanguageKind::Cpp, &req.workspace);
+                    self.refresh_clangd(&req.workspace);
                 }
                 ToolCallOutcome::report(report.ok, &report)
             }
@@ -334,7 +399,7 @@ impl ToolRegistry {
         match run_cc_test(&req, ctx) {
             Ok(report) => {
                 if report.refresh_clangd {
-                    self.lsp.invalidate(LanguageKind::Cpp, &ws);
+                    self.refresh_clangd(&ws);
                 }
                 ToolCallOutcome::report(report.ok, &report)
             }
