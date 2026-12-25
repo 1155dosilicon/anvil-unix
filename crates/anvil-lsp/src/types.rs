@@ -62,6 +62,27 @@ impl LanguageKind {
     }
 }
 
+/// C/C++ files that are normally included rather than compiled.
+pub(crate) fn is_cpp_header(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "h" | "hh" | "hpp" | "hxx" | "inc" | "inl" | "ipp" | "tpp" | "txx" | "def"
+        )
+    })
+}
+
+/// `true` when no `Cargo.toml` (or `rust-project.json`) covers a `.rs` file: rust-analyzer
+/// opens it, but answers nothing about it.
+pub fn outside_cargo_project(file: &Path) -> bool {
+    LanguageKind::from_path(file) == Some(LanguageKind::Rust)
+        && !file.ancestors().skip(1).any(|a| {
+            ["Cargo.toml", "rust-project.json", ".rust-project.json"]
+                .iter()
+                .any(|m| a.join(m).is_file())
+        })
+}
+
 /// Returns `true` if `toml_text` defines a `[workspace]` table header (ignoring comments).
 fn has_cargo_workspace_section(toml_text: &str) -> bool {
     toml_text.lines().any(|line| {
@@ -279,8 +300,6 @@ pub struct CallHierarchyResult {
     pub outgoing: Vec<CallHierarchyEntry>,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub external_omitted: usize,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -295,7 +314,7 @@ fn read_text_lossy(path: &Path) -> Option<String> {
     Some(raw.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(raw))
 }
 
-fn clip_snippet(raw_line: &str) -> Option<String> {
+pub(crate) fn clip_snippet(raw_line: &str) -> Option<String> {
     let trimmed = raw_line.trim_end_matches('\r').trim();
     if trimmed.is_empty() {
         return None;
@@ -315,9 +334,9 @@ pub fn attach_location_snippets(locations: &mut [LocationItem]) {
         if loc.snippet.is_some() || loc.line == 0 {
             continue;
         }
-        let lines = cache.entry(loc.file.clone()).or_insert_with(|| {
-            read_text_lossy(&loc.file).map(|t| t.lines().map(str::to_string).collect())
-        });
+        let lines = cache
+            .entry(loc.file.clone())
+            .or_insert_with(|| read_text_lossy(&loc.file).map(|t| t.lines().map(str::to_string).collect()));
         if let Some(lines) = lines {
             if let Some(raw) = lines.get((loc.line - 1) as usize) {
                 loc.snippet = clip_snippet(raw);
@@ -336,47 +355,92 @@ pub fn read_line_snippet(file: &Path, line: u32) -> Option<String> {
     clip_snippet(raw)
 }
 
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+pub(crate) fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
-fn find_symbol_byte_offsets(line_text: &str, symbol: &str) -> Vec<usize> {
-    if symbol.is_empty() {
-        return Vec::new();
-    }
-    let bytes = line_text.as_bytes();
-    let sym_bytes = symbol.as_bytes();
-    let check_left = is_ident_byte(sym_bytes[0]);
-    let check_right = is_ident_byte(sym_bytes[sym_bytes.len() - 1]);
+/// Matches of `symbol` in a line; `whole` is `false` when it only occurs inside longer identifiers.
+struct SymbolMatches {
+    offsets: Vec<usize>,
+    whole: bool,
+}
 
+fn find_symbol(line_text: &str, symbol: &str) -> SymbolMatches {
+    let check_left = symbol.chars().next().is_some_and(is_ident_char);
+    let check_right = symbol.chars().next_back().is_some_and(is_ident_char);
     let mut whole = Vec::new();
     let mut any = Vec::new();
     let mut start = 0;
-    while let Some(rel) = line_text[start..].find(symbol) {
-        let idx = start + rel;
+    while let Some(idx) = line_text[start..].find(symbol).map(|rel| start + rel) {
         let end = idx + symbol.len();
         any.push(idx);
-        let left_ok = !check_left || idx == 0 || !is_ident_byte(bytes[idx - 1]);
-        let right_ok = !check_right || end >= bytes.len() || !is_ident_byte(bytes[end]);
+        let left_ok = !check_left || !line_text[..idx].chars().next_back().is_some_and(is_ident_char);
+        let right_ok = !check_right || !line_text[end..].chars().next().is_some_and(is_ident_char);
         if left_ok && right_ok {
             whole.push(idx);
         }
         // Advance by one char to avoid infinite loop and allow overlapping checks.
-        let step = line_text[idx..].chars().next().map_or(1, char::len_utf8);
-        start = idx + step;
+        start = idx + line_text[idx..].chars().next().map_or(1, char::len_utf8);
     }
-    if !whole.is_empty() {
-        whole
+    if whole.is_empty() {
+        SymbolMatches {
+            offsets: any,
+            whole: false,
+        }
     } else {
-        any
+        SymbolMatches {
+            offsets: whole,
+            whole: true,
+        }
     }
 }
 
-/// Resolve a 1-based UTF-16 column for `symbol` on 1-based `line` of `file`.
-///
-/// Prefers identifier-boundary matches before falling back to substring matches.
-/// When `occurrence` is given (1-based), selects that match; otherwise, if `hint_col`
-/// is given, picks the match closest to `hint_col`; otherwise selects the first match.
+/// The identifier covering byte `at` of `line` (or ending right before it), without `r#`.
+pub(crate) fn identifier_around(line: &str, at: usize) -> Option<&str> {
+    let at = (0..=at.min(line.len())).rev().find(|&i| line.is_char_boundary(i))?;
+    // `~Foo`, `'a` and `r#type`: the name follows the marker.
+    let rest = &line[at..];
+    let at = at
+        + ["r#", "~", "'"]
+            .iter()
+            .find(|m| rest.starts_with(**m) && rest[m.len()..].starts_with(is_ident_char))
+            .map_or(0, |m| m.len());
+    let start = line[..at]
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| is_ident_char(c))
+        .last()
+        .map_or(at, |(i, _)| i);
+    let end = line[at..].find(|c| !is_ident_char(c)).map_or(line.len(), |n| at + n);
+    (start < end).then(|| &line[start..end])
+}
+
+/// Identifier at a 1-based UTF-16 position of a file on disk.
+pub fn identifier_at(file: &Path, line: u32, col: u32) -> Option<String> {
+    let text = read_text_lossy(file)?;
+    let line_text = text.lines().nth(line.checked_sub(1)? as usize)?;
+    let mut units = 1u32;
+    let mut at = line_text.len();
+    for (i, ch) in line_text.char_indices() {
+        if units >= col {
+            at = i;
+            break;
+        }
+        units += ch.len_utf16() as u32;
+    }
+    identifier_around(line_text, at).map(str::to_string)
+}
+
+/// Column of a symbol, from [`resolve_symbol`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSymbol {
+    /// 1-based UTF-16 column.
+    pub col: u32,
+    /// Set when the symbol only occurs as part of this longer identifier.
+    pub part_of: Option<String>,
+}
+
+/// [`resolve_symbol`], column only.
 pub fn resolve_symbol_column(
     file: &Path,
     line: u32,
@@ -384,6 +448,21 @@ pub fn resolve_symbol_column(
     occurrence: Option<u32>,
     hint_col: Option<u32>,
 ) -> std::result::Result<u32, String> {
+    resolve_symbol(file, line, symbol, occurrence, hint_col).map(|r| r.col)
+}
+
+/// Resolve a 1-based UTF-16 column for `symbol` on 1-based `line` of `file`.
+///
+/// Prefers identifier-boundary matches before falling back to substring matches.
+/// When `occurrence` is given (1-based), selects that match; otherwise, if `hint_col`
+/// is given, picks the match closest to `hint_col`; otherwise selects the first match.
+pub fn resolve_symbol(
+    file: &Path,
+    line: u32,
+    symbol: &str,
+    occurrence: Option<u32>,
+    hint_col: Option<u32>,
+) -> std::result::Result<ResolvedSymbol, String> {
     if line == 0 {
         return Err("invalid 1-based parameter `line`: must be >= 1".into());
     }
@@ -400,18 +479,15 @@ pub fn resolve_symbol_column(
         ));
     };
     let line_text = raw_line.trim_end_matches('\r');
-    let offsets = find_symbol_byte_offsets(line_text, symbol);
+    let SymbolMatches { offsets, whole } = find_symbol(line_text, symbol);
     if offsets.is_empty() {
         let preview = clip_snippet(line_text).unwrap_or_else(|| "<empty line>".into());
         let mut nearby: Vec<u32> = Vec::new();
         for delta in 1..=5u32 {
-            for cand in [line.checked_sub(delta), line.checked_add(delta)]
-                .into_iter()
-                .flatten()
-            {
+            for cand in [line.checked_sub(delta), line.checked_add(delta)].into_iter().flatten() {
                 if cand >= 1 {
                     if let Some(cand_line) = lines.get((cand - 1) as usize) {
-                        if !find_symbol_byte_offsets(cand_line.trim_end_matches('\r'), symbol).is_empty() {
+                        if find_symbol(cand_line.trim_end_matches('\r'), symbol).whole {
                             nearby.push(cand);
                         }
                     }
@@ -423,12 +499,7 @@ pub fn resolve_symbol_column(
         let hint = if nearby.is_empty() {
             String::new()
         } else {
-            let list = nearby
-                .iter()
-                .take(3)
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
+            let list = nearby.iter().take(3).map(u32::to_string).collect::<Vec<_>>().join(", ");
             format!("; found on nearby line(s): {list}")
         };
         return Err(format!(
@@ -440,23 +511,27 @@ pub fn resolve_symbol_column(
         .iter()
         .map(|&b| line_text[..b].encode_utf16().count() as u32 + 1)
         .collect();
-    if let Some(occ) = occurrence {
+    let idx = if let Some(occ) = occurrence {
         let idx = occ.saturating_sub(1) as usize;
-        cols.get(idx).copied().ok_or_else(|| {
-            format!(
+        if idx >= cols.len() {
+            return Err(format!(
                 "occurrence {occ} of `{symbol}` out of range on {}:{line} (found {} match(es))",
                 file.display(),
                 cols.len()
-            )
-        })
+            ));
+        }
+        idx
     } else if let Some(hint) = hint_col {
-        Ok(*cols
-            .iter()
-            .min_by_key(|&&c| c.abs_diff(hint))
-            .expect("non-empty cols"))
+        (0..cols.len()).min_by_key(|&i| cols[i].abs_diff(hint)).unwrap_or(0)
     } else {
-        Ok(cols[0])
-    }
+        0
+    };
+    Ok(ResolvedSymbol {
+        col: cols[idx],
+        part_of: (!whole)
+            .then(|| identifier_around(line_text, offsets[idx]).map(str::to_string))
+            .flatten(),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -566,7 +641,11 @@ mod tests {
     fn workspace_root_ignores_commented_workspace_and_respects_local_cmake() {
         // Commented `# [workspace]` in parent Cargo.toml must not hijack child crate.
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("Cargo.toml"), "# [workspace]\n[package]\nname = \"outer\"\n").unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "# [workspace]\n[package]\nname = \"outer\"\n",
+        )
+        .unwrap();
         let inner = dir.path().join("inner");
         std::fs::create_dir_all(inner.join("src")).unwrap();
         std::fs::write(inner.join("Cargo.toml"), "[package]\nname = \"inner\"\n").unwrap();
@@ -615,6 +694,44 @@ mod tests {
         assert!(near.contains("nearby line(s): 3"), "{near}");
         let oob = resolve_symbol_column(&file, 99, "foo", None, None).unwrap_err();
         assert!(oob.contains("out of range"), "{oob}");
+    }
+
+    #[test]
+    fn partial_symbols_and_identifiers_are_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("s.rs");
+        std::fs::write(&file, "pub fn soma(r#type: u8, ação: u8) {}\n~Foo<'a>\n").unwrap();
+        let part = resolve_symbol(&file, 1, "som", None, None).unwrap();
+        assert_eq!((part.col, part.part_of.as_deref()), (8, Some("soma")));
+        assert_eq!(resolve_symbol(&file, 1, "soma", None, None).unwrap().part_of, None);
+        // Non-ASCII letters are part of the identifier.
+        let part = resolve_symbol(&file, 1, "a", Some(2), None).unwrap();
+        assert_eq!(part.part_of.as_deref(), Some("ação"));
+        for (line, col, want) in [
+            (1, 8, "soma"),
+            (1, 12, "soma"),
+            (1, 13, "type"),
+            (1, 26, "ação"),
+            (2, 1, "Foo"),
+            (2, 6, "a"),
+        ] {
+            assert_eq!(identifier_at(&file, line, col).as_deref(), Some(want), "{line}:{col}");
+        }
+        assert_eq!(identifier_at(&file, 9, 1), None);
+    }
+
+    #[test]
+    fn loose_rust_files_are_recognised() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("src/s.rs");
+        if dir.path().ancestors().any(|a| a.join("Cargo.toml").is_file()) {
+            eprintln!("skipped: the temporary directory is inside a Cargo project");
+            return;
+        }
+        assert!(outside_cargo_project(&file));
+        assert!(!outside_cargo_project(&dir.path().join("a.c")));
+        std::fs::write(dir.path().join("Cargo.toml"), "").unwrap();
+        assert!(!outside_cargo_project(&file));
     }
 
     #[test]

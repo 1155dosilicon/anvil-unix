@@ -6,18 +6,21 @@
 pub mod client;
 pub mod edit;
 pub mod error;
+pub mod leftover;
 pub mod pool;
 pub mod protocol;
+pub mod scan;
 pub mod types;
 pub mod uri;
 
-pub use client::{DiagnosticsResult, LspClient, ServerCommand};
+pub use client::{untrusted_mode, DiagnosticsResult, LspClient, ServerCommand};
 pub use edit::{EditItem, FileChange};
 pub use error::{LspError, Result};
-pub use pool::{CodeActionItem, CodeActionOutcome, LspPool, RenameOutcome};
+pub use leftover::{Leftover, LeftoverKind, Leftovers};
+pub use pool::{CodeActionItem, CodeActionOutcome, LspPool, RenameOutcome, SymbolSearch};
 pub use types::{
-    attach_location_snippets, discover_workspace_root, read_line_snippet, resolve_symbol_column, CallDirection,
-    CallHierarchyEntry, CallHierarchyItem, CallHierarchyResult, DiagnosticItem, ExpandedMacro, HoverInfo, LanguageKind,
-    LocationItem, SymbolItem,
+    attach_location_snippets, discover_workspace_root, outside_cargo_project, read_line_snippet, resolve_symbol,
+    resolve_symbol_column, CallDirection, CallHierarchyEntry, CallHierarchyItem, CallHierarchyResult, DiagnosticItem,
+    ExpandedMacro, HoverInfo, LanguageKind, LocationItem, ResolvedSymbol, SymbolItem,
 };
 pub use uri::{clean_posix_path, normalize_uri, path_to_uri, uri_to_path};

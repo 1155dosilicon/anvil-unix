@@ -3,24 +3,35 @@
 use std::io::{self, BufReader};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anvil_agents::{
-    detect_all, embedded, embedded_skill, generic_snippet, parse_agent_list, remove_agent, setup_agent, AgentContext,
-    ConfigFormat, RemoveOptions, Selection, SetupOptions,
+    detect_all, embedded, embedded_skill, generic_snippet, parse_agent_list, remove_agent, setup_agent, Action,
+    AgentContext, AgentReport, ConfigFormat, RemoveOptions, Selection, SetupOptions,
 };
 use anvil_core::doctor::{run_system_doctor, SmokeStatus};
+use anvil_core::process::cancel_active_calls;
 use anvil_core::{AnvilLayout, EnvMode};
 use anvil_mcp::{serve_stdio, ToolRegistry};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
-/// Write end of the POSIX self-pipe used by the SIGTERM/SIGINT handler.
+/// Write end of the POSIX self-pipe used by the termination signal handler.
 static SIGNAL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
+static SIGNAL_SEEN: AtomicBool = AtomicBool::new(false);
+/// How long running calls may take to clean up after a termination signal. MCP clients send
+/// SIGKILL a few seconds after SIGTERM.
+const SIGNAL_CLEANUP: Duration = Duration::from_secs(2);
 
 extern "C" fn handle_termination_signal(sig: libc::c_int) {
+    if SIGNAL_SEEN.swap(true, Ordering::Relaxed) {
+        // Asked twice: leave now. Supervisors still kill what the running calls started.
+        // SAFETY: `_exit(2)` is async-signal-safe.
+        unsafe { libc::_exit(128 + sig) };
+    }
     let fd = SIGNAL_PIPE_WR.load(Ordering::Relaxed);
     if fd >= 0 {
         let byte = (sig & 0xff) as u8;
@@ -31,8 +42,9 @@ extern "C" fn handle_termination_signal(sig: libc::c_int) {
     }
 }
 
-/// Install a POSIX self-pipe watcher for `SIGTERM`/`SIGINT` that shuts down active
-/// LSP child process groups cleanly before exiting.
+/// Install a POSIX self-pipe watcher for `SIGTERM`/`SIGINT`/`SIGHUP` that cancels the running
+/// calls (killing what they started and removing their temporary files) and shuts down the
+/// language servers before exiting.
 fn install_mcp_signal_guard(registry: Arc<ToolRegistry>) {
     let mut fds = [-1i32; 2];
     // SAFETY: `fds` is a valid 2-element array.
@@ -56,8 +68,17 @@ fn install_mcp_signal_guard(registry: Arc<ToolRegistry>) {
         sa.sa_sigaction = handle_termination_signal as *const () as usize;
         libc::sigemptyset(&mut sa.sa_mask);
         sa.sa_flags = libc::SA_RESTART;
-        let _ = libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
-        let _ = libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            // Started with `nohup`: stay deaf to it.
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if sig == libc::SIGHUP
+                && libc::sigaction(sig, std::ptr::null(), &mut old) == 0
+                && old.sa_sigaction == libc::SIG_IGN
+            {
+                continue;
+            }
+            let _ = libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
     }
 
     let read_fd = fds[0];
@@ -69,6 +90,7 @@ fn install_mcp_signal_guard(registry: Arc<ToolRegistry>) {
                 // SAFETY: `read_fd` is owned exclusively by this thread.
                 let n = unsafe { libc::read(read_fd, (&mut sig_byte as *mut u8).cast::<libc::c_void>(), 1) };
                 if n > 0 {
+                    cancel_active_calls(SIGNAL_CLEANUP);
                     registry.shutdown();
                     std::process::exit(128 + i32::from(sig_byte));
                 }
@@ -142,6 +164,9 @@ enum AgentAction {
         /// Non-interactive flag (accepted for parity with scripts/agents).
         #[arg(long)]
         yes: bool,
+        /// Replace an `anvil` MCP entry that belongs to another program.
+        #[arg(long)]
+        force: bool,
         /// Override the binary path written to agent configs (defaults to current executable).
         #[arg(long)]
         exe: Option<PathBuf>,
@@ -154,6 +179,9 @@ enum AgentAction {
         all: bool,
         #[arg(long)]
         yes: bool,
+        /// Also remove an `anvil` MCP entry that belongs to another program.
+        #[arg(long)]
+        force: bool,
     },
     /// Print an MCP client configuration snippet for any other client.
     PrintConfig {
@@ -193,7 +221,23 @@ fn current_exe_resolved(explicit: Option<PathBuf>) -> Result<PathBuf> {
     Ok(std::fs::canonicalize(&exe).unwrap_or(exe))
 }
 
+fn print_backups(report: &AgentReport) {
+    for path in report.backups() {
+        println!("    backup: {}", path.display());
+    }
+}
+
+/// A client may start us with SIGCHLD ignored. That is inherited, and the kernel then discards the
+/// exit status of every child.
+fn restore_child_status() {
+    // SAFETY: restores a default disposition, before any thread or child exists.
+    unsafe {
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+    }
+}
+
 fn main() -> ExitCode {
+    restore_child_status();
     let cli = Cli::parse();
     let json_out = cli.json;
     match run(cli) {
@@ -232,6 +276,10 @@ fn run(cli: Cli) -> Result<bool> {
             let mut writer = io::stdout();
             let res = serve_stdio(&mut reader, &mut writer, &registry);
             registry.shutdown();
+            if SIGNAL_SEEN.load(Ordering::Relaxed) {
+                // The signal also ended the calls; its thread is about to exit with the right status.
+                std::thread::sleep(SIGNAL_CLEANUP);
+            }
             res.context("MCP stdio transport error")?;
             Ok(true)
         }
@@ -313,10 +361,7 @@ fn run(cli: Cli) -> Result<bool> {
                     println!("{}", serde_json::to_string_pretty(&agents)?);
                 } else {
                     for a in &agents {
-                        println!(
-                            "{:<14} detected={:<5} configured={:<5}",
-                            a.id, a.detected, a.configured
-                        );
+                        println!("{:<14} detected={:<5} configured={:<5}", a.id, a.detected, a.configured);
                         for p in a.problems() {
                             eprintln!("  warning: {p}");
                         }
@@ -328,6 +373,7 @@ fn run(cli: Cli) -> Result<bool> {
                 only,
                 all,
                 yes: _,
+                force,
                 exe: exe_override,
             } => {
                 let exe = current_exe_resolved(exe_override)?;
@@ -337,6 +383,7 @@ fn run(cli: Cli) -> Result<bool> {
                     force_all_targets: all,
                     skip_skills: false,
                     skip_mcp: false,
+                    force,
                 };
                 let reports: Vec<_> = selection
                     .resolve(&actx)
@@ -348,7 +395,9 @@ fn run(cli: Cli) -> Result<bool> {
                     println!("{}", serde_json::to_string_pretty(&reports)?);
                 } else {
                     if reports.is_empty() {
-                        println!("No supported agents detected (pass `--all` or `--only <agent>` to configure anyway).");
+                        println!(
+                            "No supported agents detected (pass `--all` or `--only <agent>` to configure anyway)."
+                        );
                     } else {
                         println!("Configured {} agent(s):", reports.len());
                         for r in &reports {
@@ -357,9 +406,10 @@ fn run(cli: Cli) -> Result<bool> {
                                 "  - {} [{}]: {} MCP file(s), {} skill dir(s)",
                                 r.id,
                                 status,
-                                r.mcp.len(),
-                                r.skills.len()
+                                r.mcp.iter().filter(|m| m.is_configured()).count(),
+                                r.skills.iter().filter(|s| !s.skipped && s.error.is_none()).count()
                             );
+                            print_backups(r);
                             for err in &r.errors {
                                 eprintln!("    error ({}): {err}", r.id);
                             }
@@ -368,13 +418,24 @@ fn run(cli: Cli) -> Result<bool> {
                 }
                 Ok(all_ok)
             }
-            AgentAction::Remove { only, all, yes: _ } => {
+            AgentAction::Remove {
+                only,
+                all,
+                yes: _,
+                force,
+            } => {
                 let actx = AgentContext::new(&env_mode, layout, exe)?;
                 let selection = Selection::from_flags(parse_agent_list(&only)?, all);
                 let reports: Vec<_> = selection
                     .resolve(&actx)
                     .into_iter()
-                    .map(|id| remove_agent(&actx, id, RemoveOptions::default()))
+                    .map(|id| {
+                        let opts = RemoveOptions {
+                            only_this_install: false,
+                            force,
+                        };
+                        remove_agent(&actx, id, opts)
+                    })
                     .collect();
                 let all_ok = reports.iter().all(|r| r.ok);
                 if cli.json {
@@ -382,6 +443,13 @@ fn run(cli: Cli) -> Result<bool> {
                 } else {
                     println!("Cleaned {} agent(s).", reports.len());
                     for r in &reports {
+                        for m in r.mcp.iter().filter(|m| m.action == Action::Kept) {
+                            println!(
+                                "  kept: the `anvil` MCP entry in {} is another program (--force removes it)",
+                                m.path.display()
+                            );
+                        }
+                        print_backups(r);
                         for err in &r.errors {
                             eprintln!("  error ({}): {err}", r.id);
                         }
@@ -443,6 +511,7 @@ fn run(cli: Cli) -> Result<bool> {
                     force_all_targets: all,
                     skip_skills: false,
                     skip_mcp: true,
+                    force: false,
                 };
                 let reports: Vec<_> = selection
                     .resolve(&actx)
@@ -455,6 +524,7 @@ fn run(cli: Cli) -> Result<bool> {
                 } else {
                     println!("Synced skills for {} agent(s).", reports.len());
                     for r in &reports {
+                        print_backups(r);
                         for err in &r.errors {
                             eprintln!("  error ({}): {err}", r.id);
                         }

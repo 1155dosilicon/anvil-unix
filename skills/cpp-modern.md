@@ -4,38 +4,38 @@ title: Modern C++ (C++20/23) with Clang/GCC on Linux/Unix
 description: Build, lint, sanitize and debug C++20/23 on Linux/Unix with `anvil-unix` (Clang++, libstdc++, sanitizers, clang-tidy, clangd and LLDB).
 ---
 
-## MCP workflow (prefer over shell)
+## Workflow
 
-1. **Single file(s) / Projects**: `cc_build(files: ["main.cpp"], extra_args: ["-std=c++20"])`
-   (or `-std=c++23`, `compiler: "clang" | "gcc"`, `sanitizers: ["address", "undefined"]`).
-   Injects `-Wall -Wextra -g` and fix-its automatically and returns `output`.
-   Omit `files` for CMake, Meson, or Makefile projects (`cmake-ninja-debug` skill).
-2. **Lint / format**: `cc_lint_format(tool: "clang-format" | "clang-tidy", mode: "check" | "fix", files: [...])`.
-   `clang-tidy` auto-finds `compile_commands.json` (`build/`, `build-san/`, `builddir/`)
-   and uses Anvil default checks when `.clang-tidy` is absent.
-3. **Test / run / debug**: `cc_test`, `run_program` (supports `env`, `stdin`,
-   `runner: "direct" | "valgrind" | "strace"`), `debug_run` (LLDB/GDB backtrace,
-   `variables`, `stdin`, `env`, `breakpoints`, `unresolved_breakpoints`).
-4. **LSP navigation**: use `symbol` on `line` instead of counting `col`;
-   `lsp_implementation` finds virtual overrides, `lsp_type_definition` resolves
-   `auto` types, and `lsp_call_hierarchy` traces callers/callees.
+1. **Build**: `cc_build(files: ["main.cpp"], extra_args: ["-std=c++20"])` for loose
+   files; omit `files` for a CMake, Meson or Make project (see `cmake-ninja-debug`).
+   Loose files get `-Wall -Wextra -g`; the program's path is in `output`.
+2. **Test**: `cc_test()` builds and runs CTest, Meson or Make tests.
+3. **Sanitize**: `sanitizers: ["address", "undefined"]` on `cc_build` or `cc_test`.
+   Projects then build in `build-san/`, apart from the normal build. Run the
+   program with `run_program`: findings are reported even when it exits with 0.
+4. **Lint / format**: `cc_lint_format(tool: "clang-tidy", files: ["main.cpp"])` or
+   `tool: "clang-format"`; `mode: "fix"` rewrites the files.
+5. **Debug**: `debug_run(program: "./main", breakpoints: ["main.cpp:42"])`.
 
-## Linux/Unix C++ practices & gotchas
+## Navigation
 
-- **Dynamic linking is standard on Linux**: executables dynamically link
-  `libstdc++` and `glibc` by default (unlike Windows standalone `.exe`
-  packaging). Only pass `static_link: true` (`-static`) when explicitly
-  building a static binary and never combine `-static` with sanitizers.
-- **Explicit standard headers**: include every header you directly use
-  (`<string>`, `<vector>`, `<algorithm>`, `<memory>`, `<cstdint>`, `<format>`)
-  instead of relying on transitive includes between GCC/Clang releases.
-- **Sanitizers**: pass `sanitizers: ["address", "undefined"]` to `cc_build` /
-  `cc_test` (routes CMake/Meson builds to `build-san/` automatically), then run
-  via `run_program` (ASan/UBSan summaries are extracted even on exit 0; pass
-  `env: {"ASAN_OPTIONS": "..."}` as needed).
-- **clangd**: `cc_build` generates `compile_commands.json` and refreshes
-  `clangd` automatically when configured/reconfigured. Missing header errors in
-  `clangd` usually mean an include directory is missing from `CMakeLists.txt`
-  or `meson.build`.
-- **Template errors**: fix the first error first; inspect `in instantiation of`
-  / `note: candidate` (pass `-ftemplate-backtrace-limit=0` if truncated).
+Pass `symbol` and `line` rather than `col`. `lsp_implementation` finds overrides of
+a virtual method, `lsp_type_definition` the type behind `auto`, and
+`lsp_call_hierarchy` the callers.
+
+clangd only knows the whole project once `compile_commands.json` exists: run
+`cc_build` first. "File not found" for a header that does compile means that
+clangd has no flags for that file.
+
+## Practices & gotchas
+
+- Executables link `libstdc++` and `glibc` dynamically. Use `static_link: true`
+  only when you need a static binary, never with sanitizers.
+- Include every standard header you use (`<string>`, `<vector>`, `<algorithm>`,
+  `<memory>`, `<cstdint>`, `<format>`): transitive includes change between GCC
+  and Clang releases.
+- `<format>` needs GCC 13 or newer, `<print>` GCC 14 or newer (Clang normally
+  uses the installed libstdc++, so the same limits apply).
+- Template errors: fix the first one, and look in its `notes` for the line of
+  your own code that caused the instantiation. `-ftemplate-backtrace-limit=0`
+  shows the whole chain.

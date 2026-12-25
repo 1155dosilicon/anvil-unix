@@ -3,13 +3,16 @@
 //! LSP positions count UTF-16 code units from 0; everything returned to agents is
 //! 1-based (see [`EditItem`]).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::error::{LspError, Result};
+use crate::types::{identifier_around, is_ident_char};
 use crate::uri::uri_to_path;
 
 /// One text edit in LSP coordinates (0-based line, UTF-16 character).
@@ -207,6 +210,169 @@ pub fn apply_text_edits(text: &str, edits: &[RawEdit]) -> Result<String> {
     Ok(out)
 }
 
+/// Byte ranges of `edits` in `text` (a leading BOM is not part of the coordinates).
+pub(crate) fn edit_spans(text: &str, edits: &[RawEdit]) -> Vec<(usize, usize)> {
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let bom = text.len() - body.len();
+    let starts = line_starts(body);
+    edits
+        .iter()
+        .map(|e| {
+            let a = byte_offset(body, &starts, e.start_line, e.start_char);
+            let b = byte_offset(body, &starts, e.end_line, e.end_char);
+            (bom + a.min(b), bom + a.max(b))
+        })
+        .collect()
+}
+
+/// Merge edits that reach the same file through different paths (symbolic links): the server
+/// lists such a file once per path, and applying both lists would edit it twice.
+pub fn merge_aliases(changes: Vec<Change>) -> Vec<Change> {
+    let mut out: Vec<Change> = Vec::new();
+    // Canonical path -> index in `out`; valid until a structural change moves files around.
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for change in changes {
+        let Change::Edit { file, edits } = change else {
+            index.clear();
+            out.push(change);
+            continue;
+        };
+        let key = comparable(&file);
+        let earlier = key.as_ref().and_then(|k| index.get(k)).copied();
+        match earlier.and_then(|i| out.get_mut(i)) {
+            Some(Change::Edit {
+                file: kept,
+                edits: into,
+            }) => {
+                let known = into.len();
+                for e in edits {
+                    // Repeated insertions in one list are legitimate; across aliases they are copies.
+                    if !into[..known].contains(&e) {
+                        into.push(e);
+                    }
+                }
+                // Prefer the real path over a link.
+                if key.as_deref().is_some_and(|k| Path::new(k) == file) {
+                    *kept = file;
+                }
+            }
+            _ => {
+                if let Some(k) = key {
+                    index.insert(k, out.len());
+                }
+                out.push(Change::Edit { file, edits });
+            }
+        }
+    }
+    out
+}
+
+/// Proof required from every edit of a rename: the text it replaces on disk is the old name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameCheck {
+    /// Old identifier, without `r#`.
+    pub old: String,
+}
+
+impl RenameCheck {
+    /// Check `edits` against `text`, the current content of `file`.
+    fn verify(&self, file: &Path, text: &str, edits: &[RawEdit]) -> std::result::Result<(), String> {
+        let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let starts = line_starts(body);
+        for e in edits {
+            let found = match (
+                exact_offset(body, &starts, e.start_line, e.start_char),
+                exact_offset(body, &starts, e.end_line, e.end_char),
+            ) {
+                (Some(a), Some(b)) if a == b => {
+                    // Rust field shorthand (`S { x }` -> `S { x: y }`) and `use a::X as Y`
+                    // insert text right before or after the name.
+                    let inside = body[..a].chars().next_back().is_some_and(is_ident_char)
+                        && body[a..].chars().next().is_some_and(is_ident_char);
+                    if !inside && identifier_around(body, a) == Some(self.old.as_str()) {
+                        continue;
+                    }
+                    String::new()
+                }
+                (Some(a), Some(b)) if a < b => {
+                    let whole = |i: usize| {
+                        !body[..i].chars().next_back().is_some_and(is_ident_char)
+                            && !body[i + self.old.len()..].chars().next().is_some_and(is_ident_char)
+                    };
+                    if body[a..b].match_indices(self.old.as_str()).any(|(i, _)| whole(a + i)) {
+                        continue;
+                    }
+                    body[a..b].chars().take(40).collect()
+                }
+                _ => "<past the end>".to_string(),
+            };
+            return Err(format!(
+                "the language server wants to replace `{found}` at {}:{}:{}, which is not `{}` (its view of the file is out of date)",
+                file.display(),
+                e.start_line.saturating_add(1),
+                e.start_char.saturating_add(1),
+                self.old
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Like [`byte_offset`], but `None` when the position does not exist.
+fn exact_offset(text: &str, line_starts: &[usize], line: u32, character: u32) -> Option<usize> {
+    let start = *line_starts.get(line as usize)?;
+    let line_text = text[start..].split('\n').next()?;
+    let mut units = 0u32;
+    for (i, ch) in line_text.char_indices() {
+        if units >= character {
+            return (units == character).then_some(start + i);
+        }
+        units += ch.len_utf16() as u32;
+    }
+    (units == character).then_some(start + line_text.len())
+}
+
+/// Check a rename plan against the files on disk without writing anything.
+pub fn verify_rename(changes: &[Change], check: &RenameCheck) -> Result<()> {
+    // Files moved earlier in the plan are still at their old path.
+    let mut moved: HashMap<&Path, &Path> = HashMap::new();
+    for c in changes {
+        match c {
+            Change::Rename { from, to, .. } => {
+                moved.insert(to, from);
+            }
+            Change::Edit { file, edits } => {
+                let on_disk = moved.get(file.as_path()).copied().unwrap_or(file);
+                check
+                    .verify(file, &read_utf8(on_disk)?, edits)
+                    .map_err(|e| LspError::Edit(format!("{e}; nothing was changed")))?;
+            }
+            Change::Create { .. } | Change::Delete { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+/// Files a plan edits in place.
+pub fn edited_files(changes: &[Change]) -> impl Iterator<Item = &Path> {
+    changes.iter().filter_map(|c| match c {
+        Change::Edit { file, .. } => Some(file.as_path()),
+        _ => None,
+    })
+}
+
+fn read_utf8(file: &Path) -> Result<String> {
+    let bytes = std::fs::read(file).map_err(|e| {
+        LspError::Edit(if e.kind() == std::io::ErrorKind::NotFound {
+            format!("cannot edit missing file: {} (nothing was changed)", file.display())
+        } else {
+            format!("cannot read {}: {e}; nothing was changed", file.display())
+        })
+    })?;
+    String::from_utf8(bytes)
+        .map_err(|_| LspError::Edit(format!("{} is not valid UTF-8; nothing was changed", file.display())))
+}
+
 /// 1-based, agent-facing view of a planned change's edits.
 pub fn edit_items(changes: &[Change]) -> Vec<EditItem> {
     let mut items = Vec::new();
@@ -302,15 +468,13 @@ impl EditPolicy {
             return false;
         };
         self.roots.iter().any(|r| {
-            comparable(r)
-                .filter(|r| !r.is_empty())
-                .is_some_and(|r| {
-                    if r == "/" {
-                        p.starts_with('/') && p.len() > 1
-                    } else {
-                        p.starts_with(&format!("{r}/"))
-                    }
-                })
+            comparable(r).filter(|r| !r.is_empty()).is_some_and(|r| {
+                if r == "/" {
+                    p.starts_with('/') && p.len() > 1
+                } else {
+                    p.starts_with(&format!("{r}/"))
+                }
+            })
         })
     }
 
@@ -346,7 +510,7 @@ pub fn project_roots(root: &Path) -> Vec<PathBuf> {
 /// Canonical, separator-normalized POSIX absolute form of `path` with symlinks in its
 /// existing part resolved (so `..`, symlinks, dangling links, and `/` cannot sneak
 /// out of a root). Returns `None` (fail closed) if the path cannot be safely resolved.
-fn comparable(path: &Path) -> Option<String> {
+pub(crate) fn comparable(path: &Path) -> Option<String> {
     let abs = std::path::absolute(path).ok()?;
     let mut existing = abs.as_path();
     let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
@@ -390,8 +554,13 @@ fn finish_comparable(mut resolved: PathBuf, rest: &[&std::ffi::OsStr]) -> Option
 /// on files that already exist and directory deletions are validated before anything
 /// is written, so a malformed or out-of-bounds edit (overlapping ranges, a file
 /// outside the workspace, a delete of a non-empty directory not allowed) leaves all
-/// files untouched.
+/// files untouched. A failure while writing undoes what was already written.
 pub fn apply_changes(changes: &[Change], policy: &EditPolicy) -> Result<Vec<FileChange>> {
+    apply_checked(changes, policy, None)
+}
+
+/// [`apply_changes`], refusing text edits that do not replace the name given in `check`.
+pub fn apply_checked(changes: &[Change], policy: &EditPolicy, check: Option<&RenameCheck>) -> Result<Vec<FileChange>> {
     for c in changes {
         match c {
             Change::Edit { file, .. } | Change::Create { file, .. } | Change::Delete { file, .. } => {
@@ -424,8 +593,12 @@ pub fn apply_changes(changes: &[Change], policy: &EditPolicy) -> Result<Vec<File
                             file.display()
                         )));
                     }
-                    let text = std::fs::read_to_string(file)?;
+                    let text = read_utf8(file)?;
                     apply_text_edits(&text, edits)?;
+                    // Opening for writing changes nothing, and fails now rather than halfway.
+                    std::fs::File::options().write(true).open(file).map_err(|e| {
+                        LspError::Edit(format!("cannot write {}: {e}; nothing was changed", file.display()))
+                    })?;
                 }
             }
             Change::Create { file, .. } => {
@@ -481,52 +654,213 @@ pub fn apply_changes(changes: &[Change], policy: &EditPolicy) -> Result<Vec<File
             }
         }
     }
-    for c in changes {
-        match c {
-            Change::Edit { file, edits } => {
-                let text = std::fs::read_to_string(file)?;
-                std::fs::write(file, apply_text_edits(&text, edits)?)?;
-            }
-            Change::Create { file, overwrite } => {
-                if *overwrite || !file.exists() {
-                    if let Some(parent) = file.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::write(file, "")?;
-                }
-            }
-            Change::Rename { from, to, overwrite } => {
-                if to.exists() && !overwrite {
-                    return Err(LspError::Edit(format!("rename target exists: {}", to.display())));
-                }
-                if let Some(parent) = to.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::rename(from, to)?;
-            }
-            Change::Delete { file, recursive } => {
-                let is_link = is_link(file);
-                if file.is_dir() && !is_link {
-                    if *recursive {
-                        std::fs::remove_dir_all(file)?;
-                    } else {
-                        std::fs::remove_dir(file)?;
-                    }
-                } else if is_link {
-                    // A link is removed itself, never what it points to.
-                    std::fs::remove_file(file).or_else(|_| std::fs::remove_dir(file))?;
-                } else if file.exists() {
-                    std::fs::remove_file(file)?;
-                }
+    let mut journal = Journal::default();
+    match journal.run(changes, check) {
+        Ok(()) => {
+            journal.commit();
+            Ok(describe_changes(changes))
+        }
+        Err(e) => Err(LspError::Edit(match journal.roll_back() {
+            failed if failed.is_empty() => format!("{e}; nothing was changed"),
+            failed => format!("{e}; these files could NOT be restored: {}", failed.join(", ")),
+        })),
+    }
+}
+
+/// How to take back one step of [`apply_changes`].
+enum Undo {
+    Content { file: PathBuf, bytes: Vec<u8> },
+    Created(PathBuf),
+    CreatedDir(PathBuf),
+    Moved { from: PathBuf, to: PathBuf },
+}
+
+/// New content for an existing file, ready to be put in place.
+struct Staged {
+    target: PathBuf,
+    old: Vec<u8>,
+    new: Vec<u8>,
+    /// `None`: the file must be written in place to keep its hard links or owner.
+    temp: Option<tempfile::TempPath>,
+}
+
+/// Steps already done, so a failure halfway leaves the project as it was.
+#[derive(Default)]
+struct Journal {
+    undo: Vec<Undo>,
+    /// Deleted or overwritten files, kept aside until everything succeeded.
+    trash: Vec<PathBuf>,
+}
+
+fn io_error(what: &str, path: &Path, e: &std::io::Error) -> String {
+    format!("cannot {what} {}: {e}", path.display())
+}
+
+fn stage(file: &Path, edits: &[RawEdit], check: Option<&RenameCheck>) -> std::result::Result<Staged, String> {
+    let write_error = |e: std::io::Error| io_error("write", file, &e);
+    // The link stays a link: its target is replaced.
+    let target = std::fs::canonicalize(file).map_err(write_error)?;
+    let old = std::fs::read(&target).map_err(|e| io_error("read", file, &e))?;
+    let text = std::str::from_utf8(&old).map_err(|_| format!("{} is not valid UTF-8", file.display()))?;
+    if let Some(check) = check {
+        check.verify(file, text, edits)?;
+    }
+    let new = apply_text_edits(text, edits).map_err(|e| e.to_string())?.into_bytes();
+    std::fs::File::options()
+        .write(true)
+        .open(&target)
+        .map_err(write_error)?;
+    let meta = std::fs::metadata(&target).map_err(write_error)?;
+    let dir = target.parent().unwrap_or(Path::new("/"));
+    let mut temp = None;
+    if meta.nlink() == 1 {
+        // An unwritable directory with a writable file is fine: write in place.
+        if let Ok(mut tmp) = tempfile::Builder::new().prefix(".anvil-tmp-").tempfile_in(dir) {
+            tmp.write_all(&new).map_err(write_error)?;
+            tmp.as_file().set_permissions(meta.permissions()).map_err(write_error)?;
+            let same_owner = tmp
+                .as_file()
+                .metadata()
+                .is_ok_and(|m| (m.uid(), m.gid()) == (meta.uid(), meta.gid()));
+            if same_owner {
+                temp = Some(tmp.into_temp_path());
             }
         }
     }
-    Ok(describe_changes(changes))
+    Ok(Staged { target, old, new, temp })
+}
+
+impl Journal {
+    fn run(&mut self, changes: &[Change], check: Option<&RenameCheck>) -> std::result::Result<(), String> {
+        // Plain edits (every rename that moves no file) are all prepared before the first write.
+        if changes.iter().all(|c| matches!(c, Change::Edit { .. })) {
+            let mut staged = Vec::with_capacity(changes.len());
+            for c in changes {
+                if let Change::Edit { file, edits } = c {
+                    staged.push(stage(file, edits, check)?);
+                }
+            }
+            return staged.into_iter().try_for_each(|s| self.write(s));
+        }
+        for c in changes {
+            match c {
+                Change::Edit { file, edits } => self.write(stage(file, edits, check)?)?,
+                Change::Create { file, overwrite } => {
+                    if *overwrite || !file.exists() {
+                        self.create_parent(file)?;
+                        if file.exists() {
+                            self.set_aside(file)?;
+                        }
+                        std::fs::write(file, "").map_err(|e| io_error("create", file, &e))?;
+                        self.undo.push(Undo::Created(file.clone()));
+                    }
+                }
+                Change::Rename { from, to, overwrite } => {
+                    let same = comparable(from) == comparable(to);
+                    if to.exists() && !same {
+                        if !overwrite {
+                            return Err(format!("rename target exists: {}", to.display()));
+                        }
+                        self.set_aside(to)?;
+                    }
+                    self.create_parent(to)?;
+                    self.move_file(from, to)?;
+                }
+                Change::Delete { file, .. } => {
+                    if std::fs::symlink_metadata(file).is_ok() {
+                        self.set_aside(file)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, staged: Staged) -> std::result::Result<(), String> {
+        let Staged { target, old, new, temp } = staged;
+        let result = match temp {
+            Some(temp) => {
+                let done = temp.persist(&target).map_err(|e| e.error);
+                if done.is_ok() {
+                    self.undo.push(Undo::Content {
+                        file: target.clone(),
+                        bytes: old,
+                    });
+                }
+                done
+            }
+            None => {
+                self.undo.push(Undo::Content {
+                    file: target.clone(),
+                    bytes: old,
+                });
+                std::fs::write(&target, new)
+            }
+        };
+        result.map_err(|e| io_error("write", &target, &e))
+    }
+
+    fn create_parent(&mut self, file: &Path) -> std::result::Result<(), String> {
+        let Some(parent) = file.parent() else { return Ok(()) };
+        let mut missing: Vec<&Path> = parent.ancestors().take_while(|d| !d.exists()).collect();
+        while let Some(dir) = missing.pop() {
+            std::fs::create_dir(dir).map_err(|e| io_error("create", dir, &e))?;
+            self.undo.push(Undo::CreatedDir(dir.to_path_buf()));
+        }
+        Ok(())
+    }
+
+    fn move_file(&mut self, from: &Path, to: &Path) -> std::result::Result<(), String> {
+        std::fs::rename(from, to).map_err(|e| io_error("move", from, &e))?;
+        self.undo.push(Undo::Moved {
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+        });
+        Ok(())
+    }
+
+    /// Take `file` (or a directory, or a link itself) out of the way until [`Self::commit`].
+    fn set_aside(&mut self, file: &Path) -> std::result::Result<(), String> {
+        let dir = file.parent().unwrap_or(Path::new("/"));
+        let slot = tempfile::Builder::new()
+            .prefix(".anvil-old-")
+            .tempdir_in(dir)
+            .map_err(|e| io_error("remove", file, &e))?
+            .keep();
+        self.undo.push(Undo::CreatedDir(slot.clone()));
+        let kept = slot.join("old");
+        self.move_file(file, &kept)?;
+        self.trash.push(slot);
+        Ok(())
+    }
+
+    fn commit(self) {
+        for dir in self.trash {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Undo every step, newest first; returns the paths that could not be restored.
+    fn roll_back(self) -> Vec<String> {
+        let mut failed = Vec::new();
+        for step in self.undo.into_iter().rev() {
+            let (result, path) = match step {
+                Undo::Content { file, bytes } => (std::fs::write(&file, bytes), file),
+                Undo::Created(file) => (std::fs::remove_file(&file), file),
+                Undo::CreatedDir(dir) => (std::fs::remove_dir(&dir), dir),
+                Undo::Moved { from, to } => (std::fs::rename(&to, &from), from),
+            };
+            if result.is_err() {
+                failed.push(path.display().to_string());
+            }
+        }
+        failed
+    }
 }
 
 /// Plan + apply a raw `WorkspaceEdit`.
 pub fn apply_workspace_edit(edit: &Value, policy: &EditPolicy) -> Result<Vec<FileChange>> {
-    apply_changes(&plan_workspace_edit(edit)?, policy)
+    apply_changes(&merge_aliases(plan_workspace_edit(edit)?), policy)
 }
 
 /// Files whose content a set of changes touches (for re-syncing open documents).
@@ -745,5 +1079,146 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
         assert_eq!(project_roots(&sub), vec![sub.clone(), tmp.path().to_path_buf()]);
         assert_eq!(project_roots(tmp.path()), vec![tmp.path().to_path_buf()]);
+    }
+
+    fn replace(file: &Path, at: (u32, u32, u32), new: &str) -> Change {
+        Change::Edit {
+            file: file.to_path_buf(),
+            edits: vec![e(at.0, at.1, at.0, at.2, new)],
+        }
+    }
+
+    #[test]
+    fn a_file_reached_through_a_link_is_edited_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", root.join("lib")).unwrap();
+        let real = root.join("real/util.c");
+        std::fs::write(&real, "int util(int a){return a;}\n").unwrap();
+        let plan = merge_aliases(vec![
+            replace(&root.join("lib/util.c"), (0, 4, 8), "utilidade"),
+            replace(&real, (0, 4, 8), "utilidade"),
+        ]);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(edited_files(&plan).next(), Some(real.as_path()));
+        let changes = apply_changes(&plan, &EditPolicy::requested(vec![root.clone()])).unwrap();
+        assert_eq!((changes.len(), changes[0].edits), (1, 1));
+        assert_eq!(
+            std::fs::read_to_string(&real).unwrap(),
+            "int utilidade(int a){return a;}\n"
+        );
+    }
+
+    #[test]
+    fn rename_edits_must_replace_the_old_name() {
+        let check = RenameCheck { old: "x".into() };
+        let f = Path::new("a.rs");
+        let text = "let é = S { x };\nr#x + x_y;\nfn m(&x) {}\n";
+        // Plain use, both shorthand forms, raw identifier, `&self`-like span.
+        for ok in [
+            e(0, 12, 0, 13, "y"),
+            e(0, 12, 0, 12, "y: "),
+            e(0, 13, 0, 13, ": y"),
+            e(1, 0, 1, 3, "y"),
+            e(1, 2, 1, 3, "y"),
+            e(2, 5, 2, 7, "this: &Self"),
+        ] {
+            check
+                .verify(f, text, std::slice::from_ref(&ok))
+                .unwrap_or_else(|err| panic!("{ok:?}: {err}"));
+        }
+        for bad in [
+            e(0, 11, 0, 12, "y"),
+            e(0, 4, 0, 4, "y"),
+            e(1, 6, 1, 7, "y"),
+            e(1, 6, 1, 9, "y"),
+            e(0, 99, 0, 100, "y"),
+            e(9, 0, 9, 1, "y"),
+        ] {
+            assert!(check.verify(f, text, std::slice::from_ref(&bad)).is_err(), "{bad:?}");
+        }
+        // One column off (a server that counts the byte order mark): inside the name.
+        let long = RenameCheck { old: "nome".into() };
+        assert!(long.verify(f, "P { nome }", &[e(0, 4, 0, 4, "y: ")]).is_ok());
+        assert!(long.verify(f, "P { nome }", &[e(0, 5, 0, 5, "y: ")]).is_err());
+    }
+
+    #[test]
+    fn stale_renames_are_refused_before_any_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a.rs"), tmp.path().join("b.rs"));
+        std::fs::write(&a, "fn soma() {}\n").unwrap();
+        std::fs::write(&b, "// new line\nsoma();\n").unwrap();
+        let plan = [replace(&a, (0, 3, 7), "add"), replace(&b, (0, 0, 4), "add")];
+        let check = RenameCheck { old: "soma".into() };
+        assert!(verify_rename(&plan, &check).is_err());
+        let policy = EditPolicy::requested(vec![tmp.path().to_path_buf()]);
+        let err = apply_checked(&plan, &policy, Some(&check)).unwrap_err().to_string();
+        assert!(err.contains("`// n`") && err.contains("nothing was changed"), "{err}");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "fn soma() {}\n");
+    }
+
+    #[test]
+    fn writes_are_all_or_nothing_and_keep_modes_and_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let read = |n: &str| std::fs::read_to_string(root.join(n)).unwrap();
+        for n in ["a.c", "b.c", "c.c"] {
+            std::fs::write(root.join(n), "old;\n").unwrap();
+        }
+        std::os::unix::fs::symlink("a.c", root.join("link.c")).unwrap();
+        std::fs::hard_link(root.join("b.c"), root.join("hard.c")).unwrap();
+        mode(&root.join("a.c"), 0o750);
+        mode(&root.join("c.c"), 0o444);
+        let policy = EditPolicy::requested(vec![root.to_path_buf()]);
+        let edit = |n: &str| replace(&root.join(n), (0, 0, 3), "new");
+        let is_root = std::fs::File::options().write(true).open(root.join("c.c")).is_ok();
+        if !is_root {
+            let err = apply_changes(&[edit("a.c"), edit("b.c"), edit("c.c")], &policy)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("c.c") && err.contains("nothing was changed"), "{err}");
+            assert_eq!((read("a.c"), read("b.c")), ("old;\n".into(), "old;\n".into()));
+
+            // A step that only fails halfway is undone, created directories and deletions included.
+            std::fs::create_dir(root.join("ro")).unwrap();
+            mode(&root.join("ro"), 0o555);
+            let plan = [
+                edit("a.c"),
+                Change::Delete {
+                    file: root.join("link.c"),
+                    recursive: false,
+                },
+                Change::Create {
+                    file: root.join("sub/new.c"),
+                    overwrite: false,
+                },
+                Change::Rename {
+                    from: root.join("b.c"),
+                    to: root.join("ro/b.c"),
+                    overwrite: false,
+                },
+            ];
+            let err = apply_changes(&plan, &policy).unwrap_err().to_string();
+            assert!(err.contains("b.c") && err.contains("nothing was changed"), "{err}");
+            assert_eq!(read("a.c"), "old;\n");
+            assert!(is_link(&root.join("link.c")) && !root.join("sub").exists());
+        }
+
+        apply_changes(&[edit("link.c"), edit("b.c")], &policy).unwrap();
+        assert_eq!((read("a.c"), read("hard.c")), ("new;\n".into(), "new;\n".into()));
+        assert!(is_link(&root.join("link.c")));
+        assert_eq!(
+            std::fs::metadata(root.join("a.c")).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+        let stray = std::fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .any(|f| f.file_name().to_string_lossy().starts_with(".anvil"));
+        assert!(!stray, "temporary files are removed");
     }
 }

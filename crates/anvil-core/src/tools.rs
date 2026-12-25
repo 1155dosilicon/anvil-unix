@@ -98,10 +98,6 @@ pub fn tool_env_vars() -> Vec<(String, String)> {
     if let Some(s) = path.to_str() {
         vars.push(("PATH".to_string(), s.to_string()));
     }
-    // Keep legacy CMakeLists.txt (< 3.5) working under CMake 4 unless caller overrides it.
-    if std::env::var_os("CMAKE_POLICY_VERSION_MINIMUM").is_none() {
-        vars.push(("CMAKE_POLICY_VERSION_MINIMUM".to_string(), "3.5".to_string()));
-    }
     vars
 }
 

@@ -5,6 +5,7 @@ pub mod envmode;
 pub mod error;
 pub mod paths;
 pub mod process;
+mod supervisor;
 pub mod tools;
 
 pub use envmode::{EnvMode, ENV_SANDBOX_VAR};

@@ -4,47 +4,62 @@ title: Anvil Unix Toolkit
 description: Use `anvil-unix` on Linux/Unix (system Clang/LLVM, GCC, Rust, CMake, CTest, Ninja, NASM, clangd, rust-analyzer, lldb) - rules, MCP workflow, verification and agent setup.
 ---
 
-`anvil-unix` provides a unified MCP server (`anvil-unix mcp`) and LSP bridge
-over your native Linux/Unix system toolchains (`clang`, `clang++`, `gcc`,
-`g++`, `cargo`, `rustc`, `cmake`, `ctest`, `ninja`, `make`, `meson`, `nasm`,
-`as`, `ld.lld`, `mold`, `lldb`, `rust-lldb`, `gdb`, `rust-gdb`, `clang-format`,
-`clang-tidy`, `clangd`, `rust-analyzer`, `valgrind`, `strace`).
+`anvil-unix mcp` exposes the compilers, debuggers and language servers already
+installed on this machine. It adds structure (diagnostics, test failures, crash
+causes, semantic queries); it does not replace the shell.
 
-## Rules (read before coding)
+## Which one to use
 
-- **Prefer MCP tools over raw shell commands** for building, testing, linting,
-  running and debugging (`rust_cargo`, `cc_build`, `cc_test`, `cc_lint_format`,
-  `run_program`, `debug_run`, `lsp_*`): they return compact `summary`,
-  structured 1-based `diagnostics` (with `fixes`), POSIX signal crash decoding,
-  Valgrind/strace summaries (`run_program(runner: "valgrind" | "strace")`),
-  custom `env` vars, and built executable paths (`output`/`executables`),
-  omitting raw stdout/stderr unless needed (`verbose: true` restores raw output,
-  `command` and full transcripts). Check `tools/list` for exact parameters.
-- **LSP vs text search**: use fast local `grep`/`rg` for plain text lookups;
-  use `lsp_*` for types, `expand_macro`, semantic definitions, implementations
-  (`lsp_implementation`), type definitions (`lsp_type_definition`), references
-  (with source `snippet`s), call hierarchy (`lsp_call_hierarchy`), code actions
-  and `lsp_rename`. Pass `symbol` on `line` instead of counting `col`. Read-only
-  LSP calls execute concurrently. If an LSP call returns `indexing` or
-  `complete: false`, call it again.
-- **System toolchains**: `anvil-unix` uses the host system compilers and
-  `rustup`/Cargo installation directly (automatically ensuring `~/.cargo/bin`
-  and `~/.local/bin` are on `PATH`, setting `CMAKE_POLICY_VERSION_MINIMUM=3.5`
-  for legacy CMake projects under CMake 4, and refreshing `clangd` automatically
-  when `cc_build` generates or updates `compile_commands.json`).
-- **Task guides**: read `rust-systems`, `c-modern`, `cpp-modern`, or
-  `cmake-ninja-debug` for language and Linux/Unix debugging workflows.
+| Task | Use |
+|---|---|
+| Types, definitions, references, callers, rename | `lsp_*` |
+| Build or test and get errors, fixes and failures as data | `rust_cargo`, `cc_build`, `cc_test` |
+| Sanitizers, memory errors, failed syscalls | `cc_build(sanitizers: [...])`, `run_program(runner: "valgrind" \| "strace")` |
+| Crash, hang or wrong value | `debug_run` |
+| Text search | shell: `rg` |
+| Run a program and look at, filter or save its output | shell: `./prog \| tail -20`, `> out.txt` |
+| `cargo add`, `cargo bench`, `git`, installers | shell |
 
-## CLI health & agent setup
+## Reading answers
 
-Always pass `--json` (single JSON document on stdout, warnings on stderr) when
-invoked by an agent:
+- `summary` first, then `diagnostics` (errors first) or `tests.failures`.
+- Nothing is cut silently: look for `*_omitted`, `truncated` and
+  `response_truncated`. `verbose: true` returns more, still up to a limit.
+- Unknown or mistyped parameters are errors and nothing runs.
+- Zero tests run is a failure: check the filter or the test registration.
+- Lines and columns are 1-based. LSP columns count UTF-16 units; compiler
+  columns count bytes or characters. They differ on lines with accents or
+  emoji, so pass `symbol` (plus `line`) to `lsp_*` instead of copying a `col`.
+- `indexing` or `complete: false`: call again in a few seconds.
+- `stale_risk`: the read was answered while an earlier build or run was still
+  going. Repeat it if that run changes sources or build files.
+
+## Editing through the server
+
+- `lsp_rename` writes by default; `apply: false` (or `dry_run: true`) previews.
+  It refuses when the result could be incomplete. Build afterwards: names inside
+  macros, strings and comments are not renamed.
+- A clean `lsp_diagnostics` does not prove that the project compiles; a build does.
+
+## Untrusted code
+
+Building, testing and running execute project code. So does rust-analyzer: it
+runs build scripts and proc-macros even for `lsp_hover`. Start the server with
+`ANVIL_UNTRUSTED=1` in its environment to turn that off (macro-generated items
+and compiler errors are then missing). It is not a sandbox: use a container.
+
+## CLI
 
 ```bash
-anvil-unix doctor --smoke-test --json        # check system compilers + run C/C++/Rust/NASM smoke tests
-anvil-unix agents detect --json              # detected/configured agents (antigravity, claude, codex, siliconflower)
-anvil-unix agents setup --yes --json         # configure MCP + skills (backs up modified files first)
-anvil-unix agents print-config --format json # MCP snippet for other clients
-anvil-unix agents remove --yes --json        # remove only Anvil entries/skills
-anvil-unix skills sync --json                # refresh managed skills across detected agents
+anvil-unix doctor --smoke-test --json        # installed tools + C/C++/Rust/NASM samples
+anvil-unix agents detect --json              # detected and configured agents
+anvil-unix agents setup --yes --json         # register MCP + skills (changed files are backed up)
+anvil-unix agents print-config --format json # snippet for other MCP clients
+anvil-unix agents remove --yes --json        # remove only Anvil's entries and skills
+anvil-unix skills sync --json                # refresh managed skills
 ```
+
+`setup` and `remove` leave an `anvil` entry that belongs to another program
+alone unless `--force` is given.
+
+More: `rust-systems`, `c-modern`, `cpp-modern`, `cmake-ninja-debug`.

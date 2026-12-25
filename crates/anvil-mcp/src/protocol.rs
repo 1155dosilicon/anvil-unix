@@ -1,32 +1,43 @@
 //! MCP JSON-RPC 2.0 over stdio (newline-delimited JSON messages).
 //!
-//! Tool calls run on a worker thread while the main loop keeps reading stdin, so
-//! `notifications/cancelled` can stop a long build and `notifications/progress`
-//! can be streamed back (when the client sends a `progressToken`). Other requests
-//! that arrive during a tool call are answered afterwards, in order (`ping` is
-//! answered at once).
+//! One loop owns the session; tool calls run on worker threads and report back through the
+//! same channel that delivers stdin lines. Requests other than `tools/call` are answered as
+//! soon as they arrive. Tool calls are ordered by [`CallClass`]:
+//!
+//! * `Independent` calls (guides, doctor) never wait for anything.
+//! * `Execute` and `Write` calls run one at a time, after every earlier call that is not
+//!   independent has finished.
+//! * `Read` calls run in parallel. They always wait for earlier `Write` calls. They wait at
+//!   most [`READ_PATIENCE`] for earlier `Execute` calls: a quick build keeps its order, and a
+//!   ten-minute test run does not block every hover. An answer given early says so in
+//!   `stale_risk`.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::toolchain::CallContext;
-use crate::tools::{ToolCallOutcome, ToolRegistry};
+use crate::tools::{CallClass, ToolCallOutcome, ToolRegistry};
 
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 pub const DEFAULT_PROTOCOL_VERSION: &str = SUPPORTED_PROTOCOL_VERSIONS[0];
 
+/// Protocol revision that removed JSON-RPC batches (revisions compare as dates).
+const BATCHES_REMOVED_IN: &str = "2025-06-18";
+
 const SKILL_URI_PREFIX: &str = "anvil://skills/";
 /// Maximum bytes accepted in a single JSON-RPC stdio line (64 MiB).
 const MAX_LINE_BYTES: usize = 64 << 20;
-/// Maximum concurrent read-only `tools/call` executions allowed in flight.
-const MAX_CONCURRENT_READS: usize = 8;
+/// Maximum calls of the same parallel class (reads, independent) in flight.
+const MAX_PARALLEL_CALLS: usize = 8;
+/// How long a read waits for an earlier build or run before going ahead of it.
+const READ_PATIENCE: Duration = Duration::from_secs(1);
 /// How often the idle stdio loop wakes up to evict expired LSP servers.
 const LSP_EVICT_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -35,26 +46,20 @@ const LSP_EVICT_INTERVAL: Duration = Duration::from_secs(60);
 const DISCONNECT_GRACE: Duration = Duration::from_secs(10);
 
 /// Sent in `initialize`: how an agent should drive this server.
-pub const INSTRUCTIONS: &str = "Anvil Unix: native Linux/Unix MCP server over system toolchains (Clang/LLVM, GCC, Rust, CMake/Ninja/CTest, Meson, Make, NASM, LLDB/rust-lldb/GDB, Valgrind, strace, clangd, rust-analyzer). \
-All line/col numbers are 1-based; returned paths are absolute; relative input paths resolve against the workspace. \
-Loop: build with rust_cargo (check/build/test/clippy/doc/fmt) or cc_build (direct Clang/GCC/NASM or auto-detected CMake/Meson/Make; supports `compiler`, `sanitizers`, `env`), lint/format C/C++ with cc_lint_format, test with rust_cargo(test)/cc_test, run with run_program (direct/valgrind/strace + `env`), debug with debug_run (supports `stdin`, `env`, rust-lldb auto-detect, `unresolved_breakpoints`). \
-Read `summary` first, then `diagnostics` (errors prioritized; `label`, `notes`, exact `fixes`) or `tests.failures`. \
-Verbose fields (`command`, raw stdout/stderr, redundant debug transcripts, applied rename edits) are omitted by default (`output_omitted`/`truncated`/`warnings_omitted` flag cuts); pass `verbose: true` to include them. \
-For plain text search use grep/rg; use lsp_* for types, expand_macro, semantic definition/implementation/type_definition/references/call_hierarchy and rename — pass `symbol` on `line` instead of counting `col` (if `indexing` or `complete: false`, call again). Read-only LSP calls run in parallel. Guides: skill_list / skill_read.";
+pub const INSTRUCTIONS: &str = "Linux build, run, debug and code-navigation tools over the installed toolchains. \
+Lines and cols are 1-based; relative paths resolve against `workspace` (default: server cwd). \
+Read `summary`, then `diagnostics` or `tests.failures`. Cuts are reported (`*_omitted`, `truncated`); `verbose: true` returns more. \
+Use the shell for text search and for plain runs you want to pipe or filter. Use these tools for structured errors, sanitizers, valgrind/strace, debugging and semantic queries (lsp_*). \
+In lsp_* pass `symbol`, not `col`: LSP cols count UTF-16 units, compiler cols bytes or characters. \
+On `indexing`, call again; on `complete: false`, read `note`. `stale_risk`: answered before an earlier build or run ended. \
+rust-analyzer runs build scripts and proc-macros: for untrusted code start the server with ANVIL_UNTRUSTED=1. \
+Guides: skill_read.";
 
-type Shared<'a, W> = Arc<Mutex<&'a mut W>>;
-
-fn write_msg<W: Write>(writer: &Mutex<&mut W>, msg: &Value) -> io::Result<()> {
+fn write_msg<W: Write>(writer: &mut W, msg: &Value) -> io::Result<()> {
     let mut encoded = serde_json::to_string(msg).expect("JSON-RPC message serializes");
     encoded.push('\n');
-    let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
-    w.write_all(encoded.as_bytes())?;
-    w.flush()
-}
-
-enum Incoming {
-    Line(String),
-    Oversized,
+    writer.write_all(encoded.as_bytes())?;
+    writer.flush()
 }
 
 fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>, max_bytes: usize) -> io::Result<Option<bool>> {
@@ -89,43 +94,300 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>, max_bytes: u
     }
 }
 
-struct InFlightCall {
+/// Everything the session loop reacts to.
+enum Event {
+    Line(String),
+    Oversized,
+    /// stdin closed (or failed): the client is gone.
+    Eof,
+    Progress {
+        token: Value,
+        progress: u64,
+        message: String,
+    },
+    Done {
+        seq: u64,
+        outcome: ToolCallOutcome,
+    },
+}
+
+struct ToolCall {
     id: Value,
-    cancel: Arc<AtomicBool>,
-    is_read_only: bool,
+    name: String,
+    args: Value,
+    progress_token: Option<Value>,
 }
 
-struct FinishedCall {
+/// A `tools/call` request, or `None` if it is malformed or a notification.
+fn parse_tool_call(msg: &Value) -> Option<ToolCall> {
+    let id = msg.get("id").cloned()?;
+    let params = msg.get("params")?;
+    Some(ToolCall {
+        id,
+        name: params.get("name")?.as_str()?.to_string(),
+        args: params.get("arguments").cloned().unwrap_or_else(|| json!({})),
+        progress_token: params.pointer("/_meta/progressToken").filter(|v| !v.is_null()).cloned(),
+    })
+}
+
+struct QueuedCall {
+    seq: u64,
+    call: ToolCall,
+    class: CallClass,
+    since: Instant,
+    batch: Option<u64>,
+}
+
+struct RunningCall {
+    seq: u64,
     id: Value,
+    name: String,
+    class: CallClass,
     cancel: Arc<AtomicBool>,
-    outcome: ToolCallOutcome,
+    batch: Option<u64>,
+    /// Earlier builds or runs this read did not wait for.
+    overtook: Vec<String>,
 }
 
-struct ProgressEvent {
-    token: Value,
-    progress: u64,
-    message: String,
+/// Responses of a JSON-RPC batch, sent together once every request in it is settled.
+struct Batch {
+    unsettled: usize,
+    responses: Vec<Value>,
 }
 
-/// Extract `requestId` from a `notifications/cancelled` JSON-RPC line.
-fn cancelled_request_id(raw: &str) -> Option<Value> {
-    let msg: Value = serde_json::from_str(raw).ok()?;
-    if msg.get("method").and_then(Value::as_str) != Some("notifications/cancelled") {
-        return None;
+struct Session<'a, W> {
+    registry: &'a ToolRegistry,
+    writer: &'a mut W,
+    queue: VecDeque<QueuedCall>,
+    running: Vec<RunningCall>,
+    batches: HashMap<u64, Batch>,
+    batches_allowed: bool,
+    next_seq: u64,
+}
+
+impl<'a, W: Write> Session<'a, W> {
+    fn new(registry: &'a ToolRegistry, writer: &'a mut W) -> Self {
+        Self {
+            registry,
+            writer,
+            queue: VecDeque::new(),
+            running: Vec::new(),
+            batches: HashMap::new(),
+            batches_allowed: true,
+            next_seq: 0,
+        }
     }
-    msg.pointer("/params/requestId").cloned()
-}
 
-fn cancel_all(in_flight: &[InFlightCall]) {
-    for c in in_flight {
-        c.cancel.store(true, Ordering::Relaxed);
+    fn cancel_all(&mut self) {
+        self.queue.clear();
+        for call in &self.running {
+            call.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Settle one message with its response, if it has one.
+    fn settle(&mut self, batch: Option<u64>, response: Option<Value>) -> io::Result<()> {
+        let Some(key) = batch else {
+            return response.map_or(Ok(()), |r| write_msg(self.writer, &r));
+        };
+        let Some(entry) = self.batches.get_mut(&key) else {
+            return Ok(());
+        };
+        entry.responses.extend(response);
+        entry.unsettled -= 1;
+        if entry.unsettled > 0 {
+            return Ok(());
+        }
+        match self.batches.remove(&key) {
+            Some(b) if !b.responses.is_empty() => write_msg(self.writer, &Value::Array(b.responses)),
+            _ => Ok(()),
+        }
+    }
+
+    fn on_event(&mut self, event: Event) -> io::Result<()> {
+        match event {
+            Event::Line(line) => self.on_line(&line),
+            Event::Oversized => self.settle(
+                None,
+                Some(json_error(
+                    Value::Null,
+                    -32600,
+                    format!("Invalid Request: message exceeds {MAX_LINE_BYTES} byte limit"),
+                )),
+            ),
+            Event::Eof => Ok(()),
+            Event::Progress {
+                token,
+                progress,
+                message,
+            } => write_msg(
+                self.writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": { "progressToken": token, "progress": progress, "message": message }
+                }),
+            ),
+            Event::Done { seq, outcome } => self.on_done(seq, outcome),
+        }
+    }
+
+    fn on_line(&mut self, line: &str) -> io::Result<()> {
+        let msg: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(e) => return self.settle(None, Some(json_error(Value::Null, -32700, format!("Parse error: {e}")))),
+        };
+        let Value::Array(items) = msg else {
+            return self.on_message(msg, None);
+        };
+        if !self.batches_allowed || items.is_empty() {
+            let reason = if items.is_empty() {
+                "Invalid Request: empty batch".to_string()
+            } else {
+                format!("Invalid Request: protocol {BATCHES_REMOVED_IN} has no batches; send one message per line")
+            };
+            return self.settle(None, Some(json_error(Value::Null, -32600, reason)));
+        }
+        let key = self.next_seq;
+        self.next_seq += 1;
+        self.batches.insert(
+            key,
+            Batch {
+                unsettled: items.len(),
+                responses: Vec::new(),
+            },
+        );
+        items.into_iter().try_for_each(|m| self.on_message(m, Some(key)))
+    }
+
+    fn on_message(&mut self, msg: Value, batch: Option<u64>) -> io::Result<()> {
+        match msg.get("method").and_then(Value::as_str) {
+            Some("notifications/cancelled") => {
+                if let Some(id) = msg.pointer("/params/requestId") {
+                    self.cancel(id)?;
+                }
+                return self.settle(batch, None);
+            }
+            Some("tools/call") => {
+                if let Some(call) = parse_tool_call(&msg) {
+                    let class = self.registry.call_class(&call.name, &call.args);
+                    self.queue.push_back(QueuedCall {
+                        seq: self.next_seq,
+                        call,
+                        class,
+                        since: Instant::now(),
+                        batch,
+                    });
+                    self.next_seq += 1;
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+        let response = handle_message(&msg, self.registry);
+        if let Some(version) = response
+            .as_ref()
+            .and_then(|r| r.pointer("/result/protocolVersion"))
+            .and_then(Value::as_str)
+        {
+            self.batches_allowed = version < BATCHES_REMOVED_IN;
+        }
+        self.settle(batch, response)
+    }
+
+    /// A cancelled request gets no response (MCP spec).
+    fn cancel(&mut self, id: &Value) -> io::Result<()> {
+        if let Some(running) = self.running.iter().find(|c| c.id == *id) {
+            running.cancel.store(true, Ordering::Relaxed);
+        } else if let Some(at) = self.queue.iter().position(|q| q.call.id == *id) {
+            let batch = self.queue.remove(at).and_then(|q| q.batch);
+            return self.settle(batch, None);
+        }
+        Ok(())
+    }
+
+    fn on_done(&mut self, seq: u64, mut outcome: ToolCallOutcome) -> io::Result<()> {
+        let Some(at) = self.running.iter().position(|c| c.seq == seq) else {
+            return Ok(());
+        };
+        let call = self.running.remove(at);
+        if call.cancel.load(Ordering::Relaxed) {
+            return self.settle(call.batch, None);
+        }
+        if !call.overtook.is_empty() {
+            outcome.payload["stale_risk"] = json!(format!(
+                "answered before {} finished; call again if that changes sources or build files",
+                call.overtook.join(", ")
+            ));
+        }
+        self.settle(call.batch, Some(tool_result(call.id, &outcome)))
+    }
+
+    /// Whether the queued call at `at` may start now; `Some` lists the builds or runs it overtakes.
+    fn may_start(&self, at: usize) -> Option<Vec<String>> {
+        let candidate = &self.queue[at];
+        let running_alike = self.running.iter().filter(|c| c.class == candidate.class).count();
+        let earlier = || {
+            let queued = self.queue.iter().take(at).map(|q| (q.class, q.call.name.as_str()));
+            self.running
+                .iter()
+                .filter(|c| c.seq < candidate.seq)
+                .map(|c| (c.class, c.name.as_str()))
+                .chain(queued)
+        };
+        match candidate.class {
+            CallClass::Independent => (running_alike < MAX_PARALLEL_CALLS).then(Vec::new),
+            CallClass::Read => {
+                let overtaken: Vec<String> = earlier()
+                    .filter(|(class, _)| *class == CallClass::Execute)
+                    .map(|(_, name)| format!("`{name}`"))
+                    .collect();
+                let blocked = running_alike >= MAX_PARALLEL_CALLS
+                    || earlier().any(|(class, _)| class == CallClass::Write)
+                    || (!overtaken.is_empty() && candidate.since.elapsed() < READ_PATIENCE);
+                (!blocked).then_some(overtaken)
+            }
+            CallClass::Execute | CallClass::Write => earlier()
+                .all(|(class, _)| class == CallClass::Independent)
+                .then(Vec::new),
+        }
+    }
+
+    /// Next queued call that may start, taken off the queue and registered as running.
+    fn next_ready(&mut self) -> Option<(u64, ToolCall, CallContext)> {
+        let (at, overtook) = (0..self.queue.len()).find_map(|i| Some((i, self.may_start(i)?)))?;
+        let QueuedCall {
+            seq,
+            call,
+            class,
+            batch,
+            ..
+        } = self.queue.remove(at)?;
+        let ctx = CallContext::default();
+        self.running.push(RunningCall {
+            seq,
+            id: call.id.clone(),
+            name: call.name.clone(),
+            class,
+            cancel: Arc::clone(&ctx.cancel),
+            batch,
+            overtook,
+        });
+        Some((seq, call, ctx))
+    }
+
+    /// How long until a waiting read runs out of patience.
+    fn next_read_deadline(&self) -> Option<Duration> {
+        self.queue
+            .iter()
+            .filter(|q| q.class == CallClass::Read)
+            .map(|q| READ_PATIENCE.saturating_sub(q.since.elapsed()))
+            .filter(|left| !left.is_zero())
+            .min()
     }
 }
 
 /// Run the MCP stdio loop reading line-delimited JSON-RPC from `reader` and writing responses to `writer`.
-///
-/// Read-only `tools/call` requests (e.g. `lsp_hover`, `lsp_references`, `lsp_definition`) execute
-/// concurrently up to [`MAX_CONCURRENT_READS`]; mutating/build/run tools act as strict FIFO barriers.
 pub fn serve_stdio<R: BufRead + Send, W: Write + Send>(
     reader: &mut R,
     writer: &mut W,
@@ -140,210 +402,52 @@ fn serve_stdio_with_grace<R: BufRead + Send, W: Write + Send>(
     registry: &ToolRegistry,
     disconnect_grace: Duration,
 ) -> io::Result<()> {
-    let writer: Shared<'_, W> = Arc::new(Mutex::new(writer));
-    let (line_tx, line_rx) = mpsc::channel::<Incoming>();
-
+    let (events_tx, events) = mpsc::channel::<Event>();
     thread::scope(|scope| -> io::Result<()> {
-        let reader_handle = scope.spawn(move || -> io::Result<()> {
-            // Raw bytes, decoded lossily: a line that is not valid UTF-8 gets a JSON-RPC
-            // parse error instead of ending the whole session (`read_line` would fail).
-            let mut line = Vec::new();
-            loop {
-                match read_bounded_line(reader, &mut line, MAX_LINE_BYTES)? {
-                    None => return Ok(()),
-                    Some(true) => {
-                        if line_tx.send(Incoming::Oversized).is_err() {
-                            return Ok(());
-                        }
-                    }
-                    Some(false) => {
-                        let text = String::from_utf8_lossy(&line);
-                        let trimmed = text.trim();
-                        if !trimmed.is_empty() && line_tx.send(Incoming::Line(trimmed.to_string())).is_err() {
-                            return Ok(());
-                        }
-                    }
-                }
-            }
+        let stdin_tx = events_tx.clone();
+        let reader_handle = scope.spawn(move || {
+            let result = read_lines(reader, &stdin_tx);
+            let _ = stdin_tx.send(Event::Eof);
+            result
         });
 
-        let (done_tx, done_rx) = mpsc::channel::<FinishedCall>();
-        let (progress_tx, progress_rx) = mpsc::channel::<ProgressEvent>();
-        let mut queue: VecDeque<Incoming> = VecDeque::new();
-        let mut in_flight: Vec<InFlightCall> = Vec::new();
-        let mut stdin_open = true;
+        let mut session = Session::new(registry, writer);
         let mut last_lsp_evict = Instant::now();
         let mut disconnected_at: Option<Instant> = None;
-
-        let handle_incoming_fast = |item: Incoming,
-                                    in_flight: &[InFlightCall],
-                                    queue: &mut VecDeque<Incoming>,
-                                    writer: &Shared<'_, W>|
-         -> io::Result<()> {
-            if let Incoming::Line(ref l) = item {
-                if is_ping(l) {
-                    if let Some(resp) = handle_line(l, registry) {
-                        if let Err(e) = write_msg(writer, &resp) {
-                            cancel_all(in_flight);
-                            return Err(e);
-                        }
-                    }
-                    return Ok(());
-                }
-                if let Some(cancel_id) = cancelled_request_id(l) {
-                    if let Some(active) = in_flight.iter().find(|c| c.id == cancel_id) {
-                        active.cancel.store(true, Ordering::Relaxed);
-                        return Ok(());
-                    }
-                }
-            }
-            queue.push_back(item);
-            Ok(())
-        };
-
-        let flush_progress = |progress_rx: &mpsc::Receiver<ProgressEvent>,
-                              in_flight: &[InFlightCall],
-                              writer: &Shared<'_, W>|
-         -> io::Result<()> {
-            for ev in progress_rx.try_iter() {
-                if let Err(e) = write_msg(
-                    writer,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "method": "notifications/progress",
-                        "params": {
-                            "progressToken": ev.token,
-                            "progress": ev.progress,
-                            "message": ev.message
-                        }
-                    }),
-                ) {
-                    cancel_all(in_flight);
-                    return Err(e);
-                }
-            }
-            Ok(())
-        };
-
-        let finish_one = |fin: FinishedCall,
-                          in_flight: &mut Vec<InFlightCall>,
-                          writer: &Shared<'_, W>|
-         -> io::Result<()> {
-            if let Some(pos) = in_flight.iter().position(|c| c.id == fin.id) {
-                in_flight.remove(pos);
-            }
-            // A cancelled request gets no response (MCP spec).
-            if !fin.cancel.load(Ordering::Relaxed) {
-                if let Err(e) = write_msg(writer, &tool_result(fin.id, &fin.outcome)) {
-                    cancel_all(in_flight);
-                    return Err(e);
-                }
-            }
-            Ok(())
-        };
-
         loop {
-            flush_progress(&progress_rx, &in_flight, &writer)?;
-            for fin in done_rx.try_iter() {
-                finish_one(fin, &mut in_flight, &writer)?;
+            while let Some((seq, call, ctx)) = session.next_ready() {
+                spawn_tool_call(scope, registry, seq, call, ctx, &events_tx);
             }
-            while stdin_open {
-                match line_rx.try_recv() {
-                    Ok(item) => handle_incoming_fast(item, &in_flight, &mut queue, &writer)?,
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => stdin_open = false,
-                }
-            }
-
-            if !stdin_open && disconnected_at.get_or_insert_with(Instant::now).elapsed() >= disconnect_grace {
-                queue.clear();
-                cancel_all(&in_flight);
-            }
-
-            // Dispatch queued requests in FIFO order, running consecutive read-only tool calls in parallel.
-            while let Some(front) = queue.front() {
-                match front {
-                    Incoming::Oversized => {
-                        let _ = queue.pop_front();
-                        write_msg(
-                            &writer,
-                            &json_error(
-                                Value::Null,
-                                -32600,
-                                format!("Invalid Request: message exceeds {MAX_LINE_BYTES} byte limit"),
-                            ),
-                        )?;
-                    }
-                    Incoming::Line(l) => {
-                        if let Some(call) = parse_tool_call(l) {
-                            let read_only = registry.is_concurrent_read_only(&call.name, &call.args);
-                            let can_start = if read_only {
-                                in_flight.len() < MAX_CONCURRENT_READS
-                                    && in_flight.iter().all(|c| c.is_read_only)
-                            } else {
-                                in_flight.is_empty()
-                            };
-                            if !can_start {
-                                break;
-                            }
-                            let _ = queue.pop_front();
-                            // Drop call if a pre-queued `notifications/cancelled` already targets it.
-                            if let Some(pos) = queue.iter().position(|queued| {
-                                matches!(queued, Incoming::Line(ql) if cancels(ql, &call.id))
-                            }) {
-                                queue.remove(pos);
-                                continue;
-                            }
-                            spawn_tool_call(
-                                scope,
-                                registry,
-                                call,
-                                read_only,
-                                &done_tx,
-                                &progress_tx,
-                                &mut in_flight,
-                            );
-                        } else {
-                            let Some(Incoming::Line(line)) = queue.pop_front() else {
-                                unreachable!();
-                            };
-                            if let Some(response) = handle_line(&line, registry) {
-                                write_msg(&writer, &response)?;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if !stdin_open && queue.is_empty() && in_flight.is_empty() {
+            let idle = session.running.is_empty();
+            if disconnected_at.is_some() && idle && session.queue.is_empty() {
                 break;
             }
-
-            // Idle LSP servers must expire even without new traffic: the pool's
-            // eviction is lazy (it only runs on the next LSP request), so reap
-            // here periodically while no tool call is in flight.
-            if in_flight.is_empty() && last_lsp_evict.elapsed() >= LSP_EVICT_INTERVAL {
+            // Idle LSP servers must expire even without new traffic: the pool's own
+            // eviction only runs on the next LSP request.
+            if idle && last_lsp_evict.elapsed() >= LSP_EVICT_INTERVAL {
                 registry.evict_idle_lsp();
                 last_lsp_evict = Instant::now();
             }
 
-            if in_flight.is_empty() && stdin_open {
-                match line_rx.recv_timeout(LSP_EVICT_INTERVAL) {
-                    Ok(item) => handle_incoming_fast(item, &in_flight, &mut queue, &writer)?,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => stdin_open = false,
+            let mut wait = session.next_read_deadline().unwrap_or(LSP_EVICT_INTERVAL);
+            if let Some(at) = disconnected_at {
+                let left = disconnect_grace.saturating_sub(at.elapsed());
+                if left.is_zero() {
+                    session.cancel_all();
+                } else {
+                    wait = wait.min(left);
                 }
-            } else if stdin_open {
-                match line_rx.recv_timeout(Duration::from_millis(15)) {
-                    Ok(item) => handle_incoming_fast(item, &in_flight, &mut queue, &writer)?,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => stdin_open = false,
+            }
+            // Take everything already received before starting new calls, so that a
+            // cancellation sent right after its request still prevents the call.
+            let first = events.recv_timeout(wait).ok();
+            for event in first.into_iter().chain(std::iter::from_fn(|| events.try_recv().ok())) {
+                if matches!(event, Event::Eof) {
+                    disconnected_at = Some(Instant::now());
                 }
-            } else {
-                match done_rx.recv_timeout(Duration::from_millis(20)) {
-                    Ok(fin) => finish_one(fin, &mut in_flight, &writer)?,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                if let Err(e) = session.on_event(event) {
+                    session.cancel_all();
+                    return Err(e);
                 }
             }
         }
@@ -351,78 +455,54 @@ fn serve_stdio_with_grace<R: BufRead + Send, W: Write + Send>(
     })
 }
 
+fn read_lines<R: BufRead>(reader: &mut R, events: &mpsc::Sender<Event>) -> io::Result<()> {
+    // Raw bytes, decoded lossily: a line that is not valid UTF-8 gets a JSON-RPC
+    // parse error instead of ending the whole session (`read_line` would fail).
+    let mut line = Vec::new();
+    while let Some(oversized) = read_bounded_line(reader, &mut line, MAX_LINE_BYTES)? {
+        let event = if oversized {
+            Event::Oversized
+        } else {
+            let text = String::from_utf8_lossy(&line);
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            Event::Line(trimmed.to_string())
+        };
+        if events.send(event).is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn spawn_tool_call<'scope, 'env>(
     scope: &'scope thread::Scope<'scope, 'env>,
     registry: &'env ToolRegistry,
+    seq: u64,
     call: ToolCall,
-    is_read_only: bool,
-    done_tx: &mpsc::Sender<FinishedCall>,
-    progress_tx: &mpsc::Sender<ProgressEvent>,
-    in_flight: &mut Vec<InFlightCall>,
+    mut ctx: CallContext,
+    events: &mpsc::Sender<Event>,
 ) {
-    let mut ctx = CallContext::default();
     if let Some(token) = call.progress_token {
-        let tx = progress_tx.clone();
+        let tx = events.clone();
         let counter = AtomicU64::new(0);
         ctx.progress = Some(Arc::new(move |msg: &str| {
-            let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
-            let _ = tx.send(ProgressEvent {
+            let _ = tx.send(Event::Progress {
                 token: token.clone(),
-                progress: n,
+                progress: counter.fetch_add(1, Ordering::Relaxed) + 1,
                 message: msg.to_string(),
             });
         }));
     }
-    let cancel = Arc::clone(&ctx.cancel);
-    in_flight.push(InFlightCall {
-        id: call.id.clone(),
-        cancel: Arc::clone(&cancel),
-        is_read_only,
-    });
-    let done = done_tx.clone();
-    let ToolCall { id, name, args, .. } = call;
+    let done = events.clone();
+    let ToolCall { name, args, .. } = call;
     scope.spawn(move || {
         let outcome = catch_unwind(AssertUnwindSafe(|| registry.call_tool_with(&name, &args, &ctx)))
             .unwrap_or_else(|_| ToolCallOutcome::err("tool panicked"));
-        let _ = done.send(FinishedCall { id, cancel, outcome });
+        let _ = done.send(Event::Done { seq, outcome });
     });
-}
-
-struct ToolCall {
-    id: Value,
-    name: String,
-    args: Value,
-    progress_token: Option<Value>,
-}
-
-fn parse_tool_call(raw: &str) -> Option<ToolCall> {
-    let msg: Value = serde_json::from_str(raw).ok()?;
-    if msg.get("method").and_then(Value::as_str) != Some("tools/call") {
-        return None;
-    }
-    let id = msg.get("id").cloned()?;
-    let params = msg.get("params")?;
-    Some(ToolCall {
-        id,
-        name: params.get("name")?.as_str()?.to_string(),
-        args: params.get("arguments").cloned().unwrap_or_else(|| json!({})),
-        progress_token: params.pointer("/_meta/progressToken").filter(|v| !v.is_null()).cloned(),
-    })
-}
-
-/// `notifications/cancelled` for request `id`?
-fn cancels(raw: &str, id: &Value) -> bool {
-    let Ok(msg) = serde_json::from_str::<Value>(raw) else {
-        return false;
-    };
-    msg.get("method").and_then(Value::as_str) == Some("notifications/cancelled")
-        && msg.pointer("/params/requestId") == Some(id)
-}
-
-fn is_ping(raw: &str) -> bool {
-    serde_json::from_str::<Value>(raw)
-        .ok()
-        .is_some_and(|m| m.get("method").and_then(Value::as_str) == Some("ping") && m.get("id").is_some())
 }
 
 fn tool_result(id: Value, outcome: &ToolCallOutcome) -> Value {
@@ -444,13 +524,13 @@ fn skill_resource_uri(name: &str) -> String {
 /// Process one JSON-RPC line and return `Some(response)` for requests, or `None` for notifications.
 /// (`tools/call` is executed synchronously here, without cancellation or progress.)
 pub fn handle_line(raw: &str, registry: &ToolRegistry) -> Option<Value> {
-    let msg: Value = match serde_json::from_str(raw) {
-        Ok(v) => v,
-        Err(e) => {
-            return Some(json_error(Value::Null, -32700, format!("Parse error: {e}")));
-        }
-    };
+    match serde_json::from_str(raw) {
+        Ok(msg) => handle_message(&msg, registry),
+        Err(e) => Some(json_error(Value::Null, -32700, format!("Parse error: {e}"))),
+    }
+}
 
+fn handle_message(msg: &Value, registry: &ToolRegistry) -> Option<Value> {
     let Some(obj) = msg.as_object() else {
         return Some(json_error(Value::Null, -32600, "Invalid Request: expected JSON object"));
     };
@@ -711,18 +791,18 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let reg = test_registry(&tmp);
         let mut input = Vec::new();
-        // Batch of 4 read-only calls followed by a mutating call and another read-only call.
+        // 4 read-only calls (they fail fast: the file does not exist) followed by a mutating call and another read-only call.
         for id in 1..=4 {
             input.extend_from_slice(
                 format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"skill_list\",\"arguments\":{{}}}}}}\n"
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"lsp_hover\",\"arguments\":{{\"file\":\"no.rs\",\"line\":1,\"col\":1}}}}}}\n"
                 )
                 .as_bytes(),
             );
         }
         input.extend_from_slice(
             br#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run_program","arguments":{"program":"sh","args":["-c","echo barrier"]}}}
-{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"skill_read","arguments":{"name":"rust-systems"}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"lsp_hover","arguments":{"file":"no.rs","line":1,"col":1}}}
 "#,
         );
 
@@ -739,7 +819,115 @@ mod tests {
         // Ids 1..=4 must all finish BEFORE the mutating barrier id 5, and id 6 after id 5.
         let pos5 = ids.iter().position(|&id| id == 5).unwrap();
         let pos6 = ids.iter().position(|&id| id == 6).unwrap();
-        assert_eq!(pos5, 4, "barrier id 5 must wait for all 4 preceding read-only calls: {ids:?}");
+        assert_eq!(
+            pos5, 4,
+            "barrier id 5 must wait for all 4 preceding read-only calls: {ids:?}"
+        );
         assert_eq!(pos6, 5, "post-barrier call id 6 must run after id 5: {ids:?}");
+    }
+
+    /// Feed `lines` through the stdio loop and return the messages in arrival order.
+    fn exchange(reg: &ToolRegistry, lines: &[Value]) -> Vec<Value> {
+        let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let mut out = Vec::new();
+        serve_stdio(&mut Cursor::new(input.into_bytes()), &mut out, reg).unwrap();
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn call(id: u32, name: &str, arguments: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": arguments } })
+    }
+
+    fn payload(msg: &Value) -> Value {
+        serde_json::from_str(msg["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_long_run_blocks_neither_lists_nor_guides_nor_reads_but_writes_keep_their_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = test_registry(&tmp);
+        let hover = |id| call(id, "lsp_hover", json!({ "file": "no.rs", "line": 1, "col": 1 }));
+        let rename = json!({ "file": "no.rs", "line": 1, "col": 1, "new_name": "x" });
+        let msgs = exchange(
+            &reg,
+            &[
+                call(1, "run_program", json!({ "program": "sleep", "args": ["3"] })),
+                hover(2),
+                call(3, "skill_read", json!({ "name": "c-modern" })),
+                json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }),
+                call(5, "lsp_rename", rename),
+                hover(6),
+            ],
+        );
+        let ids: Vec<u64> = msgs.iter().filter_map(|m| m["id"].as_u64()).collect();
+        assert_eq!(
+            ids,
+            [4, 3, 2, 1, 5, 6],
+            "2 overtakes the run; 6 depends on the pending rename and does not"
+        );
+        let by_id = |id: u64| msgs.iter().find(|m| m["id"] == id).map(payload).unwrap();
+        assert!(by_id(2)["stale_risk"].as_str().unwrap().contains("`run_program`"));
+        assert!(by_id(6).get("stale_risk").is_none());
+    }
+
+    #[test]
+    fn batches_are_answered_together_and_refused_after_their_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = test_registry(&tmp);
+        let init =
+            |v: &str| json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": v } });
+        let batch = json!([
+            call(1, "run_program", json!({ "program": "true" })),
+            { "jsonrpc": "2.0", "method": "notifications/initialized" },
+            { "jsonrpc": "2.0", "id": 2, "method": "ping" },
+            7
+        ]);
+        let msgs = exchange(&reg, &[init("2025-03-26"), batch.clone(), json!([])]);
+        let answers = msgs.iter().find_map(Value::as_array).expect("one array response");
+        assert_eq!(answers.len(), 3, "{answers:?}");
+        for id in [1, 2] {
+            assert!(
+                answers.iter().any(|r| r["id"] == id && r["result"].is_object()),
+                "{answers:?}"
+            );
+        }
+        assert!(answers.iter().any(|r| r["error"]["code"] == -32600));
+        assert!(msgs
+            .iter()
+            .any(|m| m["error"]["message"].as_str().unwrap_or("").contains("empty batch")));
+
+        // Notifications alone get no response at all.
+        let quiet = json!([{ "jsonrpc": "2.0", "method": "notifications/initialized" }]);
+        assert!(exchange(&reg, &[quiet]).is_empty());
+
+        let msgs = exchange(&reg, &[init("2025-06-18"), batch]);
+        assert_eq!(msgs.len(), 2, "{msgs:?}");
+        assert_eq!(msgs[1]["error"]["code"], -32600);
+    }
+
+    #[test]
+    fn invalid_arguments_and_instruction_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = test_registry(&tmp);
+        let msgs = exchange(
+            &reg,
+            &[call(
+                1,
+                "run_program",
+                json!({ "program": "touch", "args": ["made"], "cwd": "/usr" }),
+            )],
+        );
+        assert_eq!(msgs[0]["result"]["isError"], true);
+        assert!(payload(&msgs[0])["error"]
+            .as_str()
+            .unwrap()
+            .contains("did you mean `workspace`"));
+        assert!(!tmp.path().join("made").exists(), "a rejected call must not run");
+        // 0.1.2 sent 1,369 bytes in every session. Stay at least 25% below that.
+        assert!(INSTRUCTIONS.len() <= 1_026, "{} bytes", INSTRUCTIONS.len());
     }
 }
