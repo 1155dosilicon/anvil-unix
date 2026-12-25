@@ -172,6 +172,9 @@ pub(super) fn is_zero_usize(n: &usize) -> bool {
 }
 
 pub(super) const MAX_STRACE_FAILURES: usize = 25;
+/// Of those, how many come from the start. The rest are the last ones: what made the program
+/// give up is usually at the end.
+const FIRST_STRACE_FAILURES: usize = 5;
 
 pub(super) fn strip_strace_pid(line: &str) -> &str {
     let t = line.trim_start();
@@ -191,6 +194,11 @@ pub(super) fn is_loader_noise_syscall(call: &str) -> bool {
     call.contains("/etc/ld.so.preload")
         || call.contains("/etc/ld.so.nohwcap")
         || call.contains("glibc-hwcaps/")
+        // CPU-specific library directories probed by glibc before 2.37, and its CET check.
+        || (is_probe_call
+            && call.contains("= -1 ENOENT")
+            && ["/haswell", "/avx512_1", "/xeon_phi"].iter().any(|d| call.contains(d)))
+        || call.starts_with("arch_prctl(0x3001 ")
         || (is_probe_call
             && call.contains("= -1 ENOENT")
             && (call.contains("/tls/") || call.contains(".so\"") || call.contains(".so.")))
@@ -240,11 +248,11 @@ pub fn parse_strace(log: &str) -> StraceReport {
                         continue;
                     }
                     rep.failed_count += 1;
-                    if rep.failed_syscalls.len() < MAX_STRACE_FAILURES {
-                        rep.failed_syscalls.push(clip(body, 220));
-                    } else {
+                    if rep.failed_syscalls.len() == MAX_STRACE_FAILURES {
+                        rep.failed_syscalls.remove(FIRST_STRACE_FAILURES);
                         rep.truncated = true;
                     }
+                    rep.failed_syscalls.push(clip(body, 220));
                 }
             }
         }
@@ -255,6 +263,26 @@ pub fn parse_strace(log: &str) -> StraceReport {
 #[cfg(test)]
 mod unit {
     use super::*;
+
+    #[test]
+    fn strace_keeps_the_last_failures_and_skips_loader_probes() {
+        let mut log = String::from(
+            "arch_prctl(0x3001 /* ARCH_??? */, 0x7ffd) = -1 EINVAL (Invalid argument)\n\
+             newfstatat(AT_FDCWD, \"/w/lib/haswell/avx512_1\", 0x7ffd, 0) = -1 ENOENT (No such file or directory)\n",
+        );
+        for i in 0..100 {
+            log += &format!("openat(AT_FDCWD, \"/w/f{i}.conf\", O_RDONLY) = -1 ENOENT (No such file or directory)\n");
+        }
+        let rep = parse_strace(&log);
+        assert_eq!(
+            (rep.failed_count, rep.loader_probes_omitted, rep.truncated),
+            (100, 2, true)
+        );
+        assert_eq!(rep.failed_syscalls.len(), MAX_STRACE_FAILURES);
+        for (at, name) in [(0, "f0."), (4, "f4."), (5, "f80."), (24, "f99.")] {
+            assert!(rep.failed_syscalls[at].contains(name), "{at}: {rep:?}");
+        }
+    }
 
     #[test]
     fn reports_of_forked_processes_are_merged() {

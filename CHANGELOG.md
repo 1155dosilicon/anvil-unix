@@ -41,6 +41,7 @@ This release fixes the findings of a full functional audit. The main theme: an a
 - `debug_run` limits the backtrace (a runaway recursion returned over 6 MB), returns the stack of a program that hangs, and reports Rust panics.
 - `debug_run` passes `args` unchanged: GDB dropped them when `stdin` was set, and LLDB evaluated backticks.
 - Long output keeps its beginning and its end; binary output is described instead of dumped.
+- strace reports keep the last failed calls, where the cause usually is, and skip the library probes of older glibc.
 - Valgrind runs keep the program's exit code, follow forked children and leave no core dump.
 
 ### Fixed: server
