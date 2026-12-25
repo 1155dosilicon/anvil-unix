@@ -348,8 +348,16 @@ impl ToolRegistry {
         args: &Value,
         (path, line): (&Path, u32),
         empty: bool,
+        ctx: &CallContext,
     ) -> ToolCallOutcome {
-        let mut payload = self.annotate_busy(payload, self.lsp.busy(path), empty);
+        let busy = self.lsp.busy(path);
+        let unlinked = (empty && busy.is_none())
+            .then(|| self.lsp.unlinked_note(path, Some(&ctx.cancel)))
+            .flatten();
+        let mut payload = self.annotate_busy(payload, busy, empty);
+        if let Some(why) = unlinked {
+            add_note(&mut payload, why);
+        }
         if let Some((symbol, whole)) = self.partial_symbol(args, path, line) {
             add_note(
                 &mut payload,
@@ -372,7 +380,7 @@ impl ToolRegistry {
             payload["complete"] = json!(false);
             add_note(&mut payload, &why);
         }
-        self.finish_position(payload, args, (path, line), empty)
+        self.finish_position(payload, args, (path, line), empty, ctx)
     }
 
     pub(super) fn call_lsp_diagnostics(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
@@ -421,10 +429,12 @@ impl ToolRegistry {
                 payload["diagnostics"] = Value::Array(shown);
                 match res.problem {
                     Some(why) => {
-                        let confirm = if outside_cargo_project(&path) {
-                            String::new()
+                        let in_cargo =
+                            LanguageKind::from_path(&path) == Some(LanguageKind::Rust) && !outside_cargo_project(&path);
+                        let confirm = if in_cargo {
+                            " (rust_cargo check shows the full output)"
                         } else {
-                            " (rust_cargo check shows the full output)".to_string()
+                            ""
                         };
                         payload["note"] = json!(format!("{why}{confirm}"));
                         return ToolCallOutcome::ok(payload);
@@ -434,7 +444,7 @@ impl ToolRegistry {
                     }
                     None if errors == 0 && is_cplusplus(&path) => {
                         payload["note"] = json!(
-                            "template errors inside headers are not reported here; cc_build confirms that it compiles"
+                            "errors inside templates and function bodies of included headers are not reported here; cc_build confirms that it compiles"
                         );
                     }
                     None => {}
@@ -480,7 +490,7 @@ impl ToolRegistry {
                             "no macro call to expand here: point `symbol` at the macro name, e.g. `vec` in `vec![1]`"
                         });
                     }
-                    self.finish_position(payload, args, (&path, line), empty)
+                    self.finish_position(payload, args, (&path, line), empty, ctx)
                 }
                 Err(e) => ToolCallOutcome::err(e.to_string()),
             };
@@ -506,7 +516,7 @@ impl ToolRegistry {
                 if omitted > 0 {
                     payload["truncated"] = json!(true);
                 }
-                self.finish_position(payload, args, (&path, line), empty)
+                self.finish_position(payload, args, (&path, line), empty, ctx)
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
         }
@@ -529,7 +539,7 @@ impl ToolRegistry {
                     "total": total,
                     "locations": compact_locations(&locations)
                 });
-                self.finish_position(payload, args, (&path, line), total == 0)
+                self.finish_position(payload, args, (&path, line), total == 0, ctx)
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
         }
@@ -582,7 +592,7 @@ impl ToolRegistry {
                     "total": total,
                     "locations": compact_locations(&locations)
                 });
-                self.finish_position(payload, args, (&path, line), total == 0)
+                self.finish_position(payload, args, (&path, line), total == 0, ctx)
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
         }
@@ -818,7 +828,7 @@ impl ToolRegistry {
                     outcome.total_edits,
                     match (outcome.complete, outcome.applied) {
                         (true, _) => "",
-                        (false, true) => " (written, but uses remain: see `leftovers`; do not call again)",
+                        (false, true) => " (written, but uses may remain: see `leftovers`; do not call again)",
                         (false, false) => " (incomplete, nothing written: see `note`)",
                     }
                 ));
@@ -1051,6 +1061,48 @@ mod lsp_tests {
                 out.payload
             );
         }
+    }
+
+    #[test]
+    fn live_clangd_totals_are_real_or_marked_as_partial() {
+        if anvil_core::tools::find_tool("clangd").is_none() {
+            eprintln!("skipped: clangd not installed");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let errors: String = (0..35).map(|i| format!("  x{i} = 1;\n")).collect();
+        let text = format!("int main(void) {{\n{errors}}}\n");
+        for dir in ["loose", "built"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("e.c"), &text).unwrap();
+        }
+        let built = root.join("built");
+        let db = json!([{ "directory": built, "file": "e.c", "command": "cc -c e.c" }]);
+        std::fs::write(built.join("compile_commands.json"), db.to_string()).unwrap();
+        let ask = |dir: &Path| {
+            let reg = registry(dir);
+            let args = json!({ "file": "e.c", "limit": 200, "wait_ms": 60_000 });
+            let out = reg.call_tool("lsp_diagnostics", &args).payload;
+            reg.shutdown();
+            assert!(!out.to_string().contains("stopping now"), "{out}");
+            out
+        };
+        let out = ask(&root.join("loose"));
+        assert_eq!(
+            (&out["complete"], &out["error_count"]),
+            (&json!(true), &json!(35)),
+            "{out}"
+        );
+        // The project's own flags apply: clang stops early, and the answer says so.
+        let out = ask(&built);
+        assert_eq!(out["complete"], false, "{out}");
+        assert_eq!(
+            out["error_count"],
+            out["diagnostics"].as_array().unwrap().len(),
+            "{out}"
+        );
+        assert!(out["note"].as_str().unwrap().contains("minimums"), "{out}");
     }
 
     #[test]

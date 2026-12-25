@@ -50,6 +50,35 @@ fn is_outdated_list(current: &[DiagnosticItem], new: &[DiagnosticItem]) -> bool 
         && current.iter().filter(|d| !new.contains(d)).all(from_check)
 }
 
+/// Code of the hint rust-analyzer gives for a file that is in no crate.
+const UNLINKED_CODE: &str = "unlinked-file";
+pub(crate) const UNLINKED_FILE: &str = "no `mod` declaration includes this file, so it is not compiled or checked";
+
+fn is_unlinked_list(items: &[DiagnosticItem]) -> bool {
+    items.iter().any(|d| d.code.as_deref() == Some(UNLINKED_CODE))
+}
+
+/// clang gives up after a number of errors (`-ferror-limit`, 19 by default) and says so with
+/// one more. That one is not a problem of the file, and the list is not complete.
+fn without_limit_marker(mut items: Vec<DiagnosticItem>) -> DiagnosticsResult {
+    let found = items.len();
+    items.retain(|d| {
+        d.code.as_deref() != Some("fatal_too_many_errors")
+            && !d
+                .message
+                .to_lowercase()
+                .contains("too many errors emitted, stopping now")
+    });
+    let stopped = items.len() < found;
+    DiagnosticsResult {
+        items,
+        complete: !stopped,
+        problem: stopped.then(|| {
+            "clang stopped at its error limit (-ferror-limit): the counts are minimums and more errors follow; fix these and call again".to_string()
+        }),
+    }
+}
+
 /// Specification for launching a language server process.
 #[derive(Debug, Clone)]
 pub struct ServerCommand {
@@ -410,9 +439,9 @@ impl LspClient {
             }
         } else if kind == LanguageKind::Cpp {
             // Applied by clangd only when no compile_commands.json / compile_flags.txt covers a file,
-            // matching cc_build's default warning flags.
+            // matching cc_build's default warning flags. clang stops after 19 errors by default.
             init_params["initializationOptions"] = json!({
-                "fallbackFlags": ["-Wall", "-Wextra"]
+                "fallbackFlags": ["-Wall", "-Wextra", "-ferror-limit=0"]
             });
         }
 
@@ -790,18 +819,9 @@ impl LspClient {
         if fresh.len() + docs.len() > MAX_SYNCED_CHANGES {
             return Ok(Refresh::Restart);
         }
-        // clangd neither watches files nor re-reads headers by itself. Reparse what includes a
-        // changed file, and open changed files: open ones take precedence over its index.
-        let included: Vec<String> = changed
-            .iter()
-            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .collect();
-        let headers = changed.iter().any(|p| is_cpp_header(p));
-        for (uri, doc) in docs.iter_mut() {
-            if headers || included.iter().any(|n| doc.content.contains(&format!("{n}\""))) {
-                self.send_change(uri, doc, true)?;
-            }
-        }
+        // Reparse what includes a changed file, and open changed files: open ones take
+        // precedence over clangd's index.
+        self.reparse(&mut docs, &changed.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
         for (path, content) in fresh {
             if LanguageKind::from_path(&path) == Some(kind) {
                 let uri = path_to_uri(&path)?;
@@ -810,6 +830,28 @@ impl LspClient {
             }
         }
         Ok(Refresh::Current)
+    }
+
+    /// clangd neither watches files nor re-reads headers by itself: make it parse again the
+    /// open documents that may include one of the `changed` files.
+    ///
+    /// New text must have been sent before, in a message of its own: clangd first publishes a
+    /// result based on the old headers when the text differs, under the same version.
+    fn reparse(&self, docs: &mut HashMap<String, OpenDoc>, changed: &[&Path]) -> Result<()> {
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let headers = changed.iter().any(|p| is_cpp_header(p));
+        let included: Vec<String> = changed
+            .iter()
+            .filter_map(|p| Some(format!("{}\"", p.file_name()?.to_string_lossy())))
+            .collect();
+        for (uri, doc) in docs.iter_mut() {
+            if headers || included.iter().any(|n| doc.content.contains(n)) {
+                self.send_change(uri, doc, true)?;
+            }
+        }
+        Ok(())
     }
 
     /// Ask rust-analyzer to read the Cargo manifests again and wait until it starts doing so.
@@ -879,16 +921,17 @@ impl LspClient {
             .is_some_and(|d| read_source(file).map_or(true, |(text, _)| text != d.content))
     }
 
-    /// clangd's identifier (USR) of the symbol at 1-based `(line, col)`: tells local
-    /// variables and file-local functions from symbols other files can use.
-    pub fn symbol_usr(
+    /// clangd's identifiers (USR) of the symbols at 1-based `(line, col)`: they tell local
+    /// variables and file-local functions from symbols other files can use. A name brought in
+    /// by a `using` declaration has two: the declaration's and the one of what it names.
+    pub fn symbol_usrs(
         &self,
         file: &Path,
         line: u32,
         col: u32,
         timeout: Duration,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Vec<String>> {
         let (uri, _) = self.sync_document(file)?;
         let val = self.request_with_cancel(
             "textDocument/symbolInfo",
@@ -899,7 +942,12 @@ impl LspClient {
             timeout,
             cancel,
         )?;
-        Ok(val.pointer("/0/usr").and_then(Value::as_str).map(str::to_string))
+        let symbols = val.as_array().map(Vec::as_slice).unwrap_or_default();
+        Ok(symbols
+            .iter()
+            .filter_map(|s| s.get("usr").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect())
     }
 
     /// Start a new `cargo check` if files changed since the last one, without waiting for it.
@@ -964,6 +1012,7 @@ impl LspClient {
         }
 
         // Wait up to `wait` for fresh diagnostics (and flycheck completion on rust-analyzer).
+        // Until rust-analyzer has loaded the project it does not know which crate a file is in.
         let deadline = Instant::now() + wait;
         let mut waited = false;
         let mut finished_at: Option<Instant> = None;
@@ -979,7 +1028,10 @@ impl LspClient {
             let now = Instant::now();
             let mut step = Duration::from_millis(100);
             if self.uses_flycheck {
-                if store.flycheck_ended >= store.flycheck_wanted.max(1) && store.flycheck_active == 0 {
+                if store.flycheck_ended >= store.flycheck_wanted.max(1)
+                    && store.flycheck_active == 0
+                    && self.busy_locked(&store).is_none()
+                {
                     // The final `publishDiagnostics` and the server status (which says whether
                     // cargo could run at all) may follow the end of the run.
                     let since = *finished_at.get_or_insert(now);
@@ -989,31 +1041,33 @@ impl LspClient {
                     // Finished before this call and quiet since: nothing to wait for.
                     let idle = !waited && !triggered && store.last_publish.is_none_or(|t| t.elapsed() >= settle);
                     if idle || since.elapsed() >= settle {
-                        return Ok(self.checked(file, items_of(&store, &key), &store));
+                        let result = self.checked(file, items_of(&store, &key), &store);
+                        drop(store);
+                        return self.linked(file, result, cancel);
                     }
                     step = settle.saturating_sub(since.elapsed()).max(Duration::from_millis(1));
                 } else {
                     finished_at = None;
                 }
-            } else if let Some(p) = store.by_uri.get(&key) {
+            } else if let Some(p) = store.by_uri.get(&key).filter(|_| {
+                // clangd is only busy with its index here, which this answer does not need.
+                self.kind == LanguageKind::Cpp || self.busy_locked(&store).is_none()
+            }) {
                 let current = match p.version {
                     Some(v) => v >= version,
                     None => state == SyncState::Unchanged || p.seq > prev_seq,
                 };
                 if current {
-                    return Ok(DiagnosticsResult {
-                        items: p.items.clone(),
-                        complete: true,
-                        problem: None,
-                    });
+                    let result = without_limit_marker(p.items.clone());
+                    drop(store);
+                    return self.linked(file, result, cancel);
                 }
             }
             if now >= deadline {
                 // Timed out before the server finished: whatever we have may be partial.
-                return Ok(DiagnosticsResult {
-                    complete: false,
-                    ..self.checked(file, items_of(&store, &key), &store)
-                });
+                let mut result = self.checked(file, without_limit_marker(items_of(&store, &key)).items, &store);
+                result.complete = false;
+                return Ok(result);
             }
             waited = true;
             let (guard, _) = self
@@ -1028,10 +1082,7 @@ impl LspClient {
     /// rust-analyzer's result after a `cargo check`: complete unless cargo could not check
     /// the project or the file is not part of any crate.
     fn checked(&self, file: &Path, items: Vec<DiagnosticItem>, store: &DiagStore) -> DiagnosticsResult {
-        let unlinked = items
-            .iter()
-            .any(|d| d.code.as_deref() == Some("unlinked-file"))
-            .then(|| "no `mod` declaration includes this file, so it is not compiled or checked".to_string());
+        let unlinked = is_unlinked_list(&items).then(|| UNLINKED_FILE.to_string());
         // Other warnings (a missing component, for example) do not stop the check itself.
         let blocking = |p: &&ServerProblem| {
             let text = p.message.to_lowercase();
@@ -1072,6 +1123,21 @@ impl LspClient {
             complete: problem.is_none(),
             problem,
         }
+    }
+
+    /// `result`, unless it claims to cover a Rust file that no crate includes: the hint that
+    /// says so may be published after everything else.
+    fn linked(
+        &self,
+        file: &Path,
+        mut result: DiagnosticsResult,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<DiagnosticsResult> {
+        if result.complete && self.is_unlinked(file, cancel)? {
+            result.complete = false;
+            result.problem = Some(UNLINKED_FILE.to_string());
+        }
+        Ok(result)
     }
 
     /// Hover information at 1-based `(line, col)`.
@@ -1553,13 +1619,75 @@ impl LspClient {
             .collect()
     }
 
-    /// Send the on-disk content of edited `files` to the server (`didOpen`/`didChange`),
-    /// so later queries see the edit.
-    pub fn resync(&self, files: &[&Path]) {
+    /// Hand over the text of `files` instead of leaving it to the server to read them.
+    pub fn open_files(&self, files: &[&Path]) {
         for f in files {
             if f.is_file() && LanguageKind::from_path(f) == Some(self.kind) {
                 let _ = self.sync_document(f);
             }
+        }
+    }
+
+    /// Send the on-disk content of edited `files` to the server (`didOpen`/`didChange`),
+    /// so later queries see the edit. Call it once every file is written: clangd parses the
+    /// files that include an edited one again.
+    pub fn resync(&self, files: &[&Path]) {
+        let files = files
+            .iter()
+            .filter(|f| f.is_file() && LanguageKind::from_path(f) == Some(self.kind));
+        if self.kind == LanguageKind::Cpp {
+            let mut docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut changed: Vec<&Path> = Vec::new();
+            for f in files.clone() {
+                let Ok(doc_uri) = path_to_uri(f) else { continue };
+                if let (Some(doc), Ok((content, stamp))) = (docs.get_mut(&doc_uri), read_source(f)) {
+                    doc.stamp = stamp;
+                    if doc.content == content {
+                        continue;
+                    }
+                    doc.content = content;
+                    let _ = self.send_change(&doc_uri, doc, false);
+                }
+                // A header nobody opened matters to the open files that include it.
+                changed.push(f);
+            }
+            let _ = self.reparse(&mut docs, &changed);
+        }
+        self.open_files(&files.copied().collect::<Vec<_>>());
+    }
+
+    pub(crate) fn is_open(&self, file: &Path) -> bool {
+        let docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
+        path_to_uri(file).is_ok_and(|uri| docs.contains_key(&uri))
+    }
+
+    /// Whether rust-analyzer finds no crate that includes `file`. It answers from its current
+    /// view, so only trust it once the server is not [`Self::busy`].
+    pub fn is_unlinked(&self, file: &Path, cancel: Option<&AtomicBool>) -> Result<bool> {
+        if self.kind != LanguageKind::Rust {
+            return Ok(false);
+        }
+        let (uri, _) = self.sync_document(file)?;
+        let answer = self.request_with_cancel(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": uri } }),
+            Duration::from_secs(5),
+            cancel,
+        );
+        match answer {
+            Ok(v) => Ok(v.get("items").and_then(Value::as_array).is_some_and(|a| {
+                a.iter()
+                    .any(|d| d.get("code").and_then(Value::as_str) == Some(UNLINKED_CODE))
+            })),
+            // Not supported (older versions): go by what was published.
+            Err(LspError::Rpc { .. } | LspError::Timeout { .. }) => {
+                let store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(store
+                    .by_uri
+                    .get(&normalize_uri(&uri))
+                    .is_some_and(|p| is_unlinked_list(&p.items)))
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -2249,6 +2377,36 @@ mod tests {
         assert!(!is_outdated_list(&full, std::slice::from_ref(&native)));
         assert!(!is_outdated_list(&full, &[a.clone(), b.clone()]));
         assert!(!is_outdated_list(std::slice::from_ref(&a), &full));
+    }
+
+    #[test]
+    fn the_error_limit_is_not_an_error_and_the_list_is_partial() {
+        let item = |code: &str, message: &str| DiagnosticItem {
+            line: 1,
+            col: 1,
+            end_line: 1,
+            end_col: 2,
+            severity: "error".into(),
+            code: Some(code.into()),
+            source: Some("clang".into()),
+            message: message.into(),
+            related: Vec::new(),
+            fixes: Vec::new(),
+        };
+        let bad = item("undeclared_var_use", "Use of undeclared identifier 'x'");
+        for marker in [
+            item("fatal_too_many_errors", "Too many errors emitted, stopping now"),
+            item("", "Too many errors emitted, stopping now"),
+        ] {
+            let cut = without_limit_marker(vec![marker, bad.clone()]);
+            assert_eq!(
+                (cut.items.as_slice(), cut.complete),
+                (std::slice::from_ref(&bad), false)
+            );
+            assert!(cut.problem.unwrap().contains("minimums"));
+        }
+        let all = without_limit_marker(vec![bad]);
+        assert!(all.complete && all.problem.is_none() && all.items.len() == 1);
     }
 
     #[test]

@@ -12,14 +12,14 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::client::{
-    parse_call_hierarchy_item, DiagnosticsResult, LspClient, Refresh, ServerCommand, SYMBOL_SEARCH_LIMIT,
+    parse_call_hierarchy_item, DiagnosticsResult, LspClient, Refresh, ServerCommand, SYMBOL_SEARCH_LIMIT, UNLINKED_FILE,
 };
 use crate::edit::{
     apply_changes, apply_checked, describe_changes, edit_items, edited_files, merge_aliases, plan_workspace_edit,
-    touched_files, verify_rename, Change, EditItem, EditPolicy, FileChange, RenameCheck,
+    touched_files, verify_rename, Change, EditItem, EditPolicy, FileChange, RawEdit, RenameCheck,
 };
 use crate::error::{LspError, Result};
-use crate::leftover::{self, LeftoverKind, Leftovers};
+use crate::leftover::{self, CodeUse, LeftoverKind, Leftovers};
 use crate::scan::{hash_bytes, Stamp};
 use crate::types::{
     attach_location_snippets, discover_workspace_root, identifier_at, is_cpp_header, outside_cargo_project,
@@ -47,6 +47,10 @@ const INDEX_START_GRACE: Duration = Duration::from_secs(3);
 const DEFAULT_MAX_SERVERS: usize = 3;
 /// Files opened to complete a rename clangd's index has only part of.
 const MAX_READ_MORE: usize = 40;
+/// Remaining uses clangd is asked about one by one, and for how long.
+const MAX_ASKED_USES: usize = 300;
+const ASK_USES_BUDGET: Duration = Duration::from_secs(10);
+const ASK_USE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Attempts to get a rename that matches the files on disk before refusing it.
 const RENAME_ATTEMPTS: u32 = 4;
 
@@ -441,6 +445,15 @@ impl LspPool {
         self.existing_client(kind, &root)?.busy()
     }
 
+    /// Why rust-analyzer knows nothing about `file` although it is ready: no crate includes
+    /// it. Never starts a server.
+    pub fn unlinked_note(&self, file: &Path, cancel: Option<&AtomicBool>) -> Option<&'static str> {
+        let abs = resolve_file(file, self.default_workspace.as_deref()).ok()?;
+        let (kind, root) = self.classify_file(&abs).ok()?;
+        let client = self.existing_client(kind, &root)?;
+        (client.busy().is_none() && client.is_unlinked(&abs, cancel).unwrap_or(false)).then_some(UNLINKED_FILE)
+    }
+
     /// [`Self::busy`] for a workspace-wide query.
     pub fn busy_workspace(&self, workspace: Option<&Path>, language_hint: Option<LanguageKind>) -> Option<String> {
         let (kind, root) = self.workspace_target(workspace, language_hint).ok()?;
@@ -484,10 +497,10 @@ impl LspPool {
     ) -> Scope {
         match client.kind() {
             LanguageKind::Cpp => client
-                .symbol_usr(file, line, col, self.req_timeout, cancel)
+                .symbol_usrs(file, line, col, self.req_timeout, cancel)
                 .ok()
-                .flatten()
-                .map_or(Scope::Project, |usr| usr_scope(&usr, file)),
+                .and_then(|usrs| usrs.first().map(|usr| usr_scope(usr, file)))
+                .unwrap_or(Scope::Project),
             LanguageKind::Rust => {
                 let [Change::Edit { file: edited, edits }] = plan else {
                     return Scope::Project;
@@ -978,7 +991,7 @@ impl LspPool {
         let has_db = client.kind() == LanguageKind::Rust || has_compile_db(client.workspace_root(), &abs);
         let mut attempt = 0;
         let mut read_more = client.kind() == LanguageKind::Cpp && has_db;
-        let (plan, scope, leftovers) = loop {
+        let (plan, scope, leftovers, kept) = loop {
             attempt += 1;
             self.settle_cross_file(&client, &abs, cancel)?;
             let edit = client.rename_with_cancel(&abs, line, col, new_name, self.req_timeout, cancel)?;
@@ -986,6 +999,7 @@ impl LspPool {
                 return Err(nothing());
             }
             let plan = merge_aliases(plan_workspace_edit(&edit)?);
+            let (plan, kept) = keep_path_modules(plan);
             // The server may still be catching up with a file that just changed.
             if let Err(e) = verify_rename(&plan, &check) {
                 if attempt >= RENAME_ATTEMPTS {
@@ -994,18 +1008,40 @@ impl LspPool {
                 check_cancel(cancel)?;
                 std::thread::sleep(Duration::from_millis(200) * attempt);
                 client.refresh(cancel)?;
+                // Servers count a UTF-8 BOM as a character of a file they read by themselves:
+                // hand over the text.
+                let misread: Vec<&Path> = plan
+                    .iter()
+                    .filter(|c| verify_rename(std::slice::from_ref(c), &check).is_err())
+                    .flat_map(|c| edited_files(std::slice::from_ref(c)))
+                    .take(MAX_READ_MORE)
+                    .collect();
+                client.open_files(&misread);
                 continue;
             }
             let scope = self.scope(&client, &abs, (line, col), &plan, cancel);
-            let leftovers = self.leftovers(&client, &abs, &check, scope, &plan);
+            let leftovers = self.leftovers(&client, &abs, &check, scope, &plan, &HashSet::new());
             // clangd's index misses headers reached through links and files outside the
             // build: open the ones that mention the name and ask once more.
             let unread = &leftovers.unread;
             if std::mem::take(&mut read_more) && !unread.is_empty() && unread.len() <= MAX_READ_MORE {
-                client.resync(&unread.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+                client.open_files(&unread.iter().map(PathBuf::as_path).collect::<Vec<_>>());
                 continue;
             }
-            break (plan, scope, leftovers);
+            if client.kind() == LanguageKind::Rust || leftovers.code.is_empty() {
+                break (plan, scope, leftovers, kept);
+            }
+            let (plan, suspects) = self.add_missed_uses(
+                &client,
+                &abs,
+                (line, col),
+                (&check.old, new_name),
+                plan,
+                &leftovers.code,
+                cancel,
+            )?;
+            let leftovers = self.leftovers(&client, &abs, &check, scope, &plan, &suspects);
+            break (plan, scope, leftovers, kept);
         };
         let leftovers = Some(leftovers)
             .filter(|l| l.total > 0 || l.search_truncated)
@@ -1050,6 +1086,10 @@ impl LspPool {
             (None, Some(l)) => Some(leftover_note(&check.old, l)),
             (None, None) => None,
         };
+        let note = match (note, kept) {
+            (Some(note), Some(kept)) => Some(format!("{note}; {kept}")),
+            (note, kept) => note.or(kept),
+        };
         Ok(RenameOutcome {
             applied,
             complete,
@@ -1061,6 +1101,88 @@ impl LspPool {
         })
     }
 
+    /// clangd's index files a use of a name brought in by `using ns::Name;` under that
+    /// declaration, so a rename started elsewhere misses it. Ask what the remaining plain-code
+    /// uses mean and add to `plan` those of the same symbol. Also returns the uses that may
+    /// mean it although clangd does not confirm it.
+    #[allow(clippy::too_many_arguments)]
+    fn add_missed_uses(
+        &self,
+        client: &LspClient,
+        file: &Path,
+        (line, col): (u32, u32),
+        (old, new_name): (&str, &str),
+        mut plan: Vec<Change>,
+        uses: &[CodeUse],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(Vec<Change>, HashSet<CodeUse>)> {
+        let target: HashSet<String> = client
+            .symbol_usrs(file, line, col, self.req_timeout, cancel)?
+            .iter()
+            .filter(|usr| !is_using_usr(usr))
+            .map(|usr| renamed_usr(usr).to_string())
+            .collect();
+        let using = plan.iter().any(|c| match c {
+            Change::Edit { file, edits } => {
+                std::fs::read_to_string(file).is_ok_and(|text| leftover::edits_using_declaration(&text, edits))
+            }
+            _ => false,
+        });
+        // Without such a declaration only files clangd parses anyway are worth asking about.
+        let edited: HashSet<PathBuf> = edited_files(&plan).map(Path::to_path_buf).collect();
+        let mut order: Vec<&CodeUse> = uses
+            .iter()
+            .filter(|u| using || edited.contains(&u.file) || client.is_open(&u.file))
+            .collect();
+        order.sort_by_key(|u| !edited.contains(&u.file));
+
+        let started = Instant::now();
+        let mut files: HashSet<&Path> = HashSet::new();
+        let mut suspects = HashSet::new();
+        for (asked, found) in order.into_iter().enumerate() {
+            check_cancel(cancel)?;
+            files.insert(&found.file);
+            let within_budget =
+                asked < MAX_ASKED_USES && files.len() <= MAX_READ_MORE && started.elapsed() < ASK_USES_BUDGET;
+            let answer = if within_budget {
+                client.symbol_usrs(
+                    &found.file,
+                    found.line + 1,
+                    found.character + 1,
+                    ASK_USE_TIMEOUT,
+                    cancel,
+                )
+            } else {
+                Ok(Vec::new())
+            };
+            let usrs = match answer {
+                Ok(usrs) => usrs,
+                Err(LspError::Cancelled) => return Err(LspError::Cancelled),
+                Err(_) => Vec::new(),
+            };
+            if usrs.iter().any(|usr| target.contains(usr)) {
+                let edit = RawEdit {
+                    start_line: found.line,
+                    start_char: found.character,
+                    end_line: found.line,
+                    end_char: found.character + old.encode_utf16().count() as u32,
+                    new_text: new_name.to_string(),
+                };
+                plan.push(Change::Edit {
+                    file: found.file.clone(),
+                    edits: vec![edit],
+                });
+            } else if (using && (usrs.is_empty() || usrs.iter().any(|usr| is_using_usr(usr))))
+                || (within_budget && usrs.is_empty() && found.qualified)
+            {
+                // Another overload behind the renamed `using`, a member of a template
+                // parameter, or an occurrence nobody looked at.
+                suspects.insert(found.clone());
+            }
+        }
+        Ok((merge_aliases(plan), suspects))
+    }
+
     /// Uses of the old name that the rename `plan` does not cover.
     fn leftovers(
         &self,
@@ -1069,6 +1191,7 @@ impl LspPool {
         check: &RenameCheck,
         scope: Scope,
         plan: &[Change],
+        suspects: &HashSet<CodeUse>,
     ) -> Leftovers {
         if scope == Scope::Function {
             return Leftovers::default();
@@ -1086,6 +1209,7 @@ impl LspPool {
                 only: (scope == Scope::File).then_some(file),
                 built: Some(&built).filter(|b| !b.is_empty()),
                 global: scope == Scope::Global,
+                suspects,
             },
             plan,
         )
@@ -1449,6 +1573,66 @@ fn usr_scope(usr: &str, file: &Path) -> Scope {
     }
 }
 
+/// USR of a `using ns::Name;` declaration.
+fn is_using_usr(usr: &str) -> bool {
+    usr.contains("@UD@")
+}
+
+/// The symbol a rename of `usr` renames: the class, for its constructors and destructor.
+fn renamed_usr(usr: &str) -> &str {
+    if let Some((class, function)) = usr.rsplit_once("@F@") {
+        let name = function.split('#').next().unwrap_or("").trim_start_matches('~');
+        let class_name = class.rsplit(['@', '>']).next().unwrap_or("");
+        if !name.is_empty() && name == class_name {
+            return class;
+        }
+    }
+    usr
+}
+
+/// rust-analyzer moves the file of a renamed module even if `#[path = "..."]` names it, and
+/// leaves the attribute alone. Keep such a file where it is; also returns a note about it.
+fn keep_path_modules(plan: Vec<Change>) -> (Vec<Change>, Option<String>) {
+    let moves: Vec<(PathBuf, PathBuf)> = plan
+        .iter()
+        .filter_map(|c| match c {
+            Change::Rename { from, to, .. } => Some((from.clone(), to.clone())),
+            _ => None,
+        })
+        .collect();
+    if moves.is_empty() {
+        return (plan, None);
+    }
+    let named = plan.iter().any(|c| match c {
+        Change::Edit { file, edits } => std::fs::read_to_string(file).is_ok_and(|text| {
+            leftover::module_paths(&text, edits).iter().any(|p| {
+                // For a `mod.rs`, the server moves a directory it expects but nobody has.
+                moves.iter().any(|(from, _)| from.ends_with(p) || !from.exists())
+            })
+        }),
+        _ => false,
+    });
+    if !named {
+        return (plan, None);
+    }
+    let mut kept = Vec::new();
+    for change in plan {
+        match change {
+            Change::Rename { .. } => {}
+            Change::Edit { file, edits } => {
+                let file = moves
+                    .iter()
+                    .find(|(_, to)| *to == file)
+                    .map_or(file, |(from, _)| from.clone());
+                kept.push(Change::Edit { file, edits });
+            }
+            other => kept.push(other),
+        }
+    }
+    let note = "the module's file keeps its name: a `#[path]` attribute points to it";
+    (kept, Some(note.to_string()))
+}
+
 fn leftover_note(old: &str, l: &Leftovers) -> String {
     let mut parts = Vec::new();
     if l.likely > 0 {
@@ -1460,7 +1644,7 @@ fn leftover_note(old: &str, l: &Leftovers) -> String {
         if has(LeftoverKind::NotInBuild) {
             places.push("files missing from compile_commands.json");
         }
-        if has(LeftoverKind::Code) && l.likely == l.total {
+        if has(LeftoverKind::Code) && (l.likely == l.total || places.is_empty()) {
             places.push("code the server did not link to it");
         }
         if has(LeftoverKind::DocTest) {
@@ -1472,7 +1656,7 @@ fn leftover_note(old: &str, l: &Leftovers) -> String {
         ));
     } else if l.total > 0 {
         parts.push(format!(
-            "`{old}` still appears {} time(s) in code the server did not link to this symbol: another symbol with the same name, or code disabled by cfg/#if",
+            "`{old}` still appears {} time(s) in code the server did not link to this symbol: another symbol with the same name, code disabled by cfg/#if, or code it cannot resolve",
             l.total
         ));
     }
@@ -2079,6 +2263,191 @@ while True:
         std::fs::write(file("Cargo.toml"), manifest).unwrap();
         let again = pool.diagnostics(&file("src/lib.rs"), wait).unwrap();
         assert!(again.complete, "{again:?}");
+    }
+
+    #[test]
+    fn a_using_declaration_is_told_from_an_alias() {
+        for (text, expected) in [
+            ("using ns::X;\n", true),
+            ("int main() { using ::a::ns::X; }\n", true),
+            ("// one;\nusing /* two */ ns::X;\n", true),
+            ("using Q = ns::X;\n", false),
+            ("int using_it; ns::X x;\n", false),
+        ] {
+            let at = text.rfind("::X").unwrap() + 2;
+            let line = text[..at].matches('\n').count() as u32;
+            let character = (at - text[..at].rfind('\n').map_or(0, |i| i + 1)) as u32;
+            let edit = RawEdit {
+                start_line: line,
+                start_char: character,
+                end_line: line,
+                end_char: character + 1,
+                new_text: "Y".into(),
+            };
+            assert_eq!(leftover::edits_using_declaration(text, &[edit]), expected, "{text}");
+        }
+        for (usr, renamed) in [
+            ("c:@N@n@S@Box@F@Box#I#", "c:@N@n@S@Box"),
+            ("c:@N@n@S@Box@F@~Box#", "c:@N@n@S@Box"),
+            ("c:@N@n@S@Box@F@get#", "c:@N@n@S@Box@F@get#"),
+            ("c:@F@Box#", "c:@F@Box#"),
+        ] {
+            assert_eq!(renamed_usr(usr), renamed);
+        }
+    }
+
+    #[test]
+    fn a_module_with_a_path_attribute_keeps_its_file() {
+        let decl = "/// mod old;\n#[path = \"./other/x.rs\"]\npub(crate) mod old;\nmod plain;\n";
+        let (_tmp, root) = project(&[("src/lib.rs", decl), ("src/other/x.rs", ""), ("src/plain.rs", "")]);
+        let plan = |line: u32, start: u32, end: u32, from: &str, to: &str| {
+            vec![
+                Change::Edit {
+                    file: root.join("src/lib.rs"),
+                    edits: vec![RawEdit {
+                        start_line: line,
+                        start_char: start,
+                        end_line: line,
+                        end_char: end,
+                        new_text: "new".into(),
+                    }],
+                },
+                Change::Rename {
+                    from: root.join(from),
+                    to: root.join(to),
+                    overwrite: false,
+                },
+            ]
+        };
+        let (kept, note) = keep_path_modules(plan(2, 15, 18, "src/other/x.rs", "src/other/new.rs"));
+        assert!(kept.len() == 1 && note.unwrap().contains("#[path]"), "{kept:?}");
+        let ordinary = plan(3, 4, 9, "src/plain.rs", "src/new.rs");
+        assert_eq!(keep_path_modules(ordinary.clone()), (ordinary, None));
+    }
+
+    /// Renames of the same length, each right after the other: neither sizes nor
+    /// timestamps tell clangd that the header changed.
+    #[test]
+    fn live_clangd_sees_a_header_edited_by_the_previous_rename() {
+        if !has_tools(&["clangd"]) {
+            return;
+        }
+        let header =
+            "#pragma once\nstruct S { int campo; int g0a(int x) const { return x + campo; } };\nint livre(int);\n";
+        let b = "#include \"a.hpp\"\nint b(S s) { return s.g0a(1) + s.campo + livre(2); }\n";
+        let c = "#include \"a.hpp\"\nint c(const S& s) { return s.g0a(3); }\n";
+        let (_tmp, root) = project(&[
+            ("include/a.hpp", header),
+            ("src/a.cpp", "#include \"a.hpp\"\nint livre(int x) { return x; }\n"),
+            ("src/b.cpp", b),
+            ("src/c.cpp", c),
+        ]);
+        std::fs::write(
+            root.join("compile_commands.json"),
+            compile_db(&root, &["src/a.cpp", "src/b.cpp", "src/c.cpp"]),
+        )
+        .unwrap();
+        let pool = LspPool::new(Some(root.clone()));
+        let wait = Some(Duration::from_secs(60));
+        pool.diagnostics(&root.join("src/c.cpp"), wait).unwrap();
+        for i in 1..=6 {
+            let new = format!("g{i}a");
+            // From a use and from the declaration, in turns.
+            let (file, at) = if i % 2 == 1 {
+                ("src/b.cpp", (2, 24))
+            } else {
+                ("include/a.hpp", (2, 28))
+            };
+            let out = rename_ready(&pool, &root.join(file), at, &new);
+            assert!(out.applied && out.complete, "{i}: {out:?}");
+            for (file, text) in [("include/a.hpp", header), ("src/b.cpp", b), ("src/c.cpp", c)] {
+                assert_eq!(read(&root, file), text.replace("g0a", &new), "{i}: {file}");
+            }
+            for file in ["src/b.cpp", "src/c.cpp"] {
+                let clean = pool.diagnostics(&root.join(file), wait).unwrap();
+                assert!(clean.complete && clean.items.is_empty(), "{i}: {file}: {clean:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn live_clangd_renames_uses_behind_a_using_declaration() {
+        if !has_tools(&["clangd"]) {
+            return;
+        }
+        let main = "#include \"loja.hpp\"\nusing loja::Pedido;\nusing loja::fn;\nnamespace k { struct Pedido {}; Pedido w; }\nint main() { Pedido p(1); return loja::total(p) + fn(1) + fn(\"é\"); }\n";
+        let (_tmp, root) = project(&[
+            (
+                "include/loja.hpp",
+                "#pragma once\nnamespace loja {\nstruct Pedido { Pedido(int); };\nint total(const Pedido& p);\nint fn(int);\nint fn(const char*);\n}\n",
+            ),
+            ("src/main.cpp", main),
+        ]);
+        std::fs::write(root.join("compile_commands.json"), compile_db(&root, &["src/main.cpp"])).unwrap();
+        let pool = LspPool::new(Some(root.clone()));
+        let header = root.join("include/loja.hpp");
+        let out = rename_ready(&pool, &header, (3, 8), "Ordem");
+        assert!(out.applied && out.complete, "{out:?}");
+        let renamed = main
+            .replace("loja::Pedido", "loja::Ordem")
+            .replace("{ Pedido p", "{ Ordem p");
+        assert_eq!(read(&root, "src/main.cpp"), renamed);
+
+        // The declaration names both overloads and only one is renamed.
+        let out = rename_ready(&pool, &header, (5, 5), "gn");
+        assert!(out.applied && !out.complete, "{out:?}");
+        assert!(read(&root, "src/main.cpp").contains("gn(1) + fn("), "{out:?}");
+        assert_eq!(out.leftovers.unwrap().items[0].line, 5);
+    }
+
+    #[test]
+    fn live_rust_analyzer_byte_order_marks_paths_and_unlinked_files() {
+        if !has_tools(&["rust-analyzer", "cargo"]) {
+            return;
+        }
+        let (_tmp, root) = project(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"a\"]\nresolver = \"2\"\n"),
+            ("a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            (
+                "a/src/lib.rs",
+                "pub mod b;\npub fn soma(a: i32) -> i32 { a }\n#[path = \"outro/x.rs\"]\npub mod especial;\npub struct P { pub xy: i32 }\n",
+            ),
+            (
+                "a/src/b.rs",
+                "\u{feff}use crate::{soma, P}; pub fn p(xy: i32) -> P { P { xy } }\npub fn t() -> i32 { soma(1) }\n",
+            ),
+            ("a/src/outro/x.rs", "pub fn e() -> i32 { 1 }\n"),
+        ]);
+        let pool = LspPool::new(Some(root.clone())).with_timeouts(
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_secs(600),
+        );
+        let lib = root.join("a/src/lib.rs");
+        let wait = Some(Duration::from_secs(90));
+        let clean = pool.diagnostics(&lib, wait).unwrap();
+        assert!(clean.complete && clean.items.is_empty(), "{clean:?}");
+
+        // `solto.rs` appears while the server is running, below a manifest but in no crate.
+        std::fs::write(root.join("solto.rs"), "pub fn main() { let x: i32 = \"a\"; }\n").unwrap();
+        let loose = pool.diagnostics(&root.join("solto.rs"), wait).unwrap();
+        assert!(!loose.complete && loose.problem.is_some(), "{loose:?}");
+        assert_eq!(pool.unlinked_note(&root.join("solto.rs"), None), Some(UNLINKED_FILE));
+        assert_eq!(pool.unlinked_note(&lib, None), None);
+
+        // `b.rs` was only read by the server itself, byte order mark included.
+        let out = rename_ready(&pool, &lib, (2, 8), "total");
+        assert!(out.applied && out.complete, "{out:?}");
+        assert!(read(&root, "a/src/b.rs").starts_with("\u{feff}use crate::{total, P};"));
+        assert!(read(&root, "a/src/b.rs").contains("{ total(1) }"));
+        assert!(rename_ready(&pool, &lib, (5, 20), "campo").applied);
+        assert!(read(&root, "a/src/b.rs").contains("P { campo: xy }"));
+
+        let out = rename_ready(&pool, &lib, (4, 9), "esp");
+        assert!(out.applied && out.note.unwrap().contains("#[path]"));
+        assert!(root.join("a/src/outro/x.rs").is_file() && read(&root, "a/src/lib.rs").contains("pub mod esp;"));
+        let compiles = pool.diagnostics(&lib, wait).unwrap();
+        assert!(compiles.complete && compiles.items.is_empty(), "{compiles:?}");
     }
 
     #[test]

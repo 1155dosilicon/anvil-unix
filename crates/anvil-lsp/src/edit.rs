@@ -287,7 +287,9 @@ impl RenameCheck {
                 (Some(a), Some(b)) if a == b => {
                     // Rust field shorthand (`S { x }` -> `S { x: y }`) and `use a::X as Y`
                     // insert text right before or after the name.
-                    if identifier_around(body, a) == Some(self.old.as_str()) {
+                    let inside = body[..a].chars().next_back().is_some_and(is_ident_char)
+                        && body[a..].chars().next().is_some_and(is_ident_char);
+                    if !inside && identifier_around(body, a) == Some(self.old.as_str()) {
                         continue;
                     }
                     String::new()
@@ -1136,6 +1138,10 @@ mod tests {
         ] {
             assert!(check.verify(f, text, std::slice::from_ref(&bad)).is_err(), "{bad:?}");
         }
+        // One column off (a server that counts the byte order mark): inside the name.
+        let long = RenameCheck { old: "nome".into() };
+        assert!(long.verify(f, "P { nome }", &[e(0, 4, 0, 4, "y: ")]).is_ok());
+        assert!(long.verify(f, "P { nome }", &[e(0, 5, 0, 5, "y: ")]).is_err());
     }
 
     #[test]

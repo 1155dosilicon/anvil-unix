@@ -61,6 +61,19 @@ pub struct Leftovers {
     /// Files with occurrences the server might still link to the symbol if it reads them.
     #[serde(skip)]
     pub unread: Vec<PathBuf>,
+    /// Every occurrence of kind [`LeftoverKind::Code`].
+    #[serde(skip)]
+    pub code: Vec<CodeUse>,
+}
+
+/// Where a plain-code occurrence starts, in LSP coordinates (0-based line, UTF-16 character).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CodeUse {
+    pub file: PathBuf,
+    pub line: u32,
+    pub character: u32,
+    /// After `.`, `->` or `::`.
+    pub qualified: bool,
 }
 
 /// What to search for, and where.
@@ -74,13 +87,15 @@ pub struct Search<'a> {
     pub built: Option<&'a HashSet<PathBuf>>,
     /// The symbol is global in C/C++: the same name elsewhere most likely means it.
     pub global: bool,
+    /// Plain-code occurrences that probably mean the symbol as well.
+    pub suspects: &'a HashSet<CodeUse>,
 }
 
 /// Search the project for whole-word uses of the old name outside `changes` (not yet applied).
 /// Ordinary comments and string literals do not count.
 pub fn find(search: &Search<'_>, changes: &[Change]) -> Leftovers {
     let mut out = Leftovers::default();
-    let mut hits: Vec<Leftover> = Vec::new();
+    let mut hits: Vec<(bool, Leftover)> = Vec::new();
     let mut read = 0u64;
     let files = match search.only {
         Some(f) => vec![f.to_path_buf()],
@@ -142,23 +157,100 @@ pub fn find(search: &Search<'_>, changes: &[Change]) -> Leftovers {
             if readable && out.unread.last() != Some(&file) {
                 out.unread.push(file.clone());
             }
-            out.total += 1;
-            out.likely += usize::from(search.global || kind != LeftoverKind::Code);
-            out.in_other_files += usize::from(!edited);
             let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+            let line_number = text[..at].matches('\n').count() as u32;
+            let mut suspect = false;
+            if kind == LeftoverKind::Code {
+                let before = text[start..at].trim_start_matches('\u{feff}');
+                let found = CodeUse {
+                    file: file.clone(),
+                    line: line_number,
+                    character: before.encode_utf16().count() as u32,
+                    qualified: ["::", ".", "->"].iter().any(|q| before.trim_end().ends_with(q)),
+                };
+                suspect = search.suspects.contains(&found);
+                out.code.push(found);
+            }
+            out.total += 1;
+            out.likely += usize::from(search.global || suspect || kind != LeftoverKind::Code);
+            out.in_other_files += usize::from(!edited);
             let line = text[start..].lines().next().unwrap_or("");
-            hits.push(Leftover {
-                file: file.clone(),
-                line: text[..at].matches('\n').count() as u32 + 1,
-                kind,
-                snippet: clip_snippet(line),
-            });
+            hits.push((
+                !suspect,
+                Leftover {
+                    file: file.clone(),
+                    line: line_number + 1,
+                    kind,
+                    snippet: clip_snippet(line),
+                },
+            ));
         }
     }
-    hits.sort_by(|a, b| (a.kind, &a.file, a.line).cmp(&(b.kind, &b.file, b.line)));
+    hits.sort_by(|(a_rest, a), (b_rest, b)| (a.kind, a_rest, &a.file, a.line).cmp(&(b.kind, b_rest, &b.file, b.line)));
     hits.truncate(MAX_LISTED);
-    out.items = hits;
+    out.items = hits.into_iter().map(|(_, l)| l).collect();
     out
+}
+
+/// Files named by `#[path = "..."]` on the `mod` declarations that `edits` rename, without
+/// the leading `./` and `../`.
+pub(crate) fn module_paths(text: &str, edits: &[crate::edit::RawEdit]) -> Vec<PathBuf> {
+    let inert = inert_spans(text, LanguageKind::Rust);
+    let mut paths = Vec::new();
+    for (start, _) in edit_spans(text, edits) {
+        let before = text[..start].trim_end();
+        if !before.strip_suffix("mod").is_some_and(|b| !b.ends_with(is_ident_char)) {
+            continue;
+        }
+        let from = text[..start]
+            .match_indices([';', '{', '}'])
+            .map(|(i, _)| i)
+            .rfind(|&i| !within(&inert, i))
+            .map_or(0, |i| i + 1);
+        for at in word_offsets(&text[from..start], "path") {
+            let at = from + at;
+            let value = text[at + 4..start].trim_start().strip_prefix('=').map(str::trim_start);
+            let Some(quoted) = value.filter(|_| !within(&inert, at)) else {
+                continue;
+            };
+            let literal = quoted.trim_start_matches(['r', '#']).strip_prefix('"');
+            if let Some((name, _)) = literal.and_then(|l| l.split_once('"')) {
+                let mut file = PathBuf::new();
+                for part in Path::new(name).components() {
+                    match part {
+                        std::path::Component::Normal(p) => file.push(p),
+                        std::path::Component::CurDir => {}
+                        _ => file = PathBuf::new(),
+                    }
+                }
+                if !file.as_os_str().is_empty() {
+                    paths.push(file);
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// Whether one of `edits` renames the name a declaration such as `using ns::Name;` brings in.
+pub(crate) fn edits_using_declaration(text: &str, edits: &[crate::edit::RawEdit]) -> bool {
+    let inert = inert_spans(text, LanguageKind::Cpp);
+    edit_spans(text, edits).into_iter().any(|(start, end)| {
+        let from = text[..start]
+            .match_indices([';', '{', '}'])
+            .map(|(i, _)| i)
+            .rfind(|&i| !within(&inert, i))
+            .map_or(0, |i| i + 1);
+        let statement = &text[from..start];
+        let using = word_offsets(statement, "using")
+            .into_iter()
+            .rfind(|&i| !within(&inert, from + i));
+        using.is_some_and(|i| {
+            let head = statement[i..].trim_end();
+            // `using X = ns::Name;` declares another name.
+            head.ends_with("::") && !head.contains('=') && text[end..].trim_start().starts_with([';', ',', '.'])
+        })
+    })
 }
 
 /// Byte offsets of `word` as a whole identifier.
@@ -431,6 +523,7 @@ mod tests {
             only: None,
             built: Some(&built),
             global: false,
+            suspects: &HashSet::new(),
         };
         let l = find(&search, &changes);
         assert_eq!(
