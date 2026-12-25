@@ -292,7 +292,11 @@ fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunReport {
     let errors_omitted = errors.saturating_sub(max_errors);
     let warnings_omitted = total_warnings.saturating_sub(max_warnings);
     for (i, d) in p.diagnostics.iter_mut().enumerate() {
-        if ctx.verbose {
+        if d.code.as_deref() == Some("valgrind") {
+            // Stack frames, in order: every one of the first few matters.
+            d.notes_omitted += d.notes.len().saturating_sub(8);
+            d.notes.truncate(8);
+        } else if ctx.verbose {
             d.trim_notes(30);
         } else {
             // Inside a system header the project line says more than the library's chain.
