@@ -254,26 +254,74 @@ fn check_environment(env: &BTreeMap<String, String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the shell that starts the program would hand the variable over as it is. Shells drop the
+/// names that they could not write themselves (dash), and set or hide those that they use.
+fn survives_shell(name: &str) -> bool {
+    const OWN: [&str; 32] = [
+        "_",
+        "COMP_WORDBREAKS",
+        "DIRSTACK",
+        "EUID",
+        "FUNCNAME",
+        "GROUPS",
+        "HISTCMD",
+        "HOSTNAME",
+        "HOSTTYPE",
+        "IFS",
+        "LINENO",
+        "MACHTYPE",
+        "OLDPWD",
+        "OPTARG",
+        "OPTERR",
+        "OPTIND",
+        "OSTYPE",
+        "PIPESTATUS",
+        "POSIXLY_CORRECT",
+        "PPID",
+        "PS1",
+        "PS2",
+        "PS3",
+        "PS4",
+        "PWD",
+        "RANDOM",
+        "REPLY",
+        "SECONDS",
+        "SHELLOPTS",
+        "SHLVL",
+        "SRANDOM",
+        "UID",
+    ];
+    name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && !["BASH", "EPOCH", "KSH_"].iter().any(|p| name.starts_with(p))
+        && !OWN.contains(&name)
+}
+
+/// Whether GDB starts `program` by a path with `=`: it resolves the links in the directory.
+fn has_equals_sign(program: &Path) -> bool {
+    let resolved = program.parent().and_then(|dir| dir.canonicalize().ok());
+    let has = |p: &Path| p.as_os_str().as_encoded_bytes().contains(&b'=');
+    has(program) || resolved.is_some_and(|dir| has(&dir))
+}
+
 /// The GDB commands that set the variables of `program`.
 fn gdb_environment(env: &BTreeMap<String, String>, program: &Path) -> Result<Vec<String>, String> {
     let mut commands = Vec::new();
-    // `set environment` trims the value, and ends the name at a space.
-    let is_plain = |k: &str, v: &str| v.trim() == v && !k.contains(char::is_whitespace);
-    let (plain, padded): (Vec<_>, Vec<_>) = env.iter().partition(|(k, v)| is_plain(k, v));
+    // `set environment` trims the value, and the variable then goes through a shell.
+    let is_plain = |k: &str, v: &str| v.trim() == v && survives_shell(k);
+    let (plain, special): (Vec<_>, Vec<_>) = env.iter().partition(|(k, v)| is_plain(k, v));
     commands.extend(plain.iter().map(|(k, v)| format!("set environment {k}={v}")));
-    if padded.is_empty() {
+    if special.is_empty() {
         return Ok(commands);
     }
     // The wrapper goes in the command line of the shell that starts the program, before its path.
     // GDB expects it to call `exec` exactly once.
-    if program.as_os_str().as_encoded_bytes().contains(&b'=') {
+    if has_equals_sign(program) {
         // `env` would take that path for one more variable and, left without a command, print the
         // whole environment of this server.
         let mut script = String::new();
-        for (k, v) in padded {
-            let is_name = k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && !k.starts_with(|c: char| c.is_ascii_digit());
-            if !is_name {
+        for (k, v) in special {
+            if !survives_shell(k) {
                 return Err(format!(
                     "GDB cannot set the variable {k:?} for a program with `=` in its path; use `debugger: \"lldb\"` or move the program"
                 ));
@@ -283,13 +331,16 @@ fn gdb_environment(env: &BTreeMap<String, String>, program: &Path) -> Result<Vec
         script.push_str("exec \"$@\"");
         commands.push(format!("set exec-wrapper /bin/sh -c {} sh", sh_quote(&script)));
     } else {
-        let wrapped: String = padded
+        let wrapped: String = special
             .iter()
             .map(|(k, v)| format!(" {}", sh_quote(&format!("{k}={v}"))))
             .collect();
         let tool = find_tool("env").ok_or_else(|| {
-            "GDB cannot set a variable with spaces around its value without the `env` tool, which was not found on PATH"
-                .to_string()
+            let names: Vec<_> = special.iter().map(|(k, _)| format!("`{k}`")).collect();
+            format!(
+                "GDB cannot set {} without the `env` tool, which was not found on PATH",
+                names.join(", ")
+            )
         })?;
         commands.push(format!(
             "set exec-wrapper {} --{wrapped}",
@@ -929,6 +980,79 @@ int main(int argc, char **argv) {
         assert_eq!(rep.exit_status, Some(7), "{rep:?}");
         for bad in [("", "v"), ("A=B", "v"), ("A", "x\0y")] {
             assert!(run(&[bad]).unwrap_err().contains("cannot set the variable"), "{bad:?}");
+        }
+    }
+
+    /// The shell that starts the program drops some names (dash) and has its own values for others.
+    #[test]
+    fn gdb_hands_over_the_variables_that_a_shell_would_change() {
+        if !debuggers().contains(&"gdb") {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        // Counts the arguments that are not in its environment.
+        let src = "#include <string.h>\nextern char **environ;\nint main(int argc, char **argv) {\n  int missing = 0;\n  for (int i = 1; i < argc; i++) {\n    char **e = environ;\n    while (*e && strcmp(*e, argv[i])) e++;\n    missing += !*e;\n  }\n  return missing;\n}\n";
+        let Some(built) = compile(tmp.path(), "vars.c", src) else {
+            return;
+        };
+        let dir = tmp.path().join("a=b");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::copy(&built, dir.join("vars")).unwrap();
+        // GDB starts the program by its real path.
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let run = |program: PathBuf, env: &[(&str, &str)]| {
+            run_debug(
+                &DebugRequest {
+                    program,
+                    args: env.iter().map(|(k, v)| format!("{k}={v}")).collect(),
+                    cwd: tmp.path().to_path_buf(),
+                    stdin: None,
+                    env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                    breakpoints: vec![],
+                    commands: vec![],
+                    debugger: Some("gdb".into()),
+                    timeout: Duration::from_secs(60),
+                },
+                &CallContext::default(),
+            )
+        };
+        let changed = [
+            ("a.b", "1"),
+            ("1x", "2"),
+            ("é-%", "it's $HOME"),
+            ("UID", " 5 "),
+            ("PWD", "/nowhere"),
+            ("OLDPWD", "x"),
+            ("IFS", ":"),
+            ("PS1", "$ "),
+            ("PPID", "1"),
+            ("SHLVL", "x"),
+            ("OPTIND", "7"),
+            ("LINENO", "9"),
+            ("RANDOM", "4"),
+            ("SHELLOPTS", "xtrace"),
+            ("BASH_VERSION", "3"),
+            ("POSIXLY_CORRECT", "0"),
+            ("_", "u"),
+        ];
+        let plain = [
+            ("EMPTY", ""),
+            ("PADDED", " v\t"),
+            ("LINES2", "a\nb"),
+            ("SHELL", "/bin/x"),
+        ];
+        let all: Vec<_> = changed.iter().chain(&plain).copied().collect();
+        let rep = run(built, &all).unwrap();
+        assert_eq!(rep.exit_status, Some(0), "{rep:?}");
+        for program in [dir.join("vars"), link.join("vars")] {
+            let rep = run(program.clone(), &plain).unwrap();
+            assert_eq!(rep.exit_status, Some(0), "{rep:?}");
+            // Refused by name, not run without them.
+            for var in changed {
+                let e = run(program.clone(), &[plain[0], var]).unwrap_err();
+                assert!(e.contains(&format!("{:?}", var.0)) && e.contains("in its path"), "{e}");
+            }
         }
     }
 
