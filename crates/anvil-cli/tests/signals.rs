@@ -92,8 +92,59 @@ fn a_signal_does_not_leave_the_debugger_input_on_disk() {
             .filter(|n| n != "home")
             .count()
     };
-    wait_for("the program to start", || running("4005.5") >= 2 && left() > 0);
+    wait_for("the program to start", || running("4005.5") >= 1 && left() > 0);
     end_with(server, libc::SIGTERM);
     assert_eq!(left(), 0);
     wait_for("everything to be killed", || running("4005.5") == 0);
+}
+
+#[test]
+fn a_client_that_ignores_sigchld_gets_the_real_exit_status() {
+    use std::os::unix::process::CommandExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_anvil-unix"));
+    cmd.arg("mcp")
+        .current_dir(tmp.path())
+        .env("ANVIL_HOME", tmp.path().join("home"))
+        .env("TMPDIR", tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    // SAFETY: `signal` is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut server = cmd.spawn().unwrap();
+    let calls = [
+        json!({"program": "sh", "args": ["-c", "echo hi; exit 3"]}),
+        // A program that cannot start: the standard library waits for the failed child.
+        json!({"program": "./broken"}),
+    ];
+    std::fs::write(tmp.path().join("broken"), "#!/nonexistent/interpreter\n").unwrap();
+    std::fs::set_permissions(
+        tmp.path().join("broken"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    for (id, args) in calls.iter().enumerate() {
+        let call = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "run_program", "arguments": args}});
+        writeln!(server.stdin.as_mut().unwrap(), "{call}").unwrap();
+    }
+    // Closes stdin; the server answers what it was asked and ends.
+    let out = server.wait_with_output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let answer = |id: usize| -> Value {
+        let line = text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap());
+        let found = line
+            .into_iter()
+            .find(|v| v["id"] == id)
+            .unwrap_or_else(|| panic!("{text}"));
+        serde_json::from_str(found["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let ran = answer(0);
+    assert_eq!(ran["exit_code"], 3, "{text}");
+    assert!(ran.get("timed_out").is_none(), "{text}");
+    assert!(answer(1)["error"].as_str().unwrap().contains("No such file"), "{text}");
 }

@@ -65,6 +65,42 @@ fn escape_lldb_arg(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', r"\\").replace('"', "\\\""))
 }
 
+/// `prefix` + `value` as one word of `settings set`.
+///
+/// LLDB evaluates backticks in these commands, even between quotes, and strips one more pair of
+/// quotes from the value itself (or refuses the command when only one side has them).
+fn lldb_setting(prefix: &str, value: &str) -> String {
+    let word = if value.starts_with(['"', '\'']) || value.starts_with(char::is_whitespace) {
+        format!("{prefix}\"{value}\"")
+    } else {
+        format!("{prefix}{value}")
+    };
+    escape_lldb_arg(&word).replace('`', "\\`")
+}
+
+/// The commands that set the program's arguments and start it.
+fn lldb_launch(args: &[String]) -> Result<Vec<String>, String> {
+    if args.is_empty() {
+        return Ok(vec!["process launch".into()]);
+    }
+    // LLDB 14 drops empty strings from `target.run-args`. `process launch` keeps them, but whether
+    // a backtick must be escaped there depends on the version.
+    if args.iter().any(String::is_empty) {
+        if args.iter().any(|a| a.contains('`')) {
+            return Err(
+                "LLDB cannot pass both an empty argument and one with a backtick; use `debugger: \"gdb\"`".into(),
+            );
+        }
+        let words: Vec<String> = args.iter().map(|a| escape_lldb_arg(a)).collect();
+        return Ok(vec![format!("process launch -- {}", words.join(" "))]);
+    }
+    let words: Vec<String> = args.iter().map(|a| lldb_setting("", a)).collect();
+    Ok(vec![
+        format!("settings set -- target.run-args {}", words.join(" ")),
+        "process launch".into(),
+    ])
+}
+
 fn breakpoint_command(spec: &str) -> String {
     let spec = spec.trim();
     if let Some((file, line)) = spec.rsplit_once(':') {
@@ -101,7 +137,14 @@ const LLDB_VARIABLES: &str = "frame variable";
 
 /// The LLDB commands of a session. They go in a file read with `--stop-on-error false`: given as
 /// `-o` options, the first failing one would silently drop the rest.
-fn lldb_script(req: &DebugRequest, stdin_file: Option<&Path>, is_rust: bool) -> String {
+fn lldb_script(req: &DebugRequest, stdin_file: Option<&Path>, is_rust: bool) -> Result<String, String> {
+    // The script has one command per line, and LLDB has no escape for a line break.
+    let breaks = |s: &String| s.contains(['\n', '\0']);
+    if req.args.iter().any(breaks) || req.env.iter().any(|(k, v)| breaks(k) || breaks(v)) {
+        return Err(
+            "LLDB cannot pass a line break or NUL in `args` or `env`; for a line break use `debugger: \"gdb\"`".into(),
+        );
+    }
     let backtrace = format!("thread backtrace -c {BACKTRACE_REQUEST}");
     let mut lines = vec![
         "settings set auto-confirm true".to_string(),
@@ -114,15 +157,11 @@ fn lldb_script(req: &DebugRequest, stdin_file: Option<&Path>, is_rust: bool) -> 
         .to_string(),
         format!(
             "settings set target.input-path {}",
-            escape_lldb_arg(&stdin_file.unwrap_or(Path::new("/dev/null")).display().to_string())
+            lldb_setting("", &stdin_file.unwrap_or(Path::new("/dev/null")).display().to_string())
         ),
     ];
     if !req.env.is_empty() {
-        let vars: Vec<String> = req
-            .env
-            .iter()
-            .map(|(k, v)| escape_lldb_arg(&format!("{k}={v}")))
-            .collect();
+        let vars: Vec<String> = req.env.iter().map(|(k, v)| lldb_setting(&format!("{k}="), v)).collect();
         lines.push(format!("settings set target.env-vars {}", vars.join(" ")));
     }
     lines.extend(req.breakpoints.iter().map(|b| breakpoint_command(b)));
@@ -131,7 +170,7 @@ fn lldb_script(req: &DebugRequest, stdin_file: Option<&Path>, is_rust: bool) -> 
             "breakpoint set --name rust_panic --auto-continue true --command \"{backtrace}\""
         ));
     }
-    lines.push("process launch".into());
+    lines.extend(lldb_launch(&req.args)?);
     lines.push(backtrace.clone());
     lines.push(LLDB_VARIABLES.into());
     lines.extend(req.commands.iter().cloned());
@@ -140,10 +179,10 @@ fn lldb_script(req: &DebugRequest, stdin_file: Option<&Path>, is_rust: bool) -> 
         lines.push(LLDB_VARIABLES.into());
     }
     lines.push(String::new());
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
-fn lldb_args(req: &DebugRequest, program: &Path, script: &Path) -> Vec<String> {
+fn lldb_args(program: &Path, script: &Path) -> Vec<String> {
     // Not `--batch`: it drops the remaining commands when the program crashes.
     let mut args: Vec<String> = vec!["--no-lldbinit".into(), "--no-use-colors".into(), "-o".into()];
     args.push(format!(
@@ -151,7 +190,6 @@ fn lldb_args(req: &DebugRequest, program: &Path, script: &Path) -> Vec<String> {
         escape_lldb_arg(&script.display().to_string())
     ));
     args.extend(["-o".into(), "quit".into(), "--".into(), program.display().to_string()]);
-    args.extend(req.args.iter().cloned());
     args
 }
 
@@ -200,6 +238,12 @@ fn gdb_args(req: &DebugRequest, program: &Path, stdin_file: Option<&Path>, panic
         "set width 0".into(),
         "set filename-display absolute".into(),
     ];
+    // GDB starts the program through `$SHELL`, which `run_debug` points at a POSIX shell so that the
+    // quoting below holds. The program itself still sees the user's.
+    commands.push(match std::env::var("SHELL") {
+        Ok(shell) => format!("set environment SHELL={shell}"),
+        Err(_) => "unset environment SHELL".into(),
+    });
     for (k, v) in &req.env {
         commands.push(format!("set environment {k}={v}"));
     }
@@ -214,10 +258,18 @@ fn gdb_args(req: &DebugRequest, program: &Path, stdin_file: Option<&Path>, panic
     if let Some(script) = panic_script {
         commands.push(format!("source {}", script.display()));
     }
-    commands.push(match stdin_file {
-        Some(path) => format!("run < '{}'", path.display().to_string().replace('\'', "'\\''")),
-        None => "run".into(),
-    });
+    // Anything after `run`, a redirection included, replaces the arguments given with `--args`.
+    let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    let mut run = String::from("run");
+    for arg in &req.args {
+        run.push(' ');
+        run.push_str(&quote(arg));
+    }
+    if let Some(path) = stdin_file {
+        run.push_str(" < ");
+        run.push_str(&quote(&path.display().to_string()));
+    }
+    commands.push(run);
     let inspect = [
         gdb_echo(GDB_BT_BEGIN),
         format!("bt {BACKTRACE_REQUEST}"),
@@ -242,7 +294,6 @@ fn gdb_args(req: &DebugRequest, program: &Path, stdin_file: Option<&Path>, panic
     }
     args.push("--args".into());
     args.push(program.display().to_string());
-    args.extend(req.args.iter().cloned());
     args
 }
 
@@ -475,13 +526,16 @@ pub fn run_debug(req: &DebugRequest, ctx: &CallContext) -> Result<DebugReport, S
             .transpose()?;
         gdb_args(req, &exe, stdin_path.as_deref(), panics.as_deref())
     } else {
-        let script = write("script.lldb", &lldb_script(req, stdin_path.as_deref(), is_rust))?;
-        lldb_args(req, &exe, &script)
+        let script = write("script.lldb", &lldb_script(req, stdin_path.as_deref(), is_rust)?)?;
+        lldb_args(&exe, &script)
     };
 
     let mut cmd = Command::new(&debugger);
     // Without this, both debuggers may download symbols, and GDB asks a question about it.
     cmd.args(&args).current_dir(&req.cwd).env_remove("DEBUGINFOD_URLS");
+    if is_gdb {
+        cmd.env("SHELL", "/bin/sh");
+    }
     let label = debugger
         .file_name()
         .and_then(|s| s.to_str())
@@ -633,6 +687,109 @@ mod unit {
             &CallContext::default(),
         )
         .unwrap()
+    }
+
+    /// Every argument, some variables and the input must reach the program unchanged.
+    #[test]
+    fn arguments_environment_and_stdin_arrive_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = r#"#include <stdio.h>
+#include <stdlib.h>
+static void hex(FILE *f, const char *s) { for (; *s; s++) fprintf(f, "%02x", (unsigned char)*s); fputc('\n', f); }
+int main(int argc, char **argv) {
+  FILE *f = fopen("seen", "w");
+  for (int i = 1; i < argc; i++) hex(f, argv[i]);
+  for (const char *k = "ABC"; *k; k++) { char n[2] = {*k, 0}; const char *v = getenv(n); hex(f, v ? v : "unset"); }
+  const char *shell = getenv("SHELL"); hex(f, shell ? shell : "unset");
+  fclose(f);
+  int lines = 0, c;
+  while ((c = getchar()) != EOF) lines += c == '\n';
+  return lines;
+}
+"#;
+        let Some(exe) = compile(tmp.path(), "seen.c", src) else {
+            return;
+        };
+        let plain = [
+            "in",
+            "a b",
+            "  pad ",
+            "\"q\"",
+            "\"open",
+            "it's",
+            "'z'",
+            "$HOME",
+            "$$",
+            "*",
+            "~",
+            "#c",
+            "&",
+            "a;b|c",
+            "!x",
+            "<f",
+            "a\\b",
+            "\\",
+            "\\$x",
+            "--",
+            "-o",
+            "%s",
+            "tab\there",
+            "ação",
+        ];
+        let ticks = ["`1+1`", "`x`", "x`5*3`y", "\"`1+1`\"", "\\`x", "é`"];
+        let with_ticks: Vec<&str> = plain.iter().chain(&ticks).copied().collect();
+        let with_empty: Vec<&str> = [""].iter().chain(&plain).chain(&["", "end", ""]).copied().collect();
+        let env = [("A", "`1+1` \\ $x"), ("B", "\"open"), ("C", "'z'")];
+        let run = |d: &str, args: &[&str], stdin: Option<&str>| {
+            let _ = std::fs::remove_file(tmp.path().join("seen"));
+            run_debug(
+                &DebugRequest {
+                    program: exe.clone(),
+                    args: args.iter().map(|s| s.to_string()).collect(),
+                    cwd: tmp.path().to_path_buf(),
+                    stdin: stdin.map(str::to_string),
+                    env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                    breakpoints: vec![],
+                    commands: vec![],
+                    debugger: Some(d.into()),
+                    timeout: Duration::from_secs(60),
+                },
+                &CallContext::default(),
+            )
+        };
+        let shell = std::env::var("SHELL").unwrap_or("unset".into());
+        let check = |d: &str, args: &[&str], stdin: Option<&str>| {
+            let rep = run(d, args, stdin).unwrap();
+            let lines = stdin.map_or(0, |s| s.lines().count() as i32);
+            assert_eq!(rep.exit_status, Some(lines), "{d}: {rep:?}");
+            let seen = std::fs::read_to_string(tmp.path().join("seen")).unwrap();
+            let expected = args
+                .iter()
+                .copied()
+                .chain(env.iter().map(|e| e.1))
+                .chain([shell.as_str()]);
+            let expected: Vec<String> = expected
+                .map(|s| s.bytes().map(|b| format!("{b:02x}")).collect())
+                .collect();
+            assert_eq!(seen.lines().collect::<Vec<_>>(), expected, "{d} {args:?}");
+        };
+        for d in debuggers() {
+            for stdin in [None, Some("a\nb\nc\n")] {
+                check(d, &[], stdin);
+                check(d, &with_ticks, stdin);
+                check(d, &with_empty, stdin);
+            }
+            // What LLDB cannot do is refused, never run with other arguments.
+            for args in [["", "`x`"], ["a\nb", ""]] {
+                if d == "gdb" {
+                    check(d, &args, Some("a\n"));
+                } else {
+                    let e = run(d, &args, None).unwrap_err();
+                    assert!(e.contains("LLDB cannot pass") && e.contains("gdb"), "{e}");
+                    assert!(!tmp.path().join("seen").exists());
+                }
+            }
+        }
     }
 
     #[test]
