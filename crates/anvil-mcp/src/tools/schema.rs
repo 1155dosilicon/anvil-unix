@@ -200,20 +200,22 @@ impl ToolRegistry {
                     "type": "object",
                     "properties": {
                         "file": { "type": "string", "description": "Source/header path." },
-                        "wait_ms": { "type": "integer", "description": "Wait budget ms (15000 Rust, 8000 C/C++)." }
+                        "wait_ms": { "type": "integer", "description": "Wait budget ms (15000 Rust, 8000 C/C++)." },
+                        "limit": { "type": "integer", "minimum": 1, "description": "Max results, errors first (30, max 200)." },
+                        "verbose": { "type": "boolean", "description": "Uncut messages, larger size cap." }
                     },
                     "required": ["file"]
                 }
             }),
             json!({
                 "name": "lsp_hover",
-                "description": "Type signature/docs at 1-based (line, col or symbol); set `expand_macro: true` on a Rust macro/derive to expand via rust-analyzer.",
+                "description": "Type signature/docs at 1-based (line, col or symbol); set `expand_macro: true` on a Rust macro call (not built-in derives) to expand it.",
                 "annotations": annotations("LSP hover", true, false, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": with_props(position_props(), json!({
                         "expand_macro": { "type": "boolean", "description": "Expand Rust macro instead of hover (false)." },
-                        "verbose": { "type": "boolean", "description": "Full macro expansion." }
+                        "verbose": { "type": "boolean", "description": "Longer docs/expansion." }
                     })),
                     "required": ["file", "line"]
                 }
@@ -263,7 +265,8 @@ impl ToolRegistry {
                     "type": "object",
                     "properties": with_props(position_props(), json!({
                         "direction": { "type": "string", "enum": ["incoming", "outgoing", "both"], "description": "Direction ('incoming')." },
-                        "include_external": { "type": "boolean", "description": "Include stdlib/dep calls (false)." }
+                        "include_external": { "type": "boolean", "description": "Include stdlib/dep calls (false)." },
+                        "verbose": { "type": "boolean", "description": "More callers and call sites." }
                     })),
                     "required": ["file", "line"]
                 }

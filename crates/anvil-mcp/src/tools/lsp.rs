@@ -2,6 +2,119 @@
 
 use super::*;
 
+use anvil_lsp::{outside_cargo_project, resolve_symbol, DiagnosticItem};
+
+/// Default diagnostics kept (errors first), and the ceiling of an explicit `limit`.
+const DEFAULT_DIAGNOSTICS_LIMIT: usize = 30;
+/// Longest diagnostic message and number of related locations kept (unless verbose).
+const MAX_DIAGNOSTIC_CHARS: usize = 600;
+const MAX_DIAGNOSTIC_RELATED: usize = 4;
+/// Hover text kept: default and verbose.
+const MAX_HOVER_BYTES: (usize, usize) = (2_000, 16_000);
+/// Macro expansion ceiling with `verbose: true`.
+const MAX_VERBOSE_EXPANSION_BYTES: usize = 64_000;
+/// Callers/callees listed per direction, and call sites listed for each one: default and verbose.
+const MAX_CALLS: (usize, usize) = (30, 200);
+const MAX_CALL_SITES: (usize, usize) = (5, 50);
+/// Ceiling for one list in a payload: default and verbose.
+const MAX_LIST_BYTES: (usize, usize) = (12_000, 48_000);
+/// Changed files listed by `lsp_rename` / `lsp_code_actions`.
+const MAX_LISTED_CHANGES: usize = 40;
+
+fn pick(limits: (usize, usize), verbose: bool) -> usize {
+    if verbose {
+        limits.1
+    } else {
+        limits.0
+    }
+}
+
+/// Append `note` to the payload's `note`.
+fn add_note(payload: &mut Value, note: &str) {
+    let joined = match payload.get("note").and_then(Value::as_str) {
+        Some(old) => format!("{old}; {note}"),
+        None => note.to_string(),
+    };
+    payload["note"] = json!(joined);
+}
+
+/// Keep the leading items that fit in `max_bytes` of JSON (always at least one).
+fn fit_list(items: &mut Vec<Value>, max_bytes: usize) {
+    let mut used = 0;
+    let fits = items
+        .iter()
+        .take_while(|v| {
+            used += v.to_string().len() + 1;
+            used <= max_bytes
+        })
+        .count();
+    items.truncate(fits.max(1));
+}
+
+/// Cut `text` to about `max_bytes` at a line end; returns the number of bytes left out.
+fn clip_text(text: &mut String, max_bytes: usize) -> usize {
+    if text.len() <= max_bytes {
+        return 0;
+    }
+    let mut cut = max_bytes;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let cut = text[..cut].rfind('\n').filter(|&nl| nl >= cut / 2).unwrap_or(cut);
+    let omitted = text.len() - cut;
+    text.truncate(cut);
+    omitted
+}
+
+/// Diagnostics worth an agent's context: errors first, without the `hint` entries
+/// rust-analyzer adds to point back at another diagnostic (their text is in its `related`)
+/// and without exact repetitions.
+pub(super) fn select_diagnostics(items: Vec<DiagnosticItem>) -> Vec<DiagnosticItem> {
+    let mut out: Vec<DiagnosticItem> = Vec::with_capacity(items.len());
+    let mut seen = std::collections::HashSet::new();
+    // rust-analyzer and rustc report many errors twice, on the same line with the same code.
+    let from_rustc: std::collections::HashSet<(u32, Option<String>)> = items
+        .iter()
+        .filter(|d| d.source.as_deref() == Some("rustc") && d.severity != "hint")
+        .map(|d| (d.line, d.code.clone()))
+        .collect();
+    for d in items {
+        if d.source.as_deref() == Some("rust-analyzer")
+            && d.code.is_some()
+            && from_rustc.contains(&(d.line, d.code.clone()))
+        {
+            continue;
+        }
+        let pointer = d.severity == "hint"
+            && !d.related.is_empty()
+            && d.related.iter().all(|r| r.ends_with(": original diagnostic"));
+        if !pointer && seen.insert((d.line, d.col, d.severity.clone(), d.code.clone(), d.message.clone())) {
+            out.push(d);
+        }
+    }
+    let rank = |d: &DiagnosticItem| match d.severity.as_str() {
+        "error" => 0,
+        "warning" => 1,
+        "info" => 2,
+        _ => 3,
+    };
+    out.sort_by_key(|d| (rank(d), d.line, d.col));
+    out
+}
+
+fn compact_diagnostic(d: &mut DiagnosticItem) -> bool {
+    let mut cut = false;
+    if d.message.chars().count() > MAX_DIAGNOSTIC_CHARS {
+        d.message = d.message.chars().take(MAX_DIAGNOSTIC_CHARS - 1).chain(['…']).collect();
+        cut = true;
+    }
+    if d.related.len() > MAX_DIAGNOSTIC_RELATED {
+        d.related.truncate(MAX_DIAGNOSTIC_RELATED);
+        cut = true;
+    }
+    cut
+}
+
 /// Serialize a [`LocationItem`] compactly: omit `end_line`/`end_col` on single-line spans
 /// and optionally omit `file` when it duplicates the enclosing parent's file.
 pub(super) fn compact_location(loc: &LocationItem, omit_file: Option<&Path>) -> Value {
@@ -26,16 +139,24 @@ pub(super) fn compact_locations(locations: &[LocationItem]) -> Vec<Value> {
     locations.iter().map(|l| compact_location(l, None)).collect()
 }
 
-pub(super) fn compact_call_hierarchy_entry(entry: &CallHierarchyEntry, enclosing_file: &Path) -> Value {
+pub(super) fn compact_call_hierarchy_entry(
+    entry: &CallHierarchyEntry,
+    enclosing_file: &Path,
+    max_sites: usize,
+) -> Value {
     let mut obj = serde_json::Map::new();
     obj.insert("item".into(), json!(entry.item));
     if !entry.call_sites.is_empty() {
         let sites: Vec<Value> = entry
             .call_sites
             .iter()
+            .take(max_sites)
             .map(|s| compact_location(s, Some(enclosing_file)))
             .collect();
         obj.insert("call_sites".into(), Value::Array(sites));
+        if entry.call_sites.len() > max_sites {
+            obj.insert("call_sites_total".into(), json!(entry.call_sites.len()));
+        }
     }
     Value::Object(obj)
 }
@@ -167,7 +288,7 @@ impl ToolRegistry {
         if let Some(reason) = busy {
             payload["indexing"] = json!(reason);
             if empty {
-                payload["note"] = json!("the language server has not finished loading; this empty result may be wrong, call again in a few seconds");
+                add_note(&mut payload, "the language server has not finished loading; this empty result may be wrong, call again in a few seconds");
             }
         }
         payload
@@ -201,6 +322,59 @@ impl ToolRegistry {
         Ok((path, line, col))
     }
 
+    /// When `symbol` is only part of an identifier on `line`, the identifier it was matched to.
+    fn partial_symbol(&self, args: &Value, path: &Path, line: u32) -> Option<(String, String)> {
+        let symbol = str_arg(args, "symbol")?;
+        let found = resolve_symbol(path, line, symbol, u32_arg(args, "occurrence"), u32_arg(args, "col")).ok()?;
+        found.part_of.map(|whole| (symbol.to_string(), whole))
+    }
+
+    /// Edits need the exact name: a mistyped one must not change another symbol.
+    fn require_whole_symbol(&self, args: &Value, path: &Path, line: u32) -> Result<(), String> {
+        match self.partial_symbol(args, path, line) {
+            None => Ok(()),
+            Some((symbol, whole)) => Err(format!(
+                "`{symbol}` is not an identifier on {}:{line}, only part of `{whole}`; pass the whole name",
+                path.display()
+            )),
+        }
+    }
+
+    /// Notes every position query shares: server still loading, symbol matched by a part of
+    /// its name.
+    fn finish_position(
+        &self,
+        payload: Value,
+        args: &Value,
+        (path, line): (&Path, u32),
+        empty: bool,
+    ) -> ToolCallOutcome {
+        let mut payload = self.annotate_busy(payload, self.lsp.busy(path), empty);
+        if let Some((symbol, whole)) = self.partial_symbol(args, path, line) {
+            add_note(
+                &mut payload,
+                &format!("`{symbol}` is only part of a name on this line; this answers for `{whole}`"),
+            );
+        }
+        ToolCallOutcome::ok(payload)
+    }
+
+    /// [`Self::finish_position`] for answers that span the whole project.
+    fn finish_cross_file(
+        &self,
+        mut payload: Value,
+        args: &Value,
+        (path, line, col): (&Path, u32, u32),
+        empty: bool,
+        ctx: &CallContext,
+    ) -> ToolCallOutcome {
+        if let Some(why) = self.lsp.cross_file_note(path, line, col, Some(&ctx.cancel)) {
+            payload["complete"] = json!(false);
+            add_note(&mut payload, &why);
+        }
+        self.finish_position(payload, args, (path, line), empty)
+    }
+
     pub(super) fn call_lsp_diagnostics(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
         let Some(file) = str_arg(args, "file") else {
             return ToolCallOutcome::err("missing required parameter `file`");
@@ -212,19 +386,58 @@ impl ToolRegistry {
             .map(|ms| Duration::from_millis(ms.clamp(50, 120_000)));
         match self.lsp.diagnostics_with_cancel(&path, wait, Some(&ctx.cancel)) {
             Ok(res) => {
-                let errors = res.items.iter().filter(|d| d.severity == "error").count();
-                let warnings = res.items.iter().filter(|d| d.severity == "warning").count();
+                let mut items = select_diagnostics(res.items);
+                let errors = items.iter().filter(|d| d.severity == "error").count();
+                let warnings = items.iter().filter(|d| d.severity == "warning").count();
+                let count = items.len();
+                let mut truncated = false;
+                items.truncate(limit_arg(args, DEFAULT_DIAGNOSTICS_LIMIT));
+                if !ctx.verbose {
+                    for d in &mut items {
+                        truncated |= compact_diagnostic(d);
+                    }
+                }
+                let mut shown: Vec<Value> = items.iter().map(|d| json!(d)).collect();
+                if !shown.is_empty() {
+                    fit_list(
+                        &mut shown,
+                        pick(MAX_LIST_BYTES, ctx.verbose || args.get("limit").is_some()),
+                    );
+                }
                 let mut payload = json!({
                     "ok": true,
                     "file": path,
                     "complete": res.complete,
-                    "count": res.items.len(),
+                    "count": count,
                     "error_count": errors,
                     "warning_count": warnings,
-                    "diagnostics": res.items
                 });
-                if !res.complete {
-                    payload["note"] = json!("the language server was still analysing when the wait ended; the list may be incomplete, call again (or pass a larger wait_ms)");
+                if truncated || shown.len() < count {
+                    payload["truncated"] = json!(true);
+                }
+                if shown.len() < count {
+                    payload["omitted"] = json!(count - shown.len());
+                }
+                payload["diagnostics"] = Value::Array(shown);
+                match res.problem {
+                    Some(why) => {
+                        let confirm = if outside_cargo_project(&path) {
+                            String::new()
+                        } else {
+                            " (rust_cargo check shows the full output)".to_string()
+                        };
+                        payload["note"] = json!(format!("{why}{confirm}"));
+                        return ToolCallOutcome::ok(payload);
+                    }
+                    None if !res.complete => {
+                        payload["note"] = json!("the language server was still analysing when the wait ended; the list may be incomplete or out of date, call again (or pass a larger wait_ms)");
+                    }
+                    None if errors == 0 && is_cplusplus(&path) => {
+                        payload["note"] = json!(
+                            "template errors inside headers are not reported here; cc_build confirms that it compiles"
+                        );
+                    }
+                    None => {}
                 }
                 ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), false))
             }
@@ -243,7 +456,8 @@ impl ToolRegistry {
                     let empty = expanded.is_none();
                     let mut truncated = false;
                     let expanded_val = expanded.map(|mut m| {
-                        if !ctx.verbose && truncate_expansion(&mut m.expansion, MAX_MACRO_EXPANSION_BYTES) {
+                        let max = pick((MAX_MACRO_EXPANSION_BYTES, MAX_VERBOSE_EXPANSION_BYTES), ctx.verbose);
+                        if truncate_expansion(&mut m.expansion, max) {
                             truncated = true;
                         }
                         json!(m)
@@ -258,16 +472,41 @@ impl ToolRegistry {
                     if truncated {
                         payload["truncated"] = json!(true);
                     }
-                    ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
+                    if empty && self.lsp.busy(&path).is_none() {
+                        let derive = anvil_lsp::read_line_snippet(&path, line).is_some_and(|l| l.contains("derive"));
+                        payload["note"] = json!(if derive {
+                            "rust-analyzer does not expand built-in derives (Debug, Clone, ...); `cargo expand` does, if installed"
+                        } else {
+                            "no macro call to expand here: point `symbol` at the macro name, e.g. `vec` in `vec![1]`"
+                        });
+                    }
+                    self.finish_position(payload, args, (&path, line), empty)
                 }
                 Err(e) => ToolCallOutcome::err(e.to_string()),
             };
         }
         match self.lsp.hover_with_cancel(&path, line, col, Some(&ctx.cancel)) {
-            Ok(hover) => {
+            Ok(mut hover) => {
                 let empty = hover.is_none();
-                let payload = json!({ "ok": true, "file": path, "line": line, "col": col, "hover": hover });
-                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
+                let mut omitted = 0;
+                if let Some(h) = &mut hover {
+                    omitted = clip_text(&mut h.contents, pick(MAX_HOVER_BYTES, ctx.verbose));
+                    if omitted > 0 {
+                        // Close a code block cut in the middle.
+                        if h.contents.matches("```").count() % 2 == 1 {
+                            h.contents.push_str("\n```");
+                        }
+                        h.contents.push_str(&format!("\n… {omitted} more bytes"));
+                        if !ctx.verbose {
+                            h.contents.push_str(" (verbose: true)");
+                        }
+                    }
+                }
+                let mut payload = json!({ "ok": true, "file": path, "line": line, "col": col, "hover": hover });
+                if omitted > 0 {
+                    payload["truncated"] = json!(true);
+                }
+                self.finish_position(payload, args, (&path, line), empty)
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
         }
@@ -290,7 +529,7 @@ impl ToolRegistry {
                     "total": total,
                     "locations": compact_locations(&locations)
                 });
-                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), total == 0))
+                self.finish_position(payload, args, (&path, line), total == 0)
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
         }
@@ -317,7 +556,7 @@ impl ToolRegistry {
                     "truncated": truncated,
                     "locations": compact_locations(&locations)
                 });
-                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), total == 0))
+                self.finish_cross_file(payload, args, (&path, line, col), total == 0, ctx)
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
         }
@@ -343,7 +582,7 @@ impl ToolRegistry {
                     "total": total,
                     "locations": compact_locations(&locations)
                 });
-                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), total == 0))
+                self.finish_position(payload, args, (&path, line), total == 0)
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
         }
@@ -374,7 +613,7 @@ impl ToolRegistry {
                     "truncated": truncated,
                     "locations": compact_locations(&locations)
                 });
-                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), total == 0))
+                self.finish_cross_file(payload, args, (&path, line, col), total == 0, ctx)
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
         }
@@ -405,23 +644,34 @@ impl ToolRegistry {
                     "col": col,
                     "target": res.target,
                 });
-                if !res.incoming.is_empty() {
-                    let incoming: Vec<Value> = res
-                        .incoming
+                let mut truncated = false;
+                for (key, entries) in [("incoming", &res.incoming), ("outgoing", &res.outgoing)] {
+                    if entries.is_empty() {
+                        continue;
+                    }
+                    let max_sites = pick(MAX_CALL_SITES, ctx.verbose);
+                    let mut listed: Vec<Value> = entries
                         .iter()
-                        .map(|e| compact_call_hierarchy_entry(e, &e.item.file))
+                        .take(pick(MAX_CALLS, ctx.verbose))
+                        .map(|e| {
+                            // Call sites are in the caller's file.
+                            let file = if key == "incoming" {
+                                &e.item.file
+                            } else {
+                                &res.target.file
+                            };
+                            truncated |= e.call_sites.len() > max_sites;
+                            compact_call_hierarchy_entry(e, file, max_sites)
+                        })
                         .collect();
-                    payload["incoming"] = Value::Array(incoming);
+                    fit_list(&mut listed, pick(MAX_LIST_BYTES, ctx.verbose));
+                    if listed.len() < entries.len() {
+                        truncated = true;
+                        payload[format!("{key}_total")] = json!(entries.len());
+                    }
+                    payload[key] = Value::Array(listed);
                 }
-                if !res.outgoing.is_empty() {
-                    let outgoing: Vec<Value> = res
-                        .outgoing
-                        .iter()
-                        .map(|e| compact_call_hierarchy_entry(e, &res.target.file))
-                        .collect();
-                    payload["outgoing"] = Value::Array(outgoing);
-                }
-                if res.truncated {
+                if truncated {
                     payload["truncated"] = json!(true);
                 }
                 let mut notes: Vec<String> = Vec::new();
@@ -438,7 +688,7 @@ impl ToolRegistry {
                 if !notes.is_empty() {
                     payload["note"] = json!(notes.join("; "));
                 }
-                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), empty))
+                self.finish_cross_file(payload, args, (&path, line, col), empty, ctx)
             }
             Ok(None) => {
                 let payload = json!({
@@ -450,7 +700,7 @@ impl ToolRegistry {
                     "incoming": [],
                     "outgoing": []
                 });
-                ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy(&path), true))
+                self.finish_cross_file(payload, args, (&path, line, col), true, ctx)
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
         }
@@ -501,11 +751,11 @@ impl ToolRegistry {
             .lsp
             .workspace_symbols_with_cancel(query, Some(&ws), hint, Some(&ctx.cancel))
         {
-            Ok(symbols) => {
-                let ranked = rank_workspace_symbols(symbols, query, &ws, include_external);
+            Ok(found) => {
+                let ranked = rank_workspace_symbols(found.symbols, query, &ws, include_external);
                 let total = ranked.symbols.len();
                 let mut symbols = ranked.symbols;
-                let truncated = total > limit;
+                let truncated = total > limit || found.capped;
                 symbols.truncate(limit);
                 let mut payload = json!({
                     "ok": true,
@@ -526,6 +776,12 @@ impl ToolRegistry {
                         "no compile_commands.json found in workspace: clangd cannot index project symbols without a compilation database (pass `file` for document symbols, or build with CMake/Meson/bear)"
                     );
                 }
+                if found.capped {
+                    add_note(
+                        &mut payload,
+                        "the language server stopped at its limit, so the real total is higher: use a longer query",
+                    );
+                }
                 ToolCallOutcome::ok(self.annotate_busy(payload, self.lsp.busy_workspace(Some(&ws), hint), total == 0))
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
@@ -537,6 +793,9 @@ impl ToolRegistry {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
+        if let Err(e) = self.require_whole_symbol(args, &path, line) {
+            return ToolCallOutcome::err(e);
+        }
         let Some(new_name) = str_arg(args, "new_name") else {
             return ToolCallOutcome::err("missing required parameter `new_name`");
         };
@@ -552,14 +811,15 @@ impl ToolRegistry {
                 let files = outcome.changes.len();
                 let mut payload = serde_json::to_value(&outcome).expect("rename outcome serializes");
                 payload["ok"] = json!(true);
+                cap_changes(&mut payload);
                 payload["summary"] = json!(format!(
                     "{} {} edit(s) in {files} file(s){}",
                     if outcome.applied { "applied" } else { "planned" },
                     outcome.total_edits,
-                    if outcome.complete {
-                        ""
-                    } else {
-                        " (incomplete: the language server is still indexing, not written)"
+                    match (outcome.complete, outcome.applied) {
+                        (true, _) => "",
+                        (false, true) => " (written, but uses remain: see `leftovers`; do not call again)",
+                        (false, false) => " (incomplete, nothing written: see `note`)",
                     }
                 ));
                 ToolCallOutcome::ok(payload)
@@ -573,6 +833,9 @@ impl ToolRegistry {
             Ok(v) => v,
             Err(e) => return ToolCallOutcome::err(e),
         };
+        if let Err(e) = self.require_whole_symbol(args, &path, line) {
+            return ToolCallOutcome::err(e);
+        }
         let end_line = u32_arg(args, "end_line").unwrap_or(line).max(line);
         let default_end_col = if end_line == line {
             str_arg(args, "symbol")
@@ -641,9 +904,31 @@ impl ToolRegistry {
             Ok(outcome) => {
                 let mut payload = serde_json::to_value(&outcome).expect("code action outcome serializes");
                 payload["ok"] = json!(true);
+                cap_changes(&mut payload);
                 ToolCallOutcome::ok(payload)
             }
             Err(e) => ToolCallOutcome::err(e.to_string()),
+        }
+    }
+}
+
+/// C++ (not C) file, where most errors hide in templates.
+fn is_cplusplus(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx"
+        )
+    })
+}
+
+/// Limit the listed files of an edit; the total stays visible.
+fn cap_changes(payload: &mut Value) {
+    if let Some(changes) = payload.get_mut("changes").and_then(Value::as_array_mut) {
+        if changes.len() > MAX_LISTED_CHANGES {
+            let omitted = changes.len() - MAX_LISTED_CHANGES;
+            changes.truncate(MAX_LISTED_CHANGES);
+            payload["changes_omitted"] = json!(omitted);
         }
     }
 }
@@ -669,4 +954,154 @@ pub(super) fn truncate_expansion(text: &mut String, max_bytes: usize) -> bool {
         "\n/* ... {omitted} bytes truncated; pass verbose: true for full expansion */"
     ));
     true
+}
+
+#[cfg(test)]
+mod lsp_tests {
+    use super::*;
+
+    fn registry(ws: &Path) -> ToolRegistry {
+        ToolRegistry::new(
+            AnvilLayout::new(ws.join("anvil")),
+            ws.join("anvil-unix"),
+            ws.to_path_buf(),
+            EnvMode::Sandbox(ws.join("sandbox")),
+        )
+    }
+
+    fn diagnostic(line: u32, severity: &str, source: &str, message: &str, related: &[&str]) -> DiagnosticItem {
+        DiagnosticItem {
+            line,
+            col: 1,
+            end_line: line,
+            end_col: 2,
+            severity: severity.into(),
+            code: Some("E0308".into()),
+            source: Some(source.into()),
+            message: message.into(),
+            related: related.iter().map(|r| r.to_string()).collect(),
+            fixes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn diagnostics_put_errors_first_without_echoes() {
+        let items = vec![
+            diagnostic(9, "warning", "rustc", "unused", &[]),
+            diagnostic(
+                5,
+                "hint",
+                "rustc",
+                "expected due to this",
+                &["/a.rs:5:9: original diagnostic"],
+            ),
+            diagnostic(
+                5,
+                "error",
+                "rustc",
+                "mismatched types",
+                &["/a.rs:5:1: expected due to this"],
+            ),
+            diagnostic(5, "error", "rust-analyzer", "expected i32, found &str", &[]),
+            diagnostic(5, "error", "rustc", "mismatched types", &[]),
+            diagnostic(2, "hint", "rust-analyzer", "a real hint", &[]),
+        ];
+        let kept: Vec<(u32, String)> = select_diagnostics(items)
+            .into_iter()
+            .map(|d| (d.line, d.severity))
+            .collect();
+        assert_eq!(kept, [(5, "error".into()), (9, "warning".into()), (2, "hint".into())]);
+    }
+
+    #[test]
+    fn size_limits_cut_at_safe_places() {
+        let mut text = format!("fn f()\n{}", "é".repeat(100));
+        assert_eq!(clip_text(&mut text.clone(), 1_000), 0);
+        let total = text.len();
+        let omitted = clip_text(&mut text, 50);
+        assert_eq!(text.len() + omitted, total);
+        let mut list: Vec<Value> = (0..100).map(|i| json!({ "line": i })).collect();
+        fit_list(&mut list, 100);
+        assert!(list.len() > 1 && json!(list).to_string().len() <= 102, "{list:?}");
+        fit_list(&mut list, 1);
+        assert_eq!(list.len(), 1, "never empty");
+        let mut payload = json!({ "changes": vec![1; MAX_LISTED_CHANGES + 3] });
+        cap_changes(&mut payload);
+        assert_eq!(payload["changes_omitted"], 3);
+    }
+
+    #[test]
+    fn edits_refuse_a_partial_symbol_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("a.c"), "int soma(void);\n").unwrap();
+        let reg = registry(tmp.path());
+        for (tool, extra) in [
+            ("lsp_rename", json!({ "new_name": "x" })),
+            ("lsp_code_actions", json!({})),
+        ] {
+            let mut args = json!({ "file": "a.c", "line": 1, "symbol": "som" });
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            let out = reg.call_tool(tool, &args);
+            assert!(out.is_error, "{}", out.payload);
+            assert!(
+                out.payload["error"].as_str().unwrap().contains("only part of `soma`"),
+                "{}",
+                out.payload
+            );
+        }
+    }
+
+    #[test]
+    fn live_clangd_answers_are_bounded_and_say_what_is_missing() {
+        if anvil_core::tools::find_tool("clangd").is_none() {
+            eprintln!("skipped: clangd not installed");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut text = String::from("int soma(int a);\nint many(void) {\n");
+        for i in 0..120 {
+            text.push_str(&format!("  int unused{i}; soma({i});\n"));
+        }
+        text.push_str("  return 0;\n}\n");
+        std::fs::write(tmp.path().join("a.c"), text).unwrap();
+        std::fs::write(tmp.path().join("ok.cpp"), "int main() { return 0; }\n").unwrap();
+        let reg = registry(tmp.path());
+
+        let out = reg.call_tool("lsp_diagnostics", &json!({ "file": "a.c" })).payload;
+        assert_eq!(
+            (&out["count"], &out["omitted"], &out["truncated"]),
+            (&json!(120), &json!(90), &json!(true))
+        );
+        assert_eq!(out["diagnostics"].as_array().unwrap().len(), 30);
+        let out = reg
+            .call_tool("lsp_diagnostics", &json!({ "file": "a.c", "limit": 200 }))
+            .payload;
+        assert!(out.get("truncated").is_none() && out["diagnostics"].as_array().unwrap().len() == 120);
+        let out = reg.call_tool("lsp_diagnostics", &json!({ "file": "ok.cpp" })).payload;
+        assert!(out["note"].as_str().unwrap().contains("template"), "{out}");
+
+        let at = json!({ "file": "a.c", "line": 1, "symbol": "soma" });
+        let out = reg.call_tool("lsp_call_hierarchy", &at).payload;
+        let caller = &out["incoming"][0];
+        assert_eq!(
+            caller["call_sites"].as_array().unwrap().len(),
+            MAX_CALL_SITES.0,
+            "{out}"
+        );
+        assert_eq!(
+            (&caller["call_sites_total"], &out["truncated"]),
+            (&json!(120), &json!(true))
+        );
+        // No compilation database: callers in other files are unknown.
+        assert_eq!(out["complete"], false, "{out}");
+        assert!(out["note"].as_str().unwrap().contains("compile_commands.json"));
+
+        let out = reg
+            .call_tool("lsp_hover", &json!({ "file": "a.c", "line": 1, "symbol": "som" }))
+            .payload;
+        assert!(out["note"].as_str().unwrap().contains("answers for `soma`"), "{out}");
+        reg.shutdown();
+    }
 }
